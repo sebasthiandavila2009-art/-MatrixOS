@@ -88,6 +88,17 @@ void irq_install_handler(int irq, irq_handler_t handler)
         irq_handlers[irq] = handler;
 }
 
+void irq_unmask(int irq)
+{
+    if (irq < 8)
+        outb(PIC1_DATA, inb(PIC1_DATA) & (unsigned char)~(1 << irq));
+    else
+    {
+        outb(PIC2_DATA, inb(PIC2_DATA) & (unsigned char)~(1 << (irq - 8)));
+        outb(PIC1_DATA, inb(PIC1_DATA) & (unsigned char)~(1 << 2));
+    }
+}
+
 void interrupt_dispatch(struct interrupt_frame *frame)
 {
     unsigned int n = frame->int_no;

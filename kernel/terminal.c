@@ -21,7 +21,7 @@ static int scroll_back = 0;          /* lines scrolled up from the bottom */
 static char input[INPUT_MAX + 1];
 static int input_len = 0;
 
-static const char *cwd = "/";
+static int cwd = FS_ROOT;
 
 #define C_TEXT   0xDCE6F8
 #define C_DIM    0x8A98B8
@@ -85,7 +85,7 @@ void terminal_reset(void)
     scroll_back = 0;
     input_len = 0;
     input[0] = 0;
-    cwd = "/";
+    cwd = FS_ROOT;
 
     print("MatrixOS Terminal", C_ACCENT);
     print("Type help to see the commands.", C_DIM);
@@ -95,17 +95,37 @@ void terminal_reset(void)
 
 /* ---------- helpers ---------- */
 
-/* Find a name in a folder, ignoring upper/lower case. */
-static int find_nocase(const char *dir, const char *name)
+/* Find a file or folder by path ("notes.txt", "Work/2026", "/Documents"). */
+static int lookup(const char *path)
 {
-    int all[64];
-    int n = matrixfs_list(dir, all, 64);
+    return path[0] ? matrixfs_resolve(cwd, path) : -1;
+}
 
-    for (int i = 0; i < n; i++)
-        if (str_eq_nocase(matrixfs_name(all[i]), name))
-            return all[i];
+/*
+ * For making something new: the folder it goes in and its own name.
+ * "Work/plan.txt" -> folder Work, "plan.txt". -1 if the folder is missing.
+ */
+static int split_path(const char *path, char *leaf, int max)
+{
+    char folder[128];
+    int slash = -1;
 
-    return -1;
+    for (int i = 0; path[i]; i++)
+        if (path[i] == '/')
+            slash = i;
+
+    str_copy(leaf, path + slash + 1, max);
+
+    if (slash < 0)
+        return cwd;
+
+    if (slash == 0)
+        return FS_ROOT;
+
+    str_copy(folder, path, slash + 1 < (int)sizeof(folder) ? slash + 1 : (int)sizeof(folder));
+    int dir = matrixfs_resolve(cwd, folder);
+
+    return dir >= 0 && matrixfs_is_directory(dir) ? dir : -1;
 }
 
 static const char *next_word(const char *s, char *word, int max)
@@ -143,7 +163,10 @@ static void prompt_text(char *out, int max)
 {
     str_copy(out, account_username(), max);
     str_append(out, "@matrixos:", max);
-    str_append(out, cwd[0] == '/' && !cwd[1] ? "~" : cwd, max);
+    char path[128];
+
+    matrixfs_path(cwd, path, sizeof(path));
+    str_append(out, cwd == FS_ROOT ? "~" : path, max);
     str_append(out, " $ ", max);
 }
 
@@ -152,23 +175,25 @@ static void prompt_text(char *out, int max)
 
 static void cmd_ls(const char *arg)
 {
-    const char *dir = cwd;
+    int dir = cwd;
 
     if (arg[0])
     {
-        int index = find_nocase(cwd, arg);
+        dir = lookup(arg);
 
-        if (index < 0 || !matrixfs_is_directory(index))
+        if (dir < 0 || !matrixfs_is_directory(dir))
         {
             say("ls: no folder called ", arg, C_ERR);
             return;
         }
-
-        dir = matrixfs_name(index);
     }
 
-    int all[64];
-    int n = matrixfs_list(dir, all, 64);
+    static int *all = 0;
+
+    if (!all && !(all = kmalloc(2048 * sizeof(int))))
+        return;
+
+    int n = matrixfs_list(dir, all, 2048);
 
     if (n == 0)
     {
@@ -187,7 +212,7 @@ static void cmd_ls(const char *arg)
             if (is_dir != (pass == 0))
                 continue;
 
-            char item[40];
+            char item[FS_NAME_MAX + 2];
             str_copy(item, matrixfs_name(all[i]), sizeof(item));
             if (is_dir)
                 str_append(item, "/", sizeof(item));
@@ -210,27 +235,16 @@ static void cmd_ls(const char *arg)
 
 static void cmd_cd(const char *arg)
 {
-    if (!arg[0] || str_eq(arg, "/") || str_eq(arg, "~"))
+    if (!arg[0] || str_eq(arg, "~"))
     {
-        cwd = "/";
+        cwd = FS_ROOT;
         return;
     }
 
-    if (str_eq(arg, ".."))
-    {
-        const char *current = cwd;
-
-        cwd = "/";
-        for (int i = 0; i < 64; i++)
-            if (matrixfs_is_directory(i) && matrixfs_name(i) == current)
-                cwd = matrixfs_parent(i);
-        return;
-    }
-
-    int index = find_nocase(cwd, arg);
+    int index = lookup(arg);
 
     if (index >= 0 && matrixfs_is_directory(index))
-        cwd = matrixfs_name(index);
+        cwd = index;
     else
         say("cd: no folder called ", arg, C_ERR);
 }
@@ -277,6 +291,28 @@ static void cmd_disk(void)
     {
         print("Disk:       none found", C_TEXT);
     }
+
+    int files, max_files;
+    unsigned int used, total;
+
+    matrixfs_stats(&files, &max_files, &used, &total);
+    str_copy(line, "Storage:    ", sizeof(line));
+    str_number(num, used / 1024);
+    str_append(line, num, sizeof(line));
+    str_append(line, " KB used of ", sizeof(line));
+    str_number(num, total / (1024 * 1024));
+    str_append(line, num, sizeof(line));
+    str_append(line, " MB", sizeof(line));
+    print(line, C_TEXT);
+
+    str_copy(line, "Files:      ", sizeof(line));
+    str_number(num, (unsigned int)files);
+    str_append(line, num, sizeof(line));
+    str_append(line, " of ", sizeof(line));
+    str_number(num, (unsigned int)max_files);
+    str_append(line, num, sizeof(line));
+    str_append(line, " (MatrixFS 2)", sizeof(line));
+    print(line, C_TEXT);
 
     int status = matrixfs_disk_status();
     print(status == 1  ? "Files are saved to disk." :
@@ -354,7 +390,7 @@ static void cmd_wallpaper(const char *arg)
 
 static void run_command(void)
 {
-    char prompt[80], command[24], name[40];
+    char prompt[200], command[24], name[128];
     const char *rest;
 
     prompt_text(prompt, sizeof(prompt));
@@ -368,8 +404,9 @@ static void run_command(void)
 
     if (str_eq_nocase(command, "help"))
     {
-        print("Files:    ls [FOLDER]   cd FOLDER | ..   cat FILE   touch FILE", C_TEXT);
+        print("Files:    ls [FOLDER]   cd FOLDER | ..   pwd   cat FILE   touch FILE", C_TEXT);
         print("          mkdir FOLDER   rm NAME   write FILE TEXT", C_TEXT);
+        print("          Paths work too: cd Documents/Work   cat /System/About.txt", C_DIM);
         print("System:   mem   disk   date   uptime   whoami   wallpaper [NAME]", C_TEXT);
         print("Apps:     apps   run NAME", C_TEXT);
         print("Other:    about   clear   logout   exit", C_TEXT);
@@ -377,7 +414,7 @@ static void run_command(void)
     else if (str_eq_nocase(command, "about"))
     {
         char line[64], num[8];
-        print("MatrixOS 4.0 - MatrixBook desktop", C_ACCENT);
+        print("MatrixOS 4.4 - MatrixBook desktop", C_ACCENT);
         str_copy(line, "Display ", sizeof(line));
         str_number(num, (unsigned int)screen_width);
         str_append(line, num, sizeof(line));
@@ -388,9 +425,15 @@ static void run_command(void)
     }
     else if (str_eq_nocase(command, "ls")) cmd_ls(name);
     else if (str_eq_nocase(command, "cd")) cmd_cd(name);
+    else if (str_eq_nocase(command, "pwd"))
+    {
+        char path[128];
+        matrixfs_path(cwd, path, sizeof(path));
+        print(path, C_TEXT);
+    }
     else if (str_eq_nocase(command, "cat"))
     {
-        int index = find_nocase(cwd, name);
+        int index = lookup(name);
 
         if (index < 0 || matrixfs_is_directory(index))
             say("cat: no file called ", name, C_ERR);
@@ -402,25 +445,45 @@ static void run_command(void)
     else if (str_eq_nocase(command, "touch") || str_eq_nocase(command, "mkdir"))
     {
         int folder = str_eq_nocase(command, "mkdir");
+        char leaf[FS_NAME_MAX];
+        int dir = name[0] ? split_path(name, leaf, sizeof(leaf)) : -1;
 
         if (!name[0])
             print(folder ? "Use: mkdir FOLDER" : "Use: touch FILE", C_ERR);
-        else if (find_nocase(cwd, name) >= 0)
+        else if (dir < 0)
+            say("No such folder: ", name, C_ERR);
+        else if (lookup(name) >= 0)
             say("Already exists: ", name, C_ERR);
-        else if ((folder ? matrixfs_create_directory(cwd, name)
-                         : matrixfs_create_file(cwd, name, "")) < 0)
-            print("The disk is full.", C_ERR);
+        else if ((folder ? matrixfs_create_directory(dir, leaf)
+                         : matrixfs_create_file(dir, leaf, "")) < 0)
+            print("Couldn't make that (bad name, or the disk is full).", C_ERR);
     }
     else if (str_eq_nocase(command, "rm"))
     {
-        int index = find_nocase(cwd, name);
+        int index = lookup(name);
 
-        if (index < 0)
+        if (index < 0 || index == FS_ROOT)
             say("rm: nothing called ", name, C_ERR);
-        else if (!matrixfs_delete(index))
-            print(matrixfs_is_directory(index)
-                      ? "rm: folders must be empty (built-in folders can't be deleted)"
-                      : "rm: couldn't delete that", C_ERR);
+        else
+        {
+            /* Step out of a folder that's about to disappear. */
+            int inside = 0;
+
+            for (int at = cwd, k = 0; k < 64; k++, at = matrixfs_parent(at))
+            {
+                if (at == index)
+                    inside = 1;
+                if (at == FS_ROOT)
+                    break;
+            }
+
+            int parent = matrixfs_parent(index);
+
+            if (!matrixfs_delete(index))
+                print("rm: built-in folders (and folders holding them) can't be deleted", C_ERR);
+            else if (inside)
+                cwd = parent;
+        }
     }
     else if (str_eq_nocase(command, "write"))
     {
@@ -430,18 +493,23 @@ static void run_command(void)
             return;
         }
 
-        int index = find_nocase(cwd, name);
+        int index = lookup(name);
 
         if (index < 0)
-            index = matrixfs_create_file(cwd, name, "");
+        {
+            char leaf[FS_NAME_MAX];
+            int dir = split_path(name, leaf, sizeof(leaf));
+
+            if (dir >= 0)
+                index = matrixfs_create_file(dir, leaf, "");
+        }
 
         if (index < 0 || matrixfs_is_directory(index))
             print("Couldn't write that file.", C_ERR);
+        else if (!matrixfs_write(index, rest))
+            print("Couldn't save: the disk is full.", C_ERR);
         else
-        {
-            matrixfs_write(index, rest);
             say("Saved ", matrixfs_name(index), C_OK);
-        }
     }
     else if (str_eq_nocase(command, "mem")) cmd_mem();
     else if (str_eq_nocase(command, "disk")) cmd_disk();
@@ -514,7 +582,7 @@ void terminal_draw(struct window *w)
     }
 
     /* Prompt + input (scrolls sideways if it's long). */
-    char prompt[80];
+    char prompt[200];
     prompt_text(prompt, sizeof(prompt));
 
     int px = gfx_text(&font_mono, x + 16, ty, prompt, C_OK);

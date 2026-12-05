@@ -3,16 +3,16 @@
  *
  * Draws the desktop (wallpaper, top bar, sidebar, widgets, desktop
  * icons, dock) and runs the window manager: opening, focusing,
- * dragging and closing app windows, and sending mouse and keyboard
- * events to the right place.
+ * dragging (by the title bar), minimizing (to the dock) and closing
+ * app windows, and sending mouse and keyboard events to the right place.
  */
 #include "../include/ui.h"
 
 struct window windows[WIN_COUNT] = {
-    [APP_FILES]    = { 0, 0, 0, 660, 440, "Files" },
-    [APP_TERMINAL] = { 0, 0, 0, 680, 420, "Terminal" },
-    [APP_SETTINGS] = { 0, 0, 0, 780, 520, "Settings" },
-    [APP_HUB]      = { 0, 0, 0, 440, 360, "Matrix Hub" },
+    [APP_FILES]    = { 0, 0, 0, 660, 440, "Files", 0 },
+    [APP_TERMINAL] = { 0, 0, 0, 680, 420, "Terminal", 0 },
+    [APP_SETTINGS] = { 0, 0, 0, 780, 520, "Settings", 0 },
+    [APP_HUB]      = { 0, 0, 0, 440, 360, "Matrix Hub", 0 },
 };
 
 /* Bottom to top. */
@@ -44,6 +44,8 @@ static int welcome_y, calendar_y, wallpaper_card_y;
 static int dock_x, dock_y, dock_w, dock_h;
 static int hub_btn_x, search_x, search_w, apps_x;
 static int icons_x;
+
+static void layout(void);
 
 #define SIDEBAR_ITEMS 5
 #define SIDEBAR_STEP  58
@@ -79,6 +81,14 @@ static int icon_kind(int item)
          : ICON_HUB;
 }
 
+/* Close every window, minimized ones too. */
+static void close_all(void)
+{
+    for (int i = 0; i < WIN_COUNT; i++)
+        if (windows[i].open)
+            window_close(i);
+}
+
 /* Is a dock item's window open? */
 static int item_open(int item)
 {
@@ -88,13 +98,24 @@ static int item_open(int item)
     return windows[item].open;
 }
 
+static int item_minimized(int item)
+{
+    if (item >= 100)
+    {
+        int pid = proc_for_app(item - 100);
+        return pid >= 0 && windows[WIN_PROC(pid)].minimized;
+    }
+
+    return windows[item].minimized;
+}
+
 /* Open a built-in app, or launch / focus an installed one. */
 void launch_item(int item)
 {
     if (item < 100)
     {
         if (item == APP_FILES && !windows[APP_FILES].open)
-            files_open_path("/");
+            files_open_folder(FS_ROOT);
         window_open(item);
         return;
     }
@@ -115,6 +136,27 @@ void launch_item(int item)
     }
 }
 
+
+/* The resolution changed: lay everything out again and keep windows on screen. */
+void desktop_screen_changed(void)
+{
+    layout();
+
+    for (int i = 0; i < WIN_COUNT; i++)
+    {
+        struct window *w = &windows[i];
+
+        if (w->x + w->w > screen_width - 10) w->x = screen_width - 10 - w->w;
+        if (w->y + w->h > screen_height - 10) w->y = screen_height - 10 - w->h;
+        if (w->x < 10) w->x = 10;
+        if (w->y < 10) w->y = 10;
+    }
+
+    if (mouse_x >= screen_width) mouse_x = screen_width - 1;
+    if (mouse_y >= screen_height) mouse_y = screen_height - 1;
+
+    needs_redraw = 1;
+}
 
 void desktop_request_redraw(void)
 {
@@ -164,6 +206,8 @@ void window_open(int app)
 {
     struct window *w = &windows[app];
 
+    w->minimized = 0;
+
     if (!w->open)
     {
         /* Cascade new windows a little so they don't sit exactly on top. */
@@ -194,12 +238,36 @@ void window_close(int app)
         proc_kill(app - APP_COUNT);
 
     windows[app].open = 0;
+    windows[app].minimized = 0;
     z_remove(app);
 
     if (dragging == app)
         dragging = -1;
 
     needs_redraw = 1;
+}
+
+void window_minimize(int app)
+{
+    if (!windows[app].open)
+        return;
+
+    windows[app].minimized = 1;
+    z_remove(app);
+
+    if (dragging == app)
+        dragging = -1;
+
+    needs_redraw = 1;
+}
+
+static int minimize_button_hit(struct window *w)
+{
+    int cx = w->x + w->w - 52;
+    int cy = w->y + TITLE_BAR / 2;
+    int dx = mouse_x - cx, dy = mouse_y - cy;
+
+    return dx * dx + dy * dy <= 11 * 11;
 }
 
 static int close_button_hit(struct window *w)
@@ -227,7 +295,7 @@ static void draw_window(int app)
     int icon_y = w->y + (TITLE_BAR - 22) / 2;
 
     if (app >= APP_COUNT)
-        gfx_image(title_x, icon_y, &art_calculator_small);
+        gfx_image(title_x, icon_y, app_small_art(app_icon(proc_app(app - APP_COUNT))));
     else if (app == APP_FILES)
         gfx_image(title_x, icon_y, &icon_folder_small);
     else if (app == APP_TERMINAL)
@@ -249,6 +317,14 @@ static void draw_window(int app)
     gfx_circle(cx, cy, 8, hover ? 0xFF4D5E : (focused ? 0xE0475A : TEXT_FAINT), 255);
     if (hover)
         gfx_mask(cx - glyph_close.w / 2, cy - glyph_close.h / 2, &glyph_close, WHITE, 230);
+
+    /* Minimize button: tucks the window into the dock. */
+    int mx = w->x + w->w - 52;
+    int mhover = minimize_button_hit(w);
+
+    gfx_circle(mx, cy, 8, mhover ? 0xFFC23D : (focused ? 0xE8A93A : TEXT_FAINT), 255);
+    if (mhover)
+        gfx_fill(mx - 4, cy - 1, 8, 2, 0x5A3A00);
 
     /* Contents, clipped to the window body. */
     gfx_set_clip(w->x + 1, w->y + TITLE_BAR + 1, w->w - 2, w->h - TITLE_BAR - 2);
@@ -575,7 +651,7 @@ static int desktop_entry_count = 0;
 static void draw_desktop_icons(void)
 {
     int all[32];
-    int n = matrixfs_list("/", all, 32);
+    int n = matrixfs_list(FS_ROOT, all, 32);
 
     desktop_entry_count = 0;
 
@@ -668,7 +744,8 @@ static void draw_dock(void)
         draw_app_icon(icon_kind(item), ix, iy, DOCK_ICON);
 
         if (item_open(item))
-            gfx_circle(ix + DOCK_ICON / 2, dock_y + dock_h - 7, 2, TEXT, 230);
+            gfx_circle(ix + DOCK_ICON / 2, dock_y + dock_h - 7, 2, TEXT,
+                       item_minimized(item) ? 110 : 230);
     }
 }
 
@@ -762,14 +839,14 @@ static void run_search(void)
 
     /* Otherwise, a top-level folder? */
     int all[32];
-    int n = matrixfs_list("/", all, 32);
+    int n = matrixfs_list(FS_ROOT, all, 32);
 
     for (int i = 0; i < n; i++)
     {
         if (matrixfs_is_directory(all[i]) && starts_with_nocase(matrixfs_name(all[i]), search.text))
         {
             field_clear(&search);
-            files_open_path(matrixfs_name(all[i]));
+            files_open_folder(all[i]);
             window_open(APP_FILES);
             return;
         }
@@ -803,10 +880,9 @@ static void desktop_press(void)
         switch (item)
         {
         case 0:     /* home: close everything */
-            while (z_count)
-                window_close(z_order[0]);
+            close_all();
             break;
-        case 1: files_open_path("/"); window_open(APP_FILES); break;
+        case 1: files_open_folder(FS_ROOT); window_open(APP_FILES); break;
         case 2: window_open(APP_TERMINAL); break;
         case 3: window_open(APP_SETTINGS); break;
         case 4: logout_requested = 1; break;
@@ -842,9 +918,9 @@ static void desktop_press(void)
     if (entry >= 0)
     {
         if (matrixfs_is_directory(entry))
-            files_open_path(matrixfs_name(entry));
+            files_open_folder(entry);
         else
-            files_open_path("/");
+            files_open_folder(FS_ROOT);
         window_open(APP_FILES);
         return;
     }
@@ -930,6 +1006,8 @@ static void handle_event(struct event *e)
         {
             if (close_button_hit(w))
                 window_close(app);
+            else if (minimize_button_hit(w))
+                window_minimize(app);
             else
             {
                 dragging = app;
@@ -999,11 +1077,12 @@ static void sync_app_windows(void)
             w->title = title;
 
             if (!w->open)
-                window_open(win);
+                window_open(win);   /* (a minimized window stays minimized) */
         }
         else if (w->open)
         {
             w->open = 0;
+            w->minimized = 0;
             z_remove(win);
 
             if (dragging == win)
@@ -1060,8 +1139,7 @@ void desktop_run(void)
     calendar_year = today_year;
     calendar_month = today_month;
 
-    while (z_count)
-        window_close(z_order[0]);
+    close_all();
 
     field_clear(&search);
     search_focused = 0;
@@ -1073,6 +1151,9 @@ void desktop_run(void)
     ui_input_reset();
     cursor_show(mouse_x, mouse_y);
     needs_redraw = 1;
+
+    if (settings_get(SET_SOUNDS))
+        sound_chime(SOUND_STARTUP);
 
     while (!logout_requested)
     {
@@ -1109,8 +1190,7 @@ void desktop_run(void)
     }
 
     /* Logging out closes every window and ends every app. */
-    while (z_count)
-        window_close(z_order[0]);
+    close_all();
 
     for (int pid = 0; pid < MAX_PROCS; pid++)
         proc_kill(pid);

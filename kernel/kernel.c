@@ -1,5 +1,5 @@
 // MatrixOS Kernel
-// Version 4.2 - Apps run as separate, protected programs
+// Version 4.4 - Sound, resolutions, more apps (Clock, Photos, Music, Web)
 //
 // kernel_main() sets up the hardware and services in order, then runs
 // the boot splash, the login screen and the desktop. The pieces live in:
@@ -68,9 +68,12 @@ void kernel_main(void)
     matrixfs_init();        /* loads saved files from disk */
     account_load();
     settings_load();
+    graphics_apply_saved_mode();    /* the resolution picked in Settings */
     wallpaper_init();       /* loads the wallpaper you picked */
     theme_apply();          /* colours from the Appearance settings */
     apps_init();            /* find the apps on the disk */
+    sound_init();           /* Sound Blaster 16 or the PC speaker */
+    webpages_install();     /* the pages the Web app opens with */
 
     __asm__ volatile ("sti");
 

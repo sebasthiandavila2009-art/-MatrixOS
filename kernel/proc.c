@@ -50,6 +50,9 @@ struct proc
     char title[32];
     unsigned int *surface;          /* window contents (kernel memory) */
     int dirty;
+
+    unsigned int timer_interval;    /* SYS_TIMER, in ticks (0 = off)   */
+    unsigned int timer_next;
 };
 
 static struct app_entry apps[MAX_APPS];
@@ -149,6 +152,8 @@ int proc_alive(int pid)
 
 static void release(struct proc *p)
 {
+    sound_stop_owner((int)(p - procs) + 1);
+
     kfree(p->surface);
     kfree(p->memory_raw);
     p->surface = 0;
@@ -211,6 +216,7 @@ int proc_launch(int app_index)
     p->window_w = p->window_h = 0;
     p->dirty = 0;
     p->wait_ptr = 0;
+    p->timer_interval = 0;
 
     unsigned char *f = (unsigned char *)&p->frame;
     for (unsigned int i = 0; i < sizeof(p->frame); i++)
@@ -333,11 +339,37 @@ static void run(int pid)
     }
 }
 
+int proc_app(int pid)
+{
+    return proc_alive(pid) ? procs[pid].app : -1;
+}
+
+/* Queue a timer event when one is due (one at a time, never a backlog). */
+static void check_timer(struct proc *p)
+{
+    unsigned int now = timer_ticks();
+
+    if (!p->timer_interval || (int)(now - p->timer_next) < 0)
+        return;
+
+    p->timer_next = now + p->timer_interval;
+
+    for (int i = p->queue_head; i != p->queue_tail; i = (i + 1) % QUEUE_SIZE)
+        if (p->queue[i].type == EVENT_APP_TIMER)
+            return;
+
+    struct app_event e = { EVENT_APP_TIMER, 0, 0, 0, 0 };
+    proc_send_event((int)(p - procs), &e);
+}
+
 void proc_run_ready(void)
 {
     for (int pid = 0; pid < MAX_PROCS; pid++)
     {
         struct proc *p = &procs[pid];
+
+        if (p->state == PROC_WAITING)
+            check_timer(p);
 
         if (p->state == PROC_READY)
         {
@@ -594,6 +626,7 @@ void syscall_dispatch(struct interrupt_frame *f)
             t->divider = theme.divider;
             t->field = theme.field;
             t->light = theme.light;
+            t->clock_24h = settings_get(SET_CLOCK_24H);
         }
         else
             result = -1;
@@ -618,6 +651,156 @@ void syscall_dispatch(struct interrupt_frame *f)
     case SYS_FONT_HEIGHT:
         result = font_by_id(a)->height;
         break;
+
+    case SYS_LINE:
+        if (begin_draw(p))
+        {
+            gfx_line((short)(a & 0xFFFF), (short)(a >> 16), (short)(b & 0xFFFF), (short)(b >> 16),
+                     c > 64 ? 64 : (int)c, d & 0xFFFFFF, alpha_of(d));
+            end_draw();
+        }
+        break;
+
+    case SYS_TIMER:
+        p->timer_interval = a > 6000 ? 6000 : a;
+        p->timer_next = timer_ticks() + a;
+        break;
+
+    case SYS_SOUND_PLAY:
+        /* EDX = voice (0..SOUND_VOICES-1). */
+        if (b > MAX_NOTES || (b && !user_range(a, b * sizeof(struct app_note))))
+            result = -1;
+        else
+            result = sound_play((int)c, (const struct app_note *)a, (int)b, current + 1) ? 0 : -1;
+        break;
+
+    case SYS_SOUND_STATUS:
+        result = sound_status((int)a);
+        break;
+
+    case SYS_IMAGE_COUNT:
+        result = wallpaper_count();
+        break;
+
+    case SYS_IMAGE_NAME:
+        if (b && c && c <= 256 && user_range(b, c))
+            copy_name((char *)b, wallpaper_name((int)a), (int)c);
+        else
+            result = -1;
+        break;
+
+    case SYS_IMAGE_DRAW:
+        if (begin_draw(p))
+        {
+            result = wallpaper_draw((int)a, (short)(b & 0xFFFF), (short)(b >> 16),
+                                    (short)(c & 0xFFFF), (short)(c >> 16), (int)d) ? 0 : -1;
+            end_draw();
+        }
+        break;
+
+    case SYS_IMAGE_SIZE:
+    {
+        int w, h;
+        result = wallpaper_size((int)a, &w, &h) ? (w | (h << 16)) : 0;
+        break;
+    }
+
+    case SYS_SET_WALLPAPER:
+        result = wallpaper_set((int)a) ? 0 : -1;
+        break;
+
+    case SYS_WALLPAPER:
+        result = wallpaper_current();
+        break;
+
+    case SYS_FILE_READ:
+    case SYS_FILE_INFO:
+    {
+        int index = user_string(a, text, sizeof(text)) ? matrixfs_resolve(FS_ROOT, text) : -1;
+
+        if (index < 0)
+            result = -1;
+        else if (matrixfs_is_directory(index))
+            result = -2;
+        else if (f->eax == SYS_FILE_INFO)
+            result = matrixfs_size(index);
+        else if (!user_range(b, c))
+            result = -1;
+        else
+        {
+            const char *data = matrixfs_read(index);
+            int size = matrixfs_size(index);
+
+            if (size > (int)c)
+                size = (int)c;
+            for (int i = 0; i < size; i++)
+                ((char *)b)[i] = data[i];
+            result = size;
+        }
+        break;
+    }
+
+    case SYS_FILE_WRITE:
+    {
+        result = -1;
+
+        if (!user_string(a, text, sizeof(text)) || !user_range(b, c) || c > 4 * 1024 * 1024)
+            break;
+
+        int index = matrixfs_resolve(FS_ROOT, text);
+
+        if (index < 0)
+        {
+            /* New file: its folder must exist. */
+            int slash = -1;
+
+            for (int i = 0; text[i]; i++)
+                if (text[i] == '/')
+                    slash = i;
+
+            int dir = FS_ROOT;
+
+            if (slash > 0)
+            {
+                text[slash] = 0;
+                dir = matrixfs_resolve(FS_ROOT, text);
+                text[slash] = '/';
+            }
+
+            if (dir < 0 || !matrixfs_is_directory(dir))
+                break;
+
+            index = matrixfs_create_file(dir, text + slash + 1, "");
+        }
+
+        if (index >= 0 && !matrixfs_is_directory(index) &&
+            matrixfs_write_bytes(index, (const void *)b, c))
+            result = 0;
+        break;
+    }
+
+    case SYS_FILE_LIST:
+    {
+        static int *list = 0;
+        int dir = user_string(a, text, sizeof(text)) ? matrixfs_resolve(FS_ROOT, text) : -1;
+
+        result = 0;
+
+        if (!list)
+            list = kmalloc(2048 * sizeof(int));
+
+        if (!list || dir < 0 || !matrixfs_is_directory(dir) || !user_range(c, FS_NAME_MAX))
+            break;
+
+        int n = matrixfs_list(dir, list, 2048);
+
+        if ((int)b >= 0 && (int)b < n)
+        {
+            copy_name((char *)c, matrixfs_name(list[b]), FS_NAME_MAX);
+            result = matrixfs_is_directory(list[b]) ? 2 : 1;
+        }
+        break;
+    }
 
     default:
         result = -1;

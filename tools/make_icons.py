@@ -179,6 +179,90 @@ def calculator_shape(S):
     return img
 
 
+def clock_shape(S):
+    """Clock: white face, dark rim, hour marks, hands and an orange second hand."""
+    img = Image.new('RGBA', (S, S), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    c, r = S / 2, S * 0.44
+    d.ellipse((c - r, c - r, c + r, c + r), fill=(30, 36, 48, 255))
+    r2 = r * 0.86
+    face = vertical_gradient((S, S), (255, 255, 255, 255), (222, 228, 238, 255))
+    m = Image.new('L', (S, S), 0)
+    ImageDraw.Draw(m).ellipse((c - r2, c - r2, c + r2, c + r2), fill=255)
+    img.paste(face, (0, 0), m)
+    d = ImageDraw.Draw(img)
+    for i in range(12):
+        a = math.radians(i * 30)
+        r_in = r2 * (0.74 if i % 3 == 0 else 0.82)
+        w = S * (0.045 if i % 3 == 0 else 0.025)
+        d.line((c + math.sin(a) * r_in, c - math.cos(a) * r_in,
+                c + math.sin(a) * r2 * 0.92, c - math.cos(a) * r2 * 0.92), fill=(40, 46, 60, 255), width=max(1, int(w)))
+    def hand(angle, length, width, col):
+        a = math.radians(angle)
+        d.line((c, c, c + math.sin(a) * length, c - math.cos(a) * length), fill=col, width=int(width))
+    hand(300, r2 * 0.5, S * 0.07, (28, 32, 44, 255))
+    hand(60, r2 * 0.75, S * 0.05, (28, 32, 44, 255))
+    hand(160, r2 * 0.8, S * 0.025, (255, 120, 30, 255))
+    d.ellipse((c - S * 0.05, c - S * 0.05, c + S * 0.05, c + S * 0.05), fill=(255, 120, 30, 255))
+    return img
+
+
+def photos_shape(S):
+    """Photos: a flower of overlapping coloured petals."""
+    img = Image.new('RGBA', (S, S), (0, 0, 0, 0))
+    colors = [(255, 158, 0), (255, 214, 10), (120, 212, 70), (40, 200, 160),
+              (50, 150, 255), (120, 90, 255), (220, 70, 220), (255, 70, 90)]
+    c = S / 2
+    for i, col in enumerate(colors):
+        layer = Image.new('RGBA', (S, S), (0, 0, 0, 0))
+        ImageDraw.Draw(layer).ellipse((c - S * 0.12, c - S * 0.44, c + S * 0.12, c - S * 0.02),
+                                      fill=col + (205,))
+        layer = layer.rotate(-i * 45, resample=Image.BICUBIC, center=(c, c))
+        img.alpha_composite(layer)
+    return img
+
+
+def music_shape(S):
+    """Music: a pink-red rounded square with a white double note."""
+    img = Image.new('RGBA', (S, S), (0, 0, 0, 0))
+    body = vertical_gradient((S, S), (255, 94, 120, 255), (214, 30, 80, 255))
+    m = Image.new('L', (S, S), 0)
+    ImageDraw.Draw(m).rounded_rectangle((S * 0.1, S * 0.1, S * 0.9, S * 0.9), S * 0.2, fill=255)
+    img.paste(body, (0, 0), m)
+    d = ImageDraw.Draw(img)
+    w = (255, 255, 255, 255)
+    d.ellipse((S * 0.24, S * 0.58, S * 0.44, S * 0.74), fill=w)
+    d.ellipse((S * 0.54, S * 0.52, S * 0.74, S * 0.68), fill=w)
+    d.rectangle((S * 0.39, S * 0.26, S * 0.44, S * 0.66), fill=w)
+    d.rectangle((S * 0.69, S * 0.20, S * 0.74, S * 0.60), fill=w)
+    d.polygon([(S * 0.39, S * 0.26), (S * 0.74, S * 0.20), (S * 0.74, S * 0.30), (S * 0.39, S * 0.36)], fill=w)
+    return img
+
+
+def web_shape(S):
+    """Web: a blue globe with white meridians and latitude lines."""
+    img = Image.new('RGBA', (S, S), (0, 0, 0, 0))
+    c, r = S / 2, S * 0.42
+    body = vertical_gradient((S, S), (80, 190, 255, 255), (20, 90, 230, 255))
+    m = Image.new('L', (S, S), 0)
+    ImageDraw.Draw(m).ellipse((c - r, c - r, c + r, c + r), fill=255)
+    img.paste(body, (0, 0), m)
+    lines = Image.new('RGBA', (S, S), (0, 0, 0, 0))
+    d = ImageDraw.Draw(lines)
+    col = (255, 255, 255, 230)
+    lw = max(1, int(S * 0.035))
+    d.ellipse((c - r, c - r, c + r, c + r), outline=col, width=lw)
+    d.ellipse((c - r * 0.45, c - r, c + r * 0.45, c + r), outline=col, width=lw)
+    d.line((c, c - r, c, c + r), fill=col, width=lw)
+    d.line((c - r, c, c + r, c), fill=col, width=lw)
+    for t in (-0.55, 0.55):
+        y = c + r * t
+        half = r * math.sqrt(1 - t * t)
+        d.line((c - half, y, c + half, y), fill=col, width=lw)
+    img.alpha_composite(lines)
+    return img
+
+
 def plain(shape_fn, size):
     return finish(shape_fn(size * SS), size)
 
@@ -291,6 +375,10 @@ def main():
     lines += emit_rgba('art_folder', plain(folder_shape, 38))
     lines += emit_rgba('art_calculator', plain(calculator_shape, 38))
     lines += emit_rgba('art_calculator_small', plain(calculator_shape, 22))
+    for name, fn in [('clock', clock_shape), ('photos', photos_shape),
+                     ('music', music_shape), ('web', web_shape)]:
+        lines += emit_rgba('art_' + name, plain(fn, 38))
+        lines += emit_rgba('art_' + name + '_small', plain(fn, 22))
     lines += emit_rgba('logo_tile', logo_gray_alpha(32))
     lines += emit_rgba('icon_folder', plain(folder_shape, 56))
     lines += emit_rgba('icon_folder_small', plain(folder_shape, 22))
@@ -309,8 +397,10 @@ def main():
     # preview sheet for checking by eye
     prev = Image.new('RGBA', (560, 90), (10, 16, 34, 255))
     x = 10
+    prev = Image.new('RGBA', (900, 90), (10, 16, 34, 255))
     for img in (icon_hub(52), icon_files(52), plain(calculator_shape, 52), icon_settings(52),
-                plain(folder_shape, 56), logo_gray_alpha(60)):
+                plain(folder_shape, 56), logo_gray_alpha(60), plain(clock_shape, 52),
+                plain(photos_shape, 52), plain(music_shape, 52), plain(web_shape, 52)):
         prev.alpha_composite(img, (x, 15))
         x += 75
     for fn in (g_home, g_folder, g_terminal, g_gear, g_power):

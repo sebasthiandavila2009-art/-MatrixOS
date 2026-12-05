@@ -63,6 +63,11 @@ void draw_app_icon(int kind, int x, int y, int size)
         draw_centered(&art_calculator, x, y, size);
         break;
 
+    case ICON_CLOCK:  draw_centered(&art_clock, x, y, size); break;
+    case ICON_PHOTOS: draw_centered(&art_photos, x, y, size); break;
+    case ICON_MUSIC:  draw_centered(&art_music, x, y, size); break;
+    case ICON_WEB:    draw_centered(&art_web, x, y, size); break;
+
     case ICON_SETTINGS:
         gfx_mask(x + (size - glyph_gear_big.w) / 2, y + (size - glyph_gear_big.h) / 2,
                  &glyph_gear_big, light ? 0x2A3242 : 0xC9D2E3, 255);
@@ -88,5 +93,25 @@ void draw_app_icon(int kind, int x, int y, int size)
 
 int icon_for_app(int app_index)
 {
-    return app_icon(app_index) == APP_ICON_CALCULATOR ? ICON_CALCULATOR : ICON_GENERIC;
+    switch (app_icon(app_index))
+    {
+    case APP_ICON_CALCULATOR: return ICON_CALCULATOR;
+    case APP_ICON_CLOCK:      return ICON_CLOCK;
+    case APP_ICON_PHOTOS:     return ICON_PHOTOS;
+    case APP_ICON_MUSIC:      return ICON_MUSIC;
+    case APP_ICON_WEB:        return ICON_WEB;
+    default:                  return ICON_GENERIC;
+    }
+}
+
+const struct image *app_small_art(int id)
+{
+    switch (id)
+    {
+    case APP_ICON_CLOCK:  return &art_clock_small;
+    case APP_ICON_PHOTOS: return &art_photos_small;
+    case APP_ICON_MUSIC:  return &art_music_small;
+    case APP_ICON_WEB:    return &art_web_small;
+    default:              return &art_calculator_small;
+    }
 }

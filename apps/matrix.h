@@ -78,6 +78,33 @@ static inline int text(int x, int y, const char *s, u32 rgb, int font)
 static inline int text_width(const char *s, int font) { return syscall5(SYS_TEXT_WIDTH, (u32)s, font, 0, 0, 0); }
 static inline int font_height(int font) { return syscall5(SYS_FONT_HEIGHT, font, 0, 0, 0, 0); }
 
+static inline void line(int x1, int y1, int x2, int y2, int width, u32 rgb, int alpha)
+{ syscall5(SYS_LINE, XY(x1, y1), XY(x2, y2), width, argb(rgb, alpha), 0); }
+
+/* Timer events (EVENT_APP_TIMER) every `t` ticks; 0 turns them off. */
+static inline void set_timer(int t) { syscall5(SYS_TIMER, t, 0, 0, 0, 0); }
+
+/* Sound through the PC speaker. */
+/* Up to 4 voices play at once (voice 0..3), e.g. melody + bass. */
+static inline void sound_play(int voice, const struct app_note *n, int count) { syscall5(SYS_SOUND_PLAY, (u32)n, count, voice, 0, 0); }
+static inline void sound_stop(int voice) { syscall5(SYS_SOUND_PLAY, 0, 0, voice, 0, 0); }
+static inline int sound_status(int voice) { return syscall5(SYS_SOUND_STATUS, voice, 0, 0, 0, 0); }
+
+/* Pictures (the wallpaper collection). */
+static inline int image_count(void) { return syscall5(SYS_IMAGE_COUNT, 0, 0, 0, 0, 0); }
+static inline void image_name(int i, char *buf, int size) { syscall5(SYS_IMAGE_NAME, i, (u32)buf, size, 0, 0); }
+static inline void image_draw(int i, int x, int y, int w, int h, int quick)
+{ syscall5(SYS_IMAGE_DRAW, i, XY(x, y), XY(w, h), quick, 0); }
+static inline u32 image_size(int i) { return (u32)syscall5(SYS_IMAGE_SIZE, i, 0, 0, 0, 0); }
+static inline int set_wallpaper(int i) { return syscall5(SYS_SET_WALLPAPER, i, 0, 0, 0, 0); }
+static inline int current_wallpaper(void) { return syscall5(SYS_WALLPAPER, 0, 0, 0, 0, 0); }
+
+/* Files, by full path ("/Documents/notes.txt"). */
+static inline int file_read(const char *path, void *buf, int size) { return syscall5(SYS_FILE_READ, (u32)path, (u32)buf, size, 0, 0); }
+static inline int file_write(const char *path, const void *data, int size) { return syscall5(SYS_FILE_WRITE, (u32)path, (u32)data, size, 0, 0); }
+static inline int file_info(const char *path) { return syscall5(SYS_FILE_INFO, (u32)path, 0, 0, 0, 0); }
+static inline int file_list(const char *folder, int n, char name[64]) { return syscall5(SYS_FILE_LIST, (u32)folder, n, (u32)name, 0, 0); }
+
 /* ---------- helpers (matrix.c) ---------- */
 
 void text_centered(int cx, int y, const char *s, u32 rgb, int font);
@@ -85,6 +112,13 @@ void text_right(int right_x, int y, const char *s, u32 rgb, int font);
 u32 mix(u32 a, u32 b, int t);           /* t = 0 -> a, 255 -> b */
 
 int str_len(const char *s);
+int str_eq(const char *a, const char *b);
+void str_number(char *out, int value);              /* "-12" */
+void str_two(char *out, int value);                 /* "07" (0..99) */
+int sin1000(int step60);                            /* sin(step * 6 deg) * 1000 */
+int cos1000(int step60);
+void button(int x, int y, int w, int h, const char *label, u32 fill, u32 ink, int hover);
+int inside(int px, int py, int x, int y, int w, int h);
 void str_copy(char *dst, const char *src, int max);
 void str_append(char *dst, const char *src, int max);
 

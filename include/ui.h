@@ -109,6 +109,7 @@ struct window
     int open;
     int x, y, w, h;
     const char *title;
+    int minimized;              /* open, but tucked away in the dock */
 };
 
 /* Built-in apps first, then one window per running app (process). */
@@ -120,10 +121,11 @@ extern struct window windows[WIN_COUNT];
 void window_open(int app);
 void launch_item(int item);         /* built-in APP_*, or 100 + installed app */
 void window_close(int app);
+void window_minimize(int app);
 int window_is_focused(int app);
 
 /* Each app draws inside its window and handles events given to it. */
-void files_open_path(const char *folder);
+void files_open_folder(int folder);
 void files_draw(struct window *w);
 void files_event(struct window *w, struct event *e);
 void files_reset(void);
