@@ -48,6 +48,11 @@ void ui_glass_strong(int x, int y, int w, int h, int r);
 void ui_glow_outline(int x, int y, int w, int h, int r, color_t c);
 void ui_button(int x, int y, int w, int h, const char *label, int primary);
 void ui_small_button(int x, int y, int w, int h, const char *label, int enabled);
+void ui_hover(int x, int y, int w, int h, int r, int strength);
+void ui_toggle(int x, int y, int on);
+void ui_segmented(int x, int y, int w, int h, const char *const *labels, int count, int selected);
+int ui_segment_hit(int x, int y, int w, int h, int count);
+void ui_swatch(int cx, int cy, int r, color_t c, int selected);
 
 /* ---------- text fields ---------- */
 

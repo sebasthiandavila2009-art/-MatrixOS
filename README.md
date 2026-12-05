@@ -8,7 +8,7 @@ MatrixOS is being built to provide a modern, independent software platform desig
 
 ## Development Status
 
-**Version:** 1.0 (kernel 4.0)
+**Version:** 1.1 (kernel 4.1)
 **Status:** Early Development — boots to a full-colour 1280x720 desktop
 
 What works today:
@@ -21,7 +21,10 @@ What works today:
 - **Desktop:** wallpaper, top bar with date/time, sidebar, widgets (welcome, a real
   calendar, wallpaper), desktop folder icons, and a dock with search
 - **Apps:** Files (browse, create, rename, delete, edit and save text files),
-  Terminal, Settings (wallpaper picker, log out) and Matrix Hub (about)
+  Terminal, Settings and Matrix Hub (about)
+- **Settings** (all system-wide and saved to disk): wallpaper; Blue / Dark / Light
+  mode and accent colour; account (username, password, avatar colour); 12/24-hour
+  clock, seconds and date; mouse pointer and scroll speed; About with storage use
 - **Wallpapers:** Blue, Silver, Pink, Red and Spectrum; the accent colour follows the wallpaper
 - **Hardware:** interrupts (IDT/PIC), 100 Hz timer, CMOS clock, PS/2 keyboard
   (Shift/Caps Lock) and mouse (with scroll wheel), ATA hard disk
@@ -91,7 +94,7 @@ Fonts: Inter, DejaVu Sans Mono and Montserrat (free, open licences).
 | 1 - 4     | Stage 2                                  |
 | 5 - 1000  | Kernel                                   |
 | 1020      | User account (name, salt, password hash) |
-| 1021      | Settings (chosen wallpaper)              |
+| 1021      | Settings (wallpaper, appearance, clock, mouse...) |
 | 1024+     | MatrixFS: superblock, file table, file contents |
 | 2048+     | Wallpaper pack (`assets/wallpapers.bin`) |
 
@@ -108,7 +111,7 @@ MatrixOS/
 ├── kernel/interrupts.asm, idt.c, timer.c, rtc.c
 ├── kernel/memory.c      Memory map, A20, kmalloc/kfree
 ├── kernel/matrixfs.c    Filesystem, saved to disk
-├── kernel/account.c, sha256.c, settings.c, wallpaper.c
+├── kernel/account.c, sha256.c, settings.c, theme.c, wallpaper.c
 ├── kernel/ui.c          Buttons, text fields, input events
 ├── kernel/login.c       Splash, account setup, login
 ├── kernel/desktop.c     Desktop, dock, sidebar, widgets, windows

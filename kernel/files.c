@@ -117,21 +117,21 @@ static void draw_back_button(int x, int y, int enabled)
 {
     int hover = enabled && mouse_in(x, y, 34, 34);
 
-    gfx_round_rect(x, y, 34, 34, 10, 0xFFFFFF, hover ? 40 : (enabled ? 20 : 8));
-    gfx_mask(x + 10, y + 10, &glyph_left, WHITE, enabled ? 230 : 70);
+    ui_hover(x, y, 34, 34, 10, hover ? 40 : (enabled ? 20 : 8));
+    gfx_mask(x + 10, y + 10, &glyph_left, TEXT, enabled ? 230 : 70);
 }
 
 static void draw_editor(struct window *win, struct layout *l)
 {
     draw_back_button(l->back_x, l->tool_y, 1);
-    gfx_text(&font_ui_bold, l->path_x, l->tool_y + 8, matrixfs_name(viewing), WHITE);
+    gfx_text(&font_ui_bold, l->path_x, l->tool_y + 8, matrixfs_name(viewing), TEXT);
 
     ui_small_button(l->delete_x - 30, l->tool_y + 1, 106, 32,
                     edit_dirty ? "Save" : "Saved", edit_dirty);
 
     int bx = l->x, by = l->list_y, bw = l->w, bh = win->y + win->h - 16 - by;
 
-    gfx_round_rect(bx, by, bw, bh, 12, 0x000000, 90);
+    gfx_round_rect(bx, by, bw, bh, 12, theme.field, theme.light ? 255 : 120);
     gfx_round_outline(bx, by, bw, bh, 12, GLASS_EDGE, 40);
 
     /* Wrap the text into lines that fit, then show the last ones. */
@@ -200,7 +200,7 @@ static void draw_editor(struct window *win, struct layout *l)
         buf[n] = 0;
 
         int y = by + 14 + (k - first) * 20;
-        caret_x = gfx_text(&font_ui, bx + 16, y, buf, WHITE);
+        caret_x = gfx_text(&font_ui, bx + 16, y, buf, TEXT);
         caret_y = y;
     }
 
@@ -233,7 +233,7 @@ static void draw_list(struct window *win, struct layout *l)
             str_append(path, current_dir, sizeof(path));
         }
 
-        gfx_text(&font_ui_bold, l->path_x, l->tool_y + 8, at_top() ? "This MatrixBook" : path, WHITE);
+        gfx_text(&font_ui_bold, l->path_x, l->tool_y + 8, at_top() ? "This MatrixBook" : path, TEXT);
     }
 
     int has_sel = selected >= 0;
@@ -272,12 +272,12 @@ static void draw_list(struct window *win, struct layout *l)
         if (entry == selected)
             gfx_round_rect(l->x, y, l->w, ROW_H - 4, 10, ACCENT, 170);
         else if (mouse_in(l->x, y, l->w, ROW_H - 4))
-            gfx_round_rect(l->x, y, l->w, ROW_H - 4, 10, 0xFFFFFF, 16);
+            ui_hover(l->x, y, l->w, ROW_H - 4, 10, 16);
 
         const struct image *icon = is_dir ? &icon_folder_small : &icon_file_small;
         gfx_image(l->x + 14, y + (ROW_H - 4 - icon->h) / 2, icon);
         gfx_text(&font_ui, l->x + 50, y + (ROW_H - 4 - font_ui.height) / 2,
-                 matrixfs_name(entry), WHITE);
+                 matrixfs_name(entry), entry == selected ? WHITE : TEXT);
 
         char kind[24];
 
@@ -303,7 +303,7 @@ static void draw_list(struct window *win, struct layout *l)
         int bar_h = track_h * rows / entry_count;
         int bar_y = top + (track_h - bar_h) * scroll / (entry_count - rows);
 
-        gfx_round_rect(l->x + l->w + 4, bar_y, 4, bar_h, 2, 0xFFFFFF, 90);
+        gfx_round_rect(l->x + l->w + 4, bar_y, 4, bar_h, 2, TEXT, 90);
     }
 
     if (status)

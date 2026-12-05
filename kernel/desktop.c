@@ -11,7 +11,7 @@
 struct window windows[APP_COUNT] = {
     [APP_FILES]    = { 0, 0, 0, 660, 440, "Files" },
     [APP_TERMINAL] = { 0, 0, 0, 680, 420, "Terminal" },
-    [APP_SETTINGS] = { 0, 0, 0, 620, 470, "Settings" },
+    [APP_SETTINGS] = { 0, 0, 0, 780, 520, "Settings" },
     [APP_HUB]      = { 0, 0, 0, 420, 360, "Matrix Hub" },
 };
 
@@ -149,8 +149,9 @@ static void draw_window(int app)
     ui_glass_strong(w->x, w->y, w->w, w->h, 16);
 
     /* Title bar. */
-    gfx_gradient_v(w->x + 16, w->y + 1, w->w - 32, TITLE_BAR - 1, 0x1A2A50, 0x0A1224, 120);
-    gfx_fill(w->x + 1, w->y + TITLE_BAR, w->w - 2, 1, 0x2A3A60);
+    gfx_gradient_v(w->x + 16, w->y + 1, w->w - 32, TITLE_BAR - 1,
+                   theme.title_top, theme.title_bottom, 140);
+    gfx_fill(w->x + 1, w->y + TITLE_BAR, w->w - 2, 1, theme.divider);
 
     int title_x = w->x + 18;
     int icon_y = w->y + (TITLE_BAR - 22) / 2;
@@ -167,13 +168,13 @@ static void draw_window(int app)
     title_x += 32;
 
     gfx_text(&font_ui_bold, title_x, w->y + (TITLE_BAR - font_ui_bold.height) / 2,
-             w->title, focused ? WHITE : TEXT_DIM);
+             w->title, focused ? TEXT : TEXT_DIM);
 
     /* Close button. */
     int cx = w->x + w->w - 26, cy = w->y + TITLE_BAR / 2;
     int hover = close_button_hit(w);
 
-    gfx_circle(cx, cy, 8, hover ? 0xFF4D5E : (focused ? 0xE0475A : 0x5A6378), 255);
+    gfx_circle(cx, cy, 8, hover ? 0xFF4D5E : (focused ? 0xE0475A : TEXT_FAINT), 255);
     if (hover)
         gfx_mask(cx - glyph_close.w / 2, cy - glyph_close.h / 2, &glyph_close, WHITE, 230);
 
@@ -254,20 +255,25 @@ static void draw_top_bar(void)
     gfx_text_spaced(&font_brand, 30 + logo_small.w + 14, 26, "MATRIX OS", WHITE, 5);
 
     rtc_read(&hour, &minute, &second);
-    str_time_12h(time_text, hour, minute);
+    format_clock(time_text, hour, minute, second);
 
-    str_copy(date_text, weekday_short[day_of_week(today_year, today_month, today_day)], 40);
-    str_append(date_text, ", ", 40);
-    str_append(date_text, month_short[today_month - 1], 40);
-    str_append(date_text, " ", 40);
-    str_number(num, (unsigned int)today_day);
-    str_append(date_text, num, 40);
+    date_text[0] = 0;
+
+    if (settings_get(SET_SHOW_DATE))
+    {
+        str_copy(date_text, weekday_short[day_of_week(today_year, today_month, today_day)], 40);
+        str_append(date_text, ", ", 40);
+        str_append(date_text, month_short[today_month - 1], 40);
+        str_append(date_text, " ", 40);
+        str_number(num, (unsigned int)today_day);
+        str_append(date_text, num, 40);
+    }
 
     const char *name = account_username();
     int name_w = gfx_text_width(&font_ui, name);
-    int date_w = gfx_text_width(&font_ui, date_text);
+    int date_w = date_text[0] ? gfx_text_width(&font_ui, date_text) + 12 : 0;
     int time_w = gfx_text_width(&font_ui, time_text);
-    int w = 16 + 22 + 8 + name_w + 18 + 1 + 18 + date_w + 12 + time_w + 18;
+    int w = 16 + 22 + 8 + name_w + 18 + 1 + 18 + date_w + time_w + 18;
     int x = screen_width - 24 - w;
     int y = 20;
     int ty = y + (36 - font_ui.height) / 2;
@@ -276,14 +282,17 @@ static void draw_top_bar(void)
 
     char initial[2];
     str_initial(initial, name);
-    gfx_circle(x + 16 + 11, y + 18, 11, ACCENT, 255);
+    gfx_circle(x + 16 + 11, y + 18, 11, avatar_color(), 255);
     gfx_text_centered(&font_small, x + 27, y + 18 - font_small.height / 2, initial, WHITE, 0);
 
-    int cx = gfx_text(&font_ui, x + 16 + 22 + 8, ty, name, WHITE) + 18;
-    gfx_fill(cx, y + 9, 1, 18, 0x5A6A90);
+    int cx = gfx_text(&font_ui, x + 16 + 22 + 8, ty, name, TEXT) + 18;
+    gfx_fill(cx, y + 9, 1, 18, theme.divider);
     cx += 18;
-    cx = gfx_text(&font_ui, cx, ty, date_text, WHITE) + 12;
-    gfx_text(&font_ui, cx, ty, time_text, WHITE);
+
+    if (date_text[0])
+        cx = gfx_text(&font_ui, cx, ty, date_text, TEXT) + 12;
+
+    gfx_text(&font_ui, cx, ty, time_text, TEXT);
 }
 
 static int sidebar_selected(void)
@@ -322,12 +331,12 @@ static void draw_sidebar(void)
         }
         else if (mouse_in(bx, by, size, size))
         {
-            gfx_round_rect(bx, by, size, size, 12, 0xFFFFFF, 26);
+            ui_hover(bx, by, size, size, 12, 26);
         }
 
         const struct mask *g = glyphs[i];
         gfx_mask(bx + (size - g->w) / 2, by + (size - g->h) / 2, g,
-                 i == SIDEBAR_ITEMS - 1 ? 0xFF8A96 : WHITE, 235);
+                 i == selected ? WHITE : (i == SIDEBAR_ITEMS - 1 ? DANGER : TEXT), 235);
     }
 }
 
@@ -352,7 +361,7 @@ static void draw_welcome_card(void)
     ui_glass(x, y, w, h, 20);
 
     gfx_text(&font_small, x + 20, y + 18, "Welcome back", TEXT_DIM);
-    gfx_text(&font_title, x + 20, y + 36, account_username(), WHITE);
+    gfx_text(&font_title, x + 20, y + 36, account_username(), TEXT);
 
     unsigned int minutes = timer_ticks() / TIMER_HZ / 60;
     str_copy(line, "Up for ", sizeof(line));
@@ -362,7 +371,7 @@ static void draw_welcome_card(void)
     gfx_text(&font_small, x + 20, y + 70, line, TEXT_DIM);
 
     int saved = matrixfs_disk_status() == 1;
-    gfx_circle(x + 24, y + 96, 4, saved ? SUCCESS : 0xFBBF24, 255);
+    gfx_circle(x + 24, y + 96, 4, saved ? SUCCESS : WARNING, 255);
     gfx_text(&font_small, x + 34, y + 89,
              saved ? "Files are saved to disk" : "Files are in memory only", TEXT_DIM);
 
@@ -381,12 +390,12 @@ static void draw_calendar_card(void)
     str_number(num, (unsigned int)calendar_year);
     str_append(title, num, sizeof(title));
 
-    gfx_text_centered(&font_ui_bold, x + w / 2, y + 16, title, WHITE, 0);
+    gfx_text_centered(&font_ui_bold, x + w / 2, y + 16, title, TEXT, 0);
 
     int left_hover = mouse_in(x + 12, y + 12, 26, 26);
     int right_hover = mouse_in(x + w - 38, y + 12, 26, 26);
-    gfx_mask(x + 18, y + 18, &glyph_left, WHITE, left_hover ? 255 : 170);
-    gfx_mask(x + w - 32, y + 18, &glyph_right, WHITE, right_hover ? 255 : 170);
+    gfx_mask(x + 18, y + 18, &glyph_left, TEXT, left_hover ? 255 : 150);
+    gfx_mask(x + w - 32, y + 18, &glyph_right, TEXT, right_hover ? 255 : 150);
 
     static const char *const letters[7] = { "S", "M", "T", "W", "T", "F", "S" };
     int col_w = (w - 24) / 7;
@@ -411,7 +420,7 @@ static void draw_calendar_card(void)
         if (today)
             gfx_round_rect(cx - 13, cy - 2, 26, 22, 7, ACCENT, 255);
 
-        gfx_text_centered(today ? &font_ui_bold : &font_ui, cx, cy, num, WHITE, 0);
+        gfx_text_centered(today ? &font_ui_bold : &font_ui, cx, cy, num, today ? WHITE : TEXT, 0);
     }
 }
 
@@ -422,7 +431,7 @@ static void draw_wallpaper_card(void)
 
     ui_glass(x, y, w, h, 20);
     if (hover)
-        gfx_round_rect(x, y, w, h, 20, 0xFFFFFF, 14);
+        ui_hover(x, y, w, h, 20, 14);
 
     const unsigned int *thumb = wallpaper_thumbnail(wallpaper_current());
 
@@ -437,13 +446,13 @@ static void draw_wallpaper_card(void)
     }
     else
     {
-        gfx_round_rect(x + 14, y + 14, 80, 46, 6, 0x10203F, 255);
+        gfx_round_rect(x + 14, y + 14, 80, 46, 6, theme.divider, 255);
     }
 
-    gfx_text(&font_ui_bold, x + 108, y + 18, "Wallpaper", WHITE);
+    gfx_text(&font_ui_bold, x + 108, y + 18, "Wallpaper", TEXT);
     gfx_text(&font_small, x + 108, y + 40,
              wallpaper_count() ? wallpaper_name(wallpaper_current()) : "Default", TEXT_DIM);
-    gfx_mask(x + w - 28, y + (h - glyph_right.h) / 2, &glyph_right, WHITE, hover ? 255 : 140);
+    gfx_mask(x + w - 28, y + (h - glyph_right.h) / 2, &glyph_right, TEXT, hover ? 255 : 130);
 }
 
 static void draw_center_logo(void)
@@ -506,29 +515,29 @@ static int desktop_icon_hit(void)
 
 static void draw_dock(void)
 {
-    gfx_round_rect(dock_x, dock_y, dock_w, dock_h, dock_h / 2, 0x081430, 200);
-    gfx_gradient_v(dock_x + 38, dock_y + 1, dock_w - 76, dock_h / 2, 0x5AA2FF, 0x081430, 26);
+    gfx_round_rect(dock_x, dock_y, dock_w, dock_h, dock_h / 2, theme.dock, theme.dock_alpha);
+    gfx_gradient_v(dock_x + 38, dock_y + 1, dock_w - 76, dock_h / 2, ACCENT_GLOW, theme.dock, 22);
     ui_glow_outline(dock_x, dock_y, dock_w, dock_h, dock_h / 2, ACCENT_GLOW);
 
     /* Matrix Hub button. */
     int hy = dock_y + (dock_h - 56) / 2;
     int hub_hover = mouse_in(hub_btn_x, hy, 56, 56);
 
-    gfx_round_rect(hub_btn_x, hy, 56, 56, 16, hub_hover ? 0x1C3A78 : 0x112552, 255);
+    gfx_round_rect(hub_btn_x, hy, 56, 56, 16, gfx_mix(0x0A1224, ACCENT, hub_hover ? 110 : 70), 255);
     ui_glow_outline(hub_btn_x, hy, 56, 56, 16, ACCENT);
     gfx_image(hub_btn_x + (56 - logo_small.w) / 2, hy + (56 - logo_small.h) / 2, &logo_small);
 
     /* Search box. */
-    gfx_round_rect(search.x, search.y, search.w, search.h, 22, 0x000000, 90);
+    gfx_round_rect(search.x, search.y, search.w, search.h, 22, theme.field, theme.light ? 230 : 120);
     gfx_round_outline(search.x, search.y, search.w, search.h, 22,
-                      search_focused ? ACCENT_GLOW : GLASS_EDGE, search_focused ? 230 : 60);
+                      search_focused ? ACCENT_GLOW : theme.edge, search_focused ? 230 : theme.edge_alpha + 5);
     gfx_mask(search.x + 16, search.y + (search.h - glyph_search.h) / 2, &glyph_search, TEXT_DIM, 255);
 
     int ty = search.y + (search.h - font_ui.height) / 2;
 
     if (search.text[0] || search_focused)
     {
-        int end = gfx_text(&font_ui, search.x + 42, ty, search.text, WHITE);
+        int end = gfx_text(&font_ui, search.x + 42, ty, search.text, TEXT);
 
         if (search_focused)
             gfx_fill(end + 1, search.y + 12, 2, search.h - 24, ACCENT_GLOW);
@@ -540,7 +549,7 @@ static void draw_dock(void)
 
     /* Divider. */
     int div_x = search_x + search_w + 16;
-    gfx_fill(div_x, dock_y + 18, 1, dock_h - 36, 0x3A4A70);
+    gfx_fill(div_x, dock_y + 18, 1, dock_h - 36, theme.divider);
 
     /* App icons, with a dot under the ones that are open. */
     for (int i = 0; i < DOCK_APPS; i++)
@@ -558,7 +567,7 @@ static void draw_dock(void)
         gfx_image(ix, iy, icon);
 
         if (windows[app].open)
-            gfx_circle(ix + DOCK_ICON / 2, dock_y + dock_h - 7, 2, WHITE, 230);
+            gfx_circle(ix + DOCK_ICON / 2, dock_y + dock_h - 7, 2, TEXT, 230);
     }
 }
 
@@ -877,13 +886,15 @@ void desktop_run(void)
         while (ui_next_event(&e))
             handle_event(&e);
 
-        /* Clock: redraw when the minute changes. */
+        /* Clock: redraw when the minute (or second, if shown) changes. */
         int h, m, s;
         rtc_read(&h, &m, &s);
 
-        if (m != clock_minute_shown)
+        int stamp = settings_get(SET_SECONDS) ? m * 60 + s : m;
+
+        if (stamp != clock_minute_shown)
         {
-            clock_minute_shown = m;
+            clock_minute_shown = stamp;
             refresh_date();
             needs_redraw = 1;
         }

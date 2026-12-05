@@ -292,7 +292,7 @@ static void cmd_date(void)
 
     rtc_read_date(&y, &mo, &d);
     rtc_read(&h, &mi, &s);
-    str_time_12h(t, h, mi);
+    format_clock(t, h, mi, s);
 
     str_copy(line, weekday_names[day_of_week(y, mo, d)], sizeof(line));
     str_append(line, ", ", sizeof(line));
@@ -467,7 +467,8 @@ void terminal_draw(struct window *w)
     int x = w->x + 1, y = w->y + TITLE_BAR + 1;
     int width = w->w - 2, height = w->h - TITLE_BAR - 2;
 
-    gfx_blend(x, y, width, height, 0x03060E, 170);
+    /* The terminal stays dark in every mode. */
+    gfx_fill(x, y, width, height, 0x070A12);
 
     int rows = (height - 24) / LINE_H;      /* includes the prompt line */
     int history_rows = rows - 1;

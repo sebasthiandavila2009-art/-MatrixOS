@@ -1,65 +1,107 @@
 /*
- * MatrixOS Settings app and Matrix Hub (about this MatrixBook)
+ * MatrixOS Settings app and Matrix Hub
+ *
+ * Every option here changes the whole system straight away and is saved
+ * to disk (see settings.c / theme.c / account.c):
+ *
+ *   Wallpaper    desktop + login background, and the "auto" accent
+ *   Appearance   Blue / Dark / Light mode, accent colour
+ *   Account      avatar colour, username, password
+ *   Date & Time  12/24-hour clock, seconds, date in the top bar
+ *   Mouse        pointer speed, scroll speed
+ *   About        system information and storage
  */
 #include "../include/ui.h"
 
-#define THUMB_W WALLPAPER_THUMB_W
-#define THUMB_H WALLPAPER_THUMB_H
-#define THUMB_GAP 22
-#define THUMBS_PER_ROW 3
+enum { SEC_WALLPAPER, SEC_APPEARANCE, SEC_ACCOUNT, SEC_TIME, SEC_MOUSE, SEC_ABOUT, SEC_COUNT };
 
+static const char *const section_names[SEC_COUNT] = {
+    "Wallpaper", "Appearance", "Account", "Date & Time", "Mouse", "About",
+};
+
+static int section = SEC_WALLPAPER;
 static int applying = -1;
 
+/* Account section text fields. */
+static struct text_field name_field = { "Username", 0, "", ACCOUNT_NAME_MAX, 0, 0, 0, 0, 0 };
+static struct text_field pw_current = { "Current password", 0, "", ACCOUNT_PASSWORD_MAX, 1, 0, 0, 0, 0 };
+static struct text_field pw_new = { "New password", 0, "", ACCOUNT_PASSWORD_MAX, 1, 0, 0, 0, 0 };
+static struct text_field pw_confirm = { "Confirm new password", 0, "", ACCOUNT_PASSWORD_MAX, 1, 0, 0, 0, 0 };
+static struct text_field *const account_fields[4] = { &name_field, &pw_current, &pw_new, &pw_confirm };
+static int focus = -1;
+static const char *message = 0;
+static int message_ok = 0;
 
-/* ========================================
-   Settings
-   ======================================== */
+#define NAV_W 184
+#define THUMB_W WALLPAPER_THUMB_W
+#define THUMB_H WALLPAPER_THUMB_H
 
-static void thumb_pos(struct window *w, int i, int *x, int *y)
+
+/* ---------- layout ---------- */
+
+struct area { int x, y, w, h; };
+
+static void content_area(struct window *w, struct area *a)
 {
-    int row_w = THUMBS_PER_ROW * THUMB_W + (THUMBS_PER_ROW - 1) * THUMB_GAP;
-    int left = w->x + (w->w - row_w) / 2;
-
-    *x = left + (i % THUMBS_PER_ROW) * (THUMB_W + THUMB_GAP);
-    *y = w->y + TITLE_BAR + 52 + (i / THUMBS_PER_ROW) * (THUMB_H + 36);
+    a->x = w->x + NAV_W + 28;
+    a->y = w->y + TITLE_BAR + 20;
+    a->w = w->w - NAV_W - 28 - 24;
+    a->h = w->h - TITLE_BAR - 40;
 }
 
-static int logout_button(struct window *w, int *x, int *y)
+static void nav_item(struct window *w, int i, int *x, int *y)
 {
-    *x = w->x + w->w - 24 - 110;
-    *y = w->y + w->h - 24 - 38;
-    return 1;
+    *x = w->x + 12;
+    *y = w->y + TITLE_BAR + 14 + i * 44;
 }
 
-void settings_draw(struct window *w)
+static void section_title(struct area *a, const char *title)
 {
-    int count = wallpaper_count();
-    int left = w->x + 24;
+    gfx_text(&font_title, a->x, a->y, title, TEXT);
+}
 
-    gfx_text(&font_title, left, w->y + TITLE_BAR + 16, "Wallpaper", WHITE);
+static void label(int x, int y, const char *text)
+{
+    gfx_text(&font_ui_bold, x, y, text, TEXT);
+}
 
-    if (count == 0)
+
+/* ---------- Wallpaper ---------- */
+
+static void thumb_pos(struct area *a, int i, int *x, int *y)
+{
+    int gap = (a->w - 3 * THUMB_W) / 2;
+
+    *x = a->x + (i % 3) * (THUMB_W + gap);
+    *y = a->y + 48 + (i / 3) * (THUMB_H + 40);
+}
+
+static void draw_wallpaper(struct area *a)
+{
+    section_title(a, "Wallpaper");
+
+    if (wallpaper_count() == 0)
     {
-        gfx_text(&font_ui, left, w->y + TITLE_BAR + 56,
-                 "No wallpapers on this disk.", TEXT_DIM);
+        gfx_text(&font_ui, a->x, a->y + 48, "No wallpapers on this disk.", TEXT_DIM);
+        return;
     }
 
-    for (int i = 0; i < count; i++)
+    for (int i = 0; i < wallpaper_count(); i++)
     {
         int x, y;
         const unsigned int *thumb = wallpaper_thumbnail(i);
         int current = i == wallpaper_current();
 
-        thumb_pos(w, i, &x, &y);
+        thumb_pos(a, i, &x, &y);
 
         if (thumb)
             gfx_pixels(x, y, THUMB_W, THUMB_H, thumb);
         else
-            gfx_fill(x, y, THUMB_W, THUMB_H, 0x10203F);
+            gfx_fill(x, y, THUMB_W, THUMB_H, theme.divider);
 
         /* Round the corners by painting the window colour over them. */
-        gfx_round_outline(x - 1, y - 1, THUMB_W + 2, THUMB_H + 2, 10, 0x0A1224, 255);
-        gfx_round_outline(x, y, THUMB_W, THUMB_H, 9, 0x0A1224, 255);
+        gfx_round_outline(x - 1, y - 1, THUMB_W + 2, THUMB_H + 2, 10, theme.window, 255);
+        gfx_round_outline(x, y, THUMB_W, THUMB_H, 9, theme.window, 255);
 
         if (current)
         {
@@ -69,7 +111,7 @@ void settings_draw(struct window *w)
         }
         else if (mouse_in(x, y, THUMB_W, THUMB_H))
         {
-            gfx_round_outline(x - 2, y - 2, THUMB_W + 4, THUMB_H + 4, 11, 0xFFFFFF, 140);
+            gfx_round_outline(x - 2, y - 2, THUMB_W + 4, THUMB_H + 4, 11, TEXT, 140);
         }
 
         if (i == applying)
@@ -80,62 +122,597 @@ void settings_draw(struct window *w)
         }
 
         gfx_text_centered(current ? &font_ui_bold : &font_ui, x + THUMB_W / 2,
-                          y + THUMB_H + 9, wallpaper_name(i), current ? WHITE : TEXT_DIM, 0);
+                          y + THUMB_H + 10, wallpaper_name(i), current ? TEXT : TEXT_DIM, 0);
+    }
+}
+
+
+/* ---------- Appearance ---------- */
+
+#define MODE_CARD_W 160
+#define MODE_CARD_H 100
+#define ACCENT_ROW  286         /* swatch row, from the content top */
+
+static void mode_card_pos(struct area *a, int i, int *x, int *y)
+{
+    int gap = (a->w - 3 * MODE_CARD_W) / 2;
+
+    *x = a->x + i * (MODE_CARD_W + gap);
+    *y = a->y + 74;
+}
+
+/* A tiny picture of a window in each mode. */
+static void draw_mode_preview(int x, int y, int mode)
+{
+    static const color_t bg[3] = { 0x0A1630, 0x1A1C21, 0xE4E8EF };
+    static const color_t panel[3] = { 0x0D1A38, 0x2A2D34, 0xFFFFFF };
+    static const color_t line[3] = { 0x8FB4FF, 0x9AA0AA, 0x8A94AA };
+
+    gfx_round_rect(x, y, MODE_CARD_W, MODE_CARD_H, 12, bg[mode], 255);
+    gfx_round_rect(x + 14, y + 14, MODE_CARD_W - 28, MODE_CARD_H - 28, 8, panel[mode], 255);
+    gfx_round_rect(x + 24, y + 26, 50, 6, 3, line[mode], 255);
+    gfx_round_rect(x + 24, y + 40, 90, 5, 2, line[mode], 140);
+    gfx_round_rect(x + 24, y + 52, 70, 5, 2, line[mode], 140);
+    gfx_round_rect(x + MODE_CARD_W - 62, y + MODE_CARD_H - 34, 34, 12, 6, ACCENT, 255);
+}
+
+static void swatch_pos(struct area *a, int i, int *cx, int *cy)
+{
+    *cx = a->x + 18 + i * 44;
+    *cy = a->y + ACCENT_ROW;
+}
+
+static void draw_appearance(struct area *a)
+{
+    static const char *const modes[3] = { "Blue", "Dark", "Light" };
+    int mode = settings_get(SET_MODE);
+    int accent = settings_get(SET_ACCENT);
+
+    section_title(a, "Appearance");
+    label(a->x, a->y + 44, "Mode");
+
+    for (int i = 0; i < 3; i++)
+    {
+        int x, y;
+        mode_card_pos(a, i, &x, &y);
+
+        draw_mode_preview(x, y, i);
+
+        if (i == mode)
+            ui_glow_outline(x - 3, y - 3, MODE_CARD_W + 6, MODE_CARD_H + 6, 14, ACCENT_GLOW);
+        else if (mouse_in(x, y, MODE_CARD_W, MODE_CARD_H))
+            gfx_round_outline(x - 2, y - 2, MODE_CARD_W + 4, MODE_CARD_H + 4, 13, TEXT, 140);
+
+        gfx_text_centered(i == mode ? &font_ui_bold : &font_ui, x + MODE_CARD_W / 2,
+                          y + MODE_CARD_H + 10, modes[i], i == mode ? TEXT : TEXT_DIM, 0);
     }
 
-    /* Account. */
-    int ay = w->y + w->h - 24 - 38;
+    char title[48];
+
+    str_copy(title, "Accent colour: ", sizeof(title));
+    str_append(title, accent_name(accent), sizeof(title));
+    if (accent == 0)
+        str_append(title, " (matches the wallpaper)", sizeof(title));
+    label(a->x, a->y + ACCENT_ROW - 50, title);
+
+    for (int i = 0; i <= ACCENT_COUNT; i++)
+    {
+        int cx, cy;
+        swatch_pos(a, i, &cx, &cy);
+        ui_swatch(cx, cy, 15, accent_color(i), i == accent);
+
+        if (i == 0)
+            gfx_text_centered(&font_ui_bold, cx, cy - font_ui_bold.height / 2, "A", WHITE, 0);
+    }
+
+    gfx_text(&font_small, a->x, a->y + ACCENT_ROW + 36,
+             "Changes buttons, highlights, the dock glow and selections everywhere.", TEXT_FAINT);
+}
+
+
+/* ---------- Account ---------- */
+
+#define AVATAR_ROW 144
+
+static void account_layout(struct area *a)
+{
+    int col2 = a->x + a->w / 2 + 12;
+    int fw = a->w / 2 - 12;
+
+    name_field.x = a->x; name_field.y = a->y + 200; name_field.w = fw - 84; name_field.h = 38;
+    pw_current.x = col2; pw_current.y = a->y + 72;  pw_current.w = fw; pw_current.h = 38;
+    pw_new.x = col2;     pw_new.y = a->y + 140;     pw_new.w = fw;     pw_new.h = 38;
+    pw_confirm.x = col2; pw_confirm.y = a->y + 208; pw_confirm.w = fw; pw_confirm.h = 38;
+}
+
+static void draw_account(struct area *a)
+{
+    section_title(a, "Account");
+    account_layout(a);
+
+    if (!account_exists())
+    {
+        gfx_text(&font_ui, a->x, a->y + 48,
+                 "You're using MatrixOS as a guest (no disk), so there's", TEXT_DIM);
+        gfx_text(&font_ui, a->x, a->y + 70, "no account to change.", TEXT_DIM);
+        return;
+    }
+
+    /* Avatar + name. */
     char initial[2];
     str_initial(initial, account_username());
+    gfx_circle(a->x + 28, a->y + 76, 28, avatar_color(), 255);
+    gfx_text_centered(&font_title, a->x + 28, a->y + 76 - font_title.height / 2, initial, WHITE, 0);
+    gfx_text(&font_title, a->x + 70, a->y + 56, account_username(), TEXT);
+    gfx_text(&font_small, a->x + 70, a->y + 84, "Signed in on this MatrixBook", TEXT_DIM);
 
-    gfx_fill(w->x + 24, ay - 18, w->w - 48, 1, 0x24345A);
-    gfx_circle(left + 19, ay + 19, 19, ACCENT, 255);
-    gfx_text_centered(&font_ui_bold, left + 19, ay + 19 - font_ui_bold.height / 2, initial, WHITE, 0);
-    gfx_text(&font_ui_bold, left + 50, ay + 2, account_username(), WHITE);
-    gfx_text(&font_small, left + 50, ay + 22,
-             account_exists() ? "Signed in on this MatrixBook" : "Guest (nothing is saved)", TEXT_DIM);
+    /* Avatar colour. */
+    gfx_text(&font_small, a->x, a->y + AVATAR_ROW - 30, "Avatar colour", TEXT_DIM);
 
-    int bx, by;
-    logout_button(w, &bx, &by);
-    ui_button(bx, by, 110, 38, "Log out", 0);
+    for (int i = 0; i <= ACCENT_COUNT; i++)
+    {
+        int cx = a->x + 13 + i * 32;
+
+        ui_swatch(cx, a->y + AVATAR_ROW, 11, i == 0 ? ACCENT : accent_color(i),
+                  i == settings_get(SET_AVATAR));
+    }
+
+    /* Username. */
+    field_draw(&name_field, focus == 0);
+    ui_small_button(name_field.x + name_field.w + 10, name_field.y + 3, 74, 32, "Rename", 1);
+
+    /* Password. */
+    label(pw_current.x, a->y + 34, "Change password");
+    field_draw(&pw_current, focus == 1);
+    field_draw(&pw_new, focus == 2);
+    field_draw(&pw_confirm, focus == 3);
+    ui_button(pw_confirm.x, pw_confirm.y + 54, pw_confirm.w, 38, "Change password", 1);
+
+    if (message)
+        gfx_text(&font_small, a->x, a->y + a->h - 70, message, message_ok ? SUCCESS : DANGER);
+
+    /* Log out. */
+    ui_button(a->x, a->y + a->h - 42, 120, 38, "Log out", 0);
+}
+
+static int valid_username(const char *name)
+{
+    if (!name[0])
+        return 0;
+
+    for (int i = 0; name[i]; i++)
+    {
+        char c = name[i];
+
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '_' || c == '-'))
+            return 0;
+    }
+
+    return 1;
+}
+
+static void do_rename(void)
+{
+    if (!valid_username(name_field.text))
+    {
+        message = "Usernames can use letters, numbers, - and _";
+        message_ok = 0;
+    }
+    else if (account_rename(name_field.text))
+    {
+        message = "Username changed";
+        message_ok = 1;
+        focus = -1;
+    }
+    else
+    {
+        message = "Couldn't save the new name to disk";
+        message_ok = 0;
+    }
+}
+
+static void do_change_password(void)
+{
+    if (str_len(pw_new.text) < 4)
+    {
+        message = "The new password needs at least 4 characters";
+        message_ok = 0;
+        focus = 2;
+        return;
+    }
+
+    if (!str_eq(pw_new.text, pw_confirm.text))
+    {
+        message = "The new passwords don't match";
+        message_ok = 0;
+        field_clear(&pw_confirm);
+        focus = 3;
+        return;
+    }
+
+    if (account_change_password(pw_current.text, pw_new.text))
+    {
+        message = "Password changed. Use the new one next time you log in.";
+        message_ok = 1;
+        focus = -1;
+    }
+    else
+    {
+        message = "The current password is wrong";
+        message_ok = 0;
+        focus = 1;
+    }
+
+    field_clear(&pw_current);
+    field_clear(&pw_new);
+    field_clear(&pw_confirm);
+}
+
+
+/* ---------- Date & Time ---------- */
+
+static const struct { int setting; const char *title; const char *detail; } time_options[3] = {
+    { SET_CLOCK_24H, "24-hour clock", "Show 23:24 instead of 11:24 PM" },
+    { SET_SECONDS, "Show seconds", "Add seconds to the clock" },
+    { SET_SHOW_DATE, "Show the date", "Show the date next to the time in the top bar" },
+};
+
+static void toggle_row_pos(struct area *a, int i, int *y)
+{
+    *y = a->y + 150 + i * 64;
+}
+
+static void draw_time(struct area *a)
+{
+    int h, m, s, year, month, day;
+    char text[24], date[48], num[8];
+
+    section_title(a, "Date & Time");
+
+    rtc_read(&h, &m, &s);
+    rtc_read_date(&year, &month, &day);
+    format_clock(text, h, m, s);
+
+    str_copy(date, weekday_names[day_of_week(year, month, day)], sizeof(date));
+    str_append(date, ", ", sizeof(date));
+    str_append(date, month_names[month - 1], sizeof(date));
+    str_append(date, " ", sizeof(date));
+    str_number(num, (unsigned int)day);
+    str_append(date, num, sizeof(date));
+    str_append(date, ", ", sizeof(date));
+    str_number(num, (unsigned int)year);
+    str_append(date, num, sizeof(date));
+
+    ui_hover(a->x, a->y + 44, a->w, 84, 14, 14);
+    gfx_text(&font_title, a->x + 20, a->y + 60, text, TEXT);
+    gfx_text(&font_ui, a->x + 20, a->y + 92, date, TEXT_DIM);
+
+    for (int i = 0; i < 3; i++)
+    {
+        int y;
+        toggle_row_pos(a, i, &y);
+
+        gfx_text(&font_ui_bold, a->x, y + 4, time_options[i].title, TEXT);
+        gfx_text(&font_small, a->x, y + 26, time_options[i].detail, TEXT_DIM);
+        ui_toggle(a->x + a->w - 44, y + 8, settings_get(time_options[i].setting));
+
+        if (i < 2)
+            gfx_fill(a->x, y + 52, a->w, 1, theme.divider);
+    }
+}
+
+
+/* ---------- Mouse ---------- */
+
+static const char *const speeds[3] = { "Slow", "Normal", "Fast" };
+
+static void draw_mouse(struct area *a)
+{
+    section_title(a, "Mouse");
+
+    label(a->x, a->y + 50, "Pointer speed");
+    gfx_text(&font_small, a->x, a->y + 72, "How far the pointer moves when you move the mouse", TEXT_DIM);
+    ui_segmented(a->x, a->y + 96, 330, 40, speeds, 3, settings_get(SET_MOUSE_SPEED));
+
+    label(a->x, a->y + 170, "Scroll speed");
+    gfx_text(&font_small, a->x, a->y + 192, "How far lists and the Terminal move per wheel notch", TEXT_DIM);
+    ui_segmented(a->x, a->y + 216, 330, 40, speeds, 3, settings_get(SET_SCROLL_SPEED));
+}
+
+
+/* ---------- About ---------- */
+
+static void info_row(int x, int y, int w, const char *name, const char *value)
+{
+    gfx_text(&font_ui, x, y, name, TEXT_DIM);
+    gfx_text(&font_ui, x + w - gfx_text_width(&font_ui, value), y, value, TEXT);
+}
+
+static void usage_bar(int x, int y, int w, unsigned int used, unsigned int total)
+{
+    int fill = total ? (int)(used * (unsigned int)w / total) : 0;   /* used is KB or a count: no overflow */
+
+    if (fill > w) fill = w;
+    if (fill < 6 && used) fill = 6;
+
+    gfx_round_rect(x, y, w, 8, 4, theme.divider, 255);
+    if (fill)
+        gfx_round_rect(x, y, fill, 8, 4, ACCENT, 255);
+}
+
+static void draw_about(struct area *a)
+{
+    char value[64], num[12];
+    int left = a->x, w = a->w;
+
+    gfx_image(left, a->y, &logo_medium);
+    gfx_text_spaced(&font_brand, left + logo_medium.w + 18, a->y + 6, "MATRIX OS", TEXT, 5);
+    gfx_text(&font_small, left + logo_medium.w + 18, a->y + 32, "Version 4.1 - MatrixBook", TEXT_DIM);
+
+    int y = a->y + 72;
+
+    str_number(value, (unsigned int)screen_width);
+    str_append(value, " x ", sizeof(value));
+    str_number(num, (unsigned int)screen_height);
+    str_append(value, num, sizeof(value));
+    info_row(left, y, w, "Display", value);
+
+    unsigned int used, free_bytes;
+    memory_heap_stats(&used, &free_bytes);
+    str_number(value, used / 1024 / 1024);
+    str_append(value, " MB used of ", sizeof(value));
+    str_number(num, memory_total_kb() / 1024);
+    str_append(value, num, sizeof(value));
+    str_append(value, " MB", sizeof(value));
+    info_row(left, y + 34, w, "Memory", value);
+    usage_bar(left, y + 58, w, used / 1024, memory_total_kb());
+
+    int files, max_files;
+    unsigned int bytes;
+    matrixfs_stats(&files, &max_files, &bytes);
+    str_number(value, (unsigned int)files);
+    str_append(value, " of ", sizeof(value));
+    str_number(num, (unsigned int)max_files);
+    str_append(value, num, sizeof(value));
+    str_append(value, " items, ", sizeof(value));
+    str_number(num, bytes);
+    str_append(value, num, sizeof(value));
+    str_append(value, " bytes of text", sizeof(value));
+    info_row(left, y + 84, w, "Storage", value);
+    usage_bar(left, y + 108, w, (unsigned int)files, (unsigned int)max_files);
+
+    if (ata_present())
+    {
+        str_number(value, ata_sector_count() / 2048);
+        str_append(value, " MB disk, ", sizeof(value));
+        str_append(value, matrixfs_disk_status() == 1 ? "files are saved" : "saving failed",
+                   sizeof(value));
+    }
+    else
+        str_copy(value, "No disk (memory only)", sizeof(value));
+    info_row(left, y + 134, w, "Disk", value);
+
+    info_row(left, y + 168, w, "Account", account_username());
+
+    unsigned int seconds = timer_ticks() / TIMER_HZ;
+    str_number(value, seconds / 60);
+    str_append(value, " min ", sizeof(value));
+    str_number(num, seconds % 60);
+    str_append(value, num, sizeof(value));
+    str_append(value, " s", sizeof(value));
+    info_row(left, y + 202, w, "Uptime", value);
+}
+
+
+/* ---------- window ---------- */
+
+void settings_draw(struct window *w)
+{
+    struct area a;
+
+    /* Section list. */
+    gfx_fill(w->x + NAV_W + 8, w->y + TITLE_BAR + 1, 1, w->h - TITLE_BAR - 2, theme.divider);
+
+    for (int i = 0; i < SEC_COUNT; i++)
+    {
+        int x, y;
+        nav_item(w, i, &x, &y);
+
+        if (i == section)
+            gfx_round_rect(x, y, NAV_W - 12, 36, 10, ACCENT, 255);
+        else if (mouse_in(x, y, NAV_W - 12, 36))
+            ui_hover(x, y, NAV_W - 12, 36, 10, 22);
+
+        gfx_text(i == section ? &font_ui_bold : &font_ui, x + 14, y + (36 - font_ui.height) / 2,
+                 section_names[i], i == section ? WHITE : TEXT);
+    }
+
+    content_area(w, &a);
+    gfx_set_clip(a.x - 6, a.y - 6, a.w + 12, a.h + 12);
+
+    switch (section)
+    {
+    case SEC_WALLPAPER:  draw_wallpaper(&a); break;
+    case SEC_APPEARANCE: draw_appearance(&a); break;
+    case SEC_ACCOUNT:    draw_account(&a); break;
+    case SEC_TIME:       draw_time(&a); break;
+    case SEC_MOUSE:      draw_mouse(&a); break;
+    case SEC_ABOUT:      draw_about(&a); break;
+    }
+
+    gfx_reset_clip();
+}
+
+static void open_section(int s)
+{
+    section = s;
+    focus = -1;
+    message = 0;
+
+    if (s == SEC_ACCOUNT)
+    {
+        field_set(&name_field, account_username());
+        field_clear(&pw_current);
+        field_clear(&pw_new);
+        field_clear(&pw_confirm);
+    }
 }
 
 void settings_event(struct window *w, struct event *e)
 {
-    if (e->type == EVENT_MOVE)
+    struct area a;
+
+    content_area(w, &a);
+
+    if (e->type == EVENT_MOVE || e->type == EVENT_RELEASE)
         return;
 
     desktop_request_redraw();
 
-    if (e->type != EVENT_PRESS)
-        return;
-
-    int bx, by;
-    logout_button(w, &bx, &by);
-
-    if (mouse_in(bx, by, 110, 38))
+    if (e->type == EVENT_KEY)
     {
-        desktop_logout();
+        if (section != SEC_ACCOUNT || focus < 0 || !account_exists())
+            return;
+
+        if (e->key == '\t')
+        {
+            focus = (focus + 1) % 4;
+            return;
+        }
+
+        if (e->key == 27)
+        {
+            focus = -1;
+            return;
+        }
+
+        if (field_key(account_fields[focus], e->key))
+        {
+            if (focus == 0)
+                do_rename();
+            else if (focus < 3)
+                focus++;
+            else
+                do_change_password();
+        }
         return;
     }
 
-    for (int i = 0; i < wallpaper_count(); i++)
+    if (e->type != EVENT_PRESS)
+        return;
+
+    for (int i = 0; i < SEC_COUNT; i++)
     {
         int x, y;
-        thumb_pos(w, i, &x, &y);
+        nav_item(w, i, &x, &y);
 
-        if (mouse_in(x, y, THUMB_W, THUMB_H) && i != wallpaper_current())
+        if (mouse_in(x, y, NAV_W - 12, 36))
         {
-            /* Show "Applying..." while it loads and scales. */
-            applying = i;
-            desktop_request_redraw();
-            settings_draw(w);
-            graphics_present();
-
-            wallpaper_set(i);
-            applying = -1;
+            open_section(i);
             return;
         }
+    }
+
+    switch (section)
+    {
+    case SEC_WALLPAPER:
+        for (int i = 0; i < wallpaper_count(); i++)
+        {
+            int x, y;
+            thumb_pos(&a, i, &x, &y);
+
+            if (mouse_in(x, y, THUMB_W, THUMB_H) && i != wallpaper_current())
+            {
+                /* Show "Applying..." while it loads and scales. */
+                applying = i;
+                settings_draw(w);
+                graphics_present();
+                wallpaper_set(i);
+                applying = -1;
+                return;
+            }
+        }
+        break;
+
+    case SEC_APPEARANCE:
+        for (int i = 0; i < 3; i++)
+        {
+            int x, y;
+            mode_card_pos(&a, i, &x, &y);
+
+            if (mouse_in(x, y, MODE_CARD_W, MODE_CARD_H))
+                settings_set(SET_MODE, i);
+        }
+
+        for (int i = 0; i <= ACCENT_COUNT; i++)
+        {
+            int cx, cy;
+            swatch_pos(&a, i, &cx, &cy);
+
+            if (mouse_in(cx - 18, cy - 18, 36, 36))
+                settings_set(SET_ACCENT, i);
+        }
+        break;
+
+    case SEC_ACCOUNT:
+        if (!account_exists())
+            break;
+
+        account_layout(&a);
+        focus = -1;
+
+        for (int i = 0; i <= ACCENT_COUNT; i++)
+        {
+            int cx = a.x + 13 + i * 32;
+
+            if (mouse_in(cx - 14, a.y + AVATAR_ROW - 14, 28, 28))
+                settings_set(SET_AVATAR, i);
+        }
+
+        for (int i = 0; i < 4; i++)
+        {
+            struct text_field *f = account_fields[i];
+
+            if (mouse_in(f->x, f->y, f->w, f->h))
+                focus = i;
+        }
+
+        if (mouse_in(name_field.x + name_field.w + 10, name_field.y, 74, 38))
+            do_rename();
+        else if (mouse_in(pw_confirm.x, pw_confirm.y + 54, pw_confirm.w, 38))
+            do_change_password();
+        else if (mouse_in(a.x, a.y + a.h - 42, 120, 38))
+            desktop_logout();
+        break;
+
+    case SEC_TIME:
+        for (int i = 0; i < 3; i++)
+        {
+            int y;
+            toggle_row_pos(&a, i, &y);
+
+            if (mouse_in(a.x, y, a.w, 52))
+            {
+                int id = time_options[i].setting;
+                settings_set(id, !settings_get(id));
+            }
+        }
+        break;
+
+    case SEC_MOUSE:
+    {
+        int hit = ui_segment_hit(a.x, a.y + 96, 330, 40, 3);
+
+        if (hit >= 0)
+            settings_set(SET_MOUSE_SPEED, hit);
+
+        hit = ui_segment_hit(a.x, a.y + 216, 330, 40, 3);
+
+        if (hit >= 0)
+            settings_set(SET_SCROLL_SPEED, hit);
+        break;
+    }
     }
 }
 
@@ -144,10 +721,10 @@ void settings_event(struct window *w, struct event *e)
    Matrix Hub
    ======================================== */
 
-static void info_row(int x, int y, int w, const char *label, const char *value)
+static void hub_row(int x, int y, int w, const char *name, const char *value)
 {
-    gfx_text(&font_ui, x, y, label, TEXT_DIM);
-    gfx_text(&font_ui, x + w - gfx_text_width(&font_ui, value), y, value, WHITE);
+    gfx_text(&font_ui, x, y, name, TEXT_DIM);
+    gfx_text(&font_ui, x + w - gfx_text_width(&font_ui, value), y, value, TEXT);
 }
 
 void hub_draw(struct window *w)
@@ -158,8 +735,8 @@ void hub_draw(struct window *w)
     int left = w->x + 40, width = w->w - 80;
 
     gfx_image(cx - logo_card.w / 2, y, &logo_card);
-    gfx_text_centered(&font_brand, cx, y + logo_card.h + 18, "MATRIX OS", WHITE, 5);
-    gfx_text_centered(&font_small, cx, y + logo_card.h + 44, "Version 4.0", TEXT_DIM, 0);
+    gfx_text_centered(&font_brand, cx, y + logo_card.h + 18, "MATRIX OS", TEXT, 5);
+    gfx_text_centered(&font_small, cx, y + logo_card.h + 44, "Version 4.1", TEXT_DIM, 0);
 
     int ry = y + logo_card.h + 80;
 
@@ -167,11 +744,11 @@ void hub_draw(struct window *w)
     str_append(value, " x ", sizeof(value));
     str_number(num, (unsigned int)screen_height);
     str_append(value, num, sizeof(value));
-    info_row(left, ry, width, "Display", value);
+    hub_row(left, ry, width, "Display", value);
 
     str_number(value, memory_total_kb() / 1024);
     str_append(value, " MB", sizeof(value));
-    info_row(left, ry + 28, width, "Memory", value);
+    hub_row(left, ry + 28, width, "Memory", value);
 
     if (ata_present())
     {
@@ -180,9 +757,9 @@ void hub_draw(struct window *w)
     }
     else
         str_copy(value, "None", sizeof(value));
-    info_row(left, ry + 56, width, "Disk", value);
+    hub_row(left, ry + 56, width, "Disk", value);
 
-    info_row(left, ry + 84, width, "Account", account_username());
+    hub_row(left, ry + 84, width, "Account", account_username());
 }
 
 void hub_event(struct window *w, struct event *e)

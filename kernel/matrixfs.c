@@ -526,3 +526,23 @@ int matrixfs_list(const char *parent, int *results, int max_results)
 
     return count;
 }
+
+/* How full the filesystem is: entries used, entry limit, bytes of file data. */
+void matrixfs_stats(int *used, int *max_entries, unsigned int *bytes)
+{
+    int u = 0;
+    unsigned int b = 0;
+
+    for (int i = 0; i < MATRIXFS_MAX_FILES; i++)
+    {
+        if (table[i].used)
+        {
+            u++;
+            b += table[i].size;
+        }
+    }
+
+    *used = u;
+    *max_entries = MATRIXFS_MAX_FILES;
+    *bytes = b;
+}

@@ -14,17 +14,41 @@ typedef unsigned int color_t;
 
 #define BLACK       0x000000
 #define WHITE       0xFFFFFF
-#define TEXT_DIM    0xA9B4CC      /* secondary text      */
-#define TEXT_FAINT  0x6F7C98      /* hints               */
-/* Accent colours follow the wallpaper (set in wallpaper.c). */
-extern color_t theme_accent;
-extern color_t theme_glow;
-#define ACCENT      theme_accent
-#define ACCENT_GLOW theme_glow
 #define DANGER      0xFF5A6A
 #define SUCCESS     0x4ADE80
-#define GLASS       0x0B1428      /* panel fill          */
-#define GLASS_EDGE  0x8FB4FF      /* panel border        */
+#define WARNING     0xFBBF24
+
+/*
+ * The theme: every colour the interface uses, set by theme_apply()
+ * from the Appearance settings (Blue / Dark / Light mode and the
+ * accent colour). Drawing code uses these instead of fixed colours so
+ * the whole system changes together.
+ */
+struct theme
+{
+    int light;                      /* 1 = light mode (dark text)    */
+    color_t accent, glow;           /* highlights                    */
+    color_t text, text_dim, text_faint;
+    color_t panel;  int panel_alpha;    /* glass widgets, sidebar     */
+    color_t window;                     /* window and card background */
+    color_t edge;   int edge_alpha;     /* panel borders              */
+    color_t field;                      /* text box background        */
+    color_t hover;                      /* hover overlay colour       */
+    color_t title_top, title_bottom;    /* window title bar gradient  */
+    color_t divider;
+    color_t dock;   int dock_alpha;
+    color_t shadow; int shadow_alpha;
+};
+
+extern struct theme theme;
+
+#define ACCENT      theme.accent
+#define ACCENT_GLOW theme.glow
+#define TEXT        theme.text
+#define TEXT_DIM    theme.text_dim
+#define TEXT_FAINT  theme.text_faint
+#define GLASS       theme.panel
+#define GLASS_EDGE  theme.edge
 
 /* ---------- port I/O ---------- */
 
@@ -182,11 +206,38 @@ const unsigned int *wallpaper_pixels(void);   /* screen-sized */
 const unsigned int *wallpaper_thumbnail(int index);
 void wallpaper_init(void);
 
-/* ---------- settings (kernel/settings.c) ---------- */
+/* ---------- settings (kernel/settings.c) and theme (kernel/theme.c) ---------- */
+
+enum setting_id
+{
+    SET_WALLPAPER,      /* index into the wallpaper pack         */
+    SET_MODE,           /* 0 Blue, 1 Dark, 2 Light               */
+    SET_ACCENT,         /* 0 follows wallpaper, 1.. ACCENT_COUNT */
+    SET_CLOCK_24H,      /* 0 = 12-hour, 1 = 24-hour              */
+    SET_SECONDS,        /* show seconds                          */
+    SET_SHOW_DATE,      /* date in the top bar                   */
+    SET_MOUSE_SPEED,    /* 0 slow, 1 normal, 2 fast              */
+    SET_SCROLL_SPEED,   /* 0 slow, 1 normal, 2 fast              */
+    SET_AVATAR,         /* 0 = accent colour, 1.. = preset       */
+    SET_COUNT
+};
+
+enum { MODE_BLUE, MODE_DARK, MODE_LIGHT };
+
+#define ACCENT_COUNT 7      /* presets after "auto" */
 
 void settings_load(void);
-int settings_wallpaper(void);
-void settings_set_wallpaper(int index);
+int settings_get(int id);
+void settings_set(int id, int value);       /* saves and applies */
+
+void theme_apply(void);
+const char *accent_name(int index);         /* 0 = "Auto" */
+color_t accent_color(int index);            /* 0 = from the wallpaper */
+color_t avatar_color(void);
+void wallpaper_accent(color_t *accent, color_t *glow);
+
+/* "11:24 PM" / "23:24" / with seconds, following the settings. */
+void format_clock(char *out, int hour, int minute, int second);
 
 /* ---------- input (drivers/keyboard.c, drivers/mouse.c) ---------- */
 
@@ -212,6 +263,7 @@ int matrixfs_rename(int index, const char *new_name);
 int matrixfs_write(int index, const char *data);
 int matrixfs_size(int index);
 int matrixfs_disk_status(void);
+void matrixfs_stats(int *used, int *max_entries, unsigned int *bytes);
 
 /* ---------- SHA-256 (sha256.c) ---------- */
 
@@ -238,6 +290,8 @@ int account_exists(void);
 const char *account_username(void);
 int account_create(const char *username, const char *password);
 int account_check_password(const char *password);
+int account_rename(const char *username);
+int account_change_password(const char *current, const char *new_password);
 void account_add_entropy(unsigned int value);
 
 /* ---------- kernel.c ---------- */
