@@ -718,52 +718,92 @@ void settings_event(struct window *w, struct event *e)
 
 
 /* ========================================
-   Matrix Hub
+   Matrix Hub: every app, ready to open
    ======================================== */
 
-static void hub_row(int x, int y, int w, const char *name, const char *value)
+#define HUB_COLS 4
+#define HUB_CELL_W 92
+#define HUB_CELL_H 96
+
+static int hub_items(int *items, int max)
 {
-    gfx_text(&font_ui, x, y, name, TEXT_DIM);
-    gfx_text(&font_ui, x + w - gfx_text_width(&font_ui, value), y, value, TEXT);
+    static const int builtin[3] = { APP_FILES, APP_TERMINAL, APP_SETTINGS };
+    int n = 0;
+
+    for (int i = 0; i < 3 && n < max; i++)
+        items[n++] = builtin[i];
+
+    for (int i = 0; i < app_count() && n < max; i++)
+        items[n++] = 100 + i;
+
+    return n;
+}
+
+static void hub_cell(struct window *w, int i, int *x, int *y)
+{
+    int grid_w = HUB_COLS * HUB_CELL_W;
+
+    *x = w->x + (w->w - grid_w) / 2 + (i % HUB_COLS) * HUB_CELL_W;
+    *y = w->y + TITLE_BAR + 70 + (i / HUB_COLS) * HUB_CELL_H;
+}
+
+static const char *item_name(int item)
+{
+    if (item >= 100)
+        return app_name(item - 100);
+
+    return item == APP_FILES ? "Files" : item == APP_TERMINAL ? "Terminal" : "Settings";
+}
+
+static int item_icon(int item)
+{
+    if (item >= 100)
+        return icon_for_app(item - 100);
+
+    return item == APP_FILES ? ICON_FILES : item == APP_TERMINAL ? ICON_TERMINAL : ICON_SETTINGS;
 }
 
 void hub_draw(struct window *w)
 {
-    int cx = w->x + w->w / 2;
-    int y = w->y + TITLE_BAR + 24;
-    char value[40], num[12];
-    int left = w->x + 40, width = w->w - 80;
+    int items[16];
+    int n = hub_items(items, 16);
 
-    gfx_image(cx - logo_card.w / 2, y, &logo_card);
-    gfx_text_centered(&font_brand, cx, y + logo_card.h + 18, "MATRIX OS", TEXT, 5);
-    gfx_text_centered(&font_small, cx, y + logo_card.h + 44, "Version 4.1", TEXT_DIM, 0);
+    gfx_image(w->x + 24, w->y + TITLE_BAR + 20, &logo_tiny);
+    gfx_text(&font_title, w->x + 24 + logo_tiny.w + 12, w->y + TITLE_BAR + 16, "Apps", TEXT);
 
-    int ry = y + logo_card.h + 80;
-
-    str_number(value, (unsigned int)screen_width);
-    str_append(value, " x ", sizeof(value));
-    str_number(num, (unsigned int)screen_height);
-    str_append(value, num, sizeof(value));
-    hub_row(left, ry, width, "Display", value);
-
-    str_number(value, memory_total_kb() / 1024);
-    str_append(value, " MB", sizeof(value));
-    hub_row(left, ry + 28, width, "Memory", value);
-
-    if (ata_present())
+    for (int i = 0; i < n; i++)
     {
-        str_number(value, ata_sector_count() / 2048);
-        str_append(value, " MB", sizeof(value));
-    }
-    else
-        str_copy(value, "None", sizeof(value));
-    hub_row(left, ry + 56, width, "Disk", value);
+        int x, y;
+        hub_cell(w, i, &x, &y);
 
-    hub_row(left, ry + 84, width, "Account", account_username());
+        if (mouse_in(x, y - 6, HUB_CELL_W, HUB_CELL_H - 6))
+            ui_hover(x + 4, y - 6, HUB_CELL_W - 8, HUB_CELL_H - 8, 14, 22);
+
+        draw_app_icon(item_icon(items[i]), x + (HUB_CELL_W - 52) / 2, y, 52);
+        gfx_text_centered(&font_small, x + HUB_CELL_W / 2, y + 60, item_name(items[i]), TEXT, 0);
+    }
+
+    gfx_text(&font_small, w->x + 24, w->y + w->h - 32,
+             "Apps run on their own: if one crashes, only that app closes.", TEXT_FAINT);
 }
 
 void hub_event(struct window *w, struct event *e)
 {
-    (void)w;
-    (void)e;
+    int items[16];
+    int n = hub_items(items, 16);
+
+    if (e->type != EVENT_PRESS)
+        return;
+
+    for (int i = 0; i < n; i++)
+    {
+        int x, y;
+        hub_cell(w, i, &x, &y);
+
+        if (mouse_in(x, y - 6, HUB_CELL_W, HUB_CELL_H - 6))
+        {
+            launch_item(items[i]);
+            return;
+        }
+    }
 }

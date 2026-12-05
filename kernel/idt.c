@@ -35,7 +35,7 @@ struct idt_pointer idt_descriptor;     /* used by idt_load in interrupts.asm */
 
 static irq_handler_t irq_handlers[16];
 
-extern unsigned int isr_stub_table[48];
+extern unsigned int isr_stub_table[49];
 extern void idt_load(void);
 
 static const char *exception_names[] = {
@@ -46,12 +46,12 @@ static const char *exception_names[] = {
     "ALIGNMENT CHECK", "MACHINE CHECK", "SIMD ERROR",
 };
 
-static void idt_set_gate(int n, unsigned int handler)
+static void idt_set_gate(int n, unsigned int handler, unsigned char flags)
 {
     idt[n].offset_low = handler & 0xFFFF;
     idt[n].selector = 0x08;            /* kernel code segment from the GDT */
     idt[n].zero = 0;
-    idt[n].flags = 0x8E;               /* present, ring 0, 32-bit interrupt gate */
+    idt[n].flags = flags;
     idt[n].offset_high = (handler >> 16) & 0xFFFF;
 }
 
@@ -92,6 +92,19 @@ void interrupt_dispatch(struct interrupt_frame *frame)
 {
     unsigned int n = frame->int_no;
 
+    if (n == SYSCALL_VECTOR)
+    {
+        syscall_dispatch(frame);
+        return;
+    }
+
+    /* A CPU exception inside an app closes the app, not the system. */
+    if (n < IRQ_BASE && (frame->cs & 3) == 3)
+    {
+        proc_fault(frame);
+        return;
+    }
+
     if (n < IRQ_BASE)
     {
         kernel_panic(
@@ -126,12 +139,20 @@ void interrupt_dispatch(struct interrupt_frame *frame)
     if (irq >= 8)
         outb(PIC2_COMMAND, PIC_EOI);
     outb(PIC1_COMMAND, PIC_EOI);
+
+    /* Timer tick while an app is running: make sure it isn't stuck. */
+    if (irq == 0 && (frame->cs & 3) == 3)
+        proc_timer(frame);
 }
 
 void interrupts_init(void)
 {
+    /* 0x8E: present, ring 0 only, 32-bit interrupt gate. */
     for (int i = 0; i < 48; i++)
-        idt_set_gate(i, isr_stub_table[i]);
+        idt_set_gate(i, isr_stub_table[i], 0x8E);
+
+    /* 0xEE: same, but apps (ring 3) may call it - the system call. */
+    idt_set_gate(SYSCALL_VECTOR, isr_stub_table[SYSCALL_VECTOR], 0xEE);
 
     idt_descriptor.limit = sizeof(idt) - 1;
     idt_descriptor.base = (unsigned int)idt;

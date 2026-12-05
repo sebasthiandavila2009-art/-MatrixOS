@@ -1,5 +1,5 @@
 // MatrixOS Kernel
-// Version 4.0 - 1280x720 full-colour desktop, wallpapers, Settings
+// Version 4.2 - Apps run as separate, protected programs
 //
 // kernel_main() sets up the hardware and services in order, then runs
 // the boot splash, the login screen and the desktop. The pieces live in:
@@ -56,6 +56,8 @@ void kernel_main(void)
     keyboard_init();
     mouse_init();
     memory_init();          /* before anything calls kmalloc */
+    cpu_init();             /* our own GDT with app segments + TSS */
+    paging_init();          /* memory protection for apps */
 
     theme_apply();          /* default colours until settings load */
 
@@ -68,6 +70,7 @@ void kernel_main(void)
     settings_load();
     wallpaper_init();       /* loads the wallpaper you picked */
     theme_apply();          /* colours from the Appearance settings */
+    apps_init();            /* find the apps on the disk */
 
     __asm__ volatile ("sti");
 

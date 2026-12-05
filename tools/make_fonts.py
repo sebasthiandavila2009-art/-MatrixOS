@@ -20,12 +20,18 @@ ASCII = ''.join(chr(c) for c in range(32, 127))
 UPPER = ' ABCDEFGHIJKLMNOPQRSTUVWXYZ'
 CLOCK = ' 0123456789:APM'
 
+# Codes 127-130 hold symbols ASCII doesn't have (see CHAR_* in matrix_abi.h).
+EXTRA = {127: '\u00d7', 128: '\u00f7', 129: '\u2212', 130: '\u232b'}   # x  /  -  backspace
+SYMBOLS = ''.join(EXTRA.values())
+DISPLAY = ' 0123456789.,-%Error' + SYMBOLS
+
 FONTS = [
     # name,          path,                        size, weight, charset
-    ('font_ui',      INTER + 'Inter-Regular.otf',  15, None, ASCII),
-    ('font_ui_bold', INTER + 'Inter-SemiBold.otf', 15, None, ASCII),
-    ('font_small',   INTER + 'Inter-Regular.otf',  12, None, ASCII),
-    ('font_title',   INTER + 'Inter-SemiBold.otf', 20, None, ASCII),
+    ('font_ui',      INTER + 'Inter-Regular.otf',  15, None, ASCII + SYMBOLS),
+    ('font_ui_bold', INTER + 'Inter-SemiBold.otf', 15, None, ASCII + SYMBOLS),
+    ('font_small',   INTER + 'Inter-Regular.otf',  12, None, ASCII + SYMBOLS),
+    ('font_title',   INTER + 'Inter-SemiBold.otf', 20, None, ASCII + SYMBOLS),
+    ('font_display', INTER + 'Inter-Light.otf',    46, None, DISPLAY),
     ('font_clock',   INTER + 'Inter-Medium.otf',   60, None, CLOCK),
     ('font_mono',    MONO,                         14, None, ASCII),
     ('font_brand',   MONTSERRAT,                   18, 500, UPPER),
@@ -42,8 +48,8 @@ def render_font(name, path, size, weight, charset):
     glyphs = []
     data = bytearray()
 
-    for code in range(32, 127):
-        ch = chr(code)
+    for code in range(32, 131):
+        ch = EXTRA.get(code, chr(code))
         if ch not in charset:
             glyphs.append((0, 0, 0, 0, 0, 0))
             continue
@@ -72,7 +78,7 @@ def render_font(name, path, size, weight, charset):
     if not data:
         out.append('    0')
     out.append('};')
-    out.append('static const struct glyph %s_glyphs[95] = {' % name)
+    out.append('static const struct glyph %s_glyphs[99] = {' % name)
     for g in glyphs:
         out.append('    {%d,%d,%d,%d,%d,%d},' % g)
     out.append('};')

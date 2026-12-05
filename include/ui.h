@@ -111,9 +111,14 @@ struct window
     const char *title;
 };
 
-extern struct window windows[APP_COUNT];
+/* Built-in apps first, then one window per running app (process). */
+#define WIN_COUNT (APP_COUNT + MAX_PROCS)
+#define WIN_PROC(pid) (APP_COUNT + (pid))
+
+extern struct window windows[WIN_COUNT];
 
 void window_open(int app);
+void launch_item(int item);         /* built-in APP_*, or 100 + installed app */
 void window_close(int app);
 int window_is_focused(int app);
 

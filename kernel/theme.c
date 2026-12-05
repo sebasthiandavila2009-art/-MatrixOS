@@ -7,6 +7,7 @@
 #include "../include/matrixos.h"
 
 struct theme theme;
+int theme_version = 0;
 
 static const struct { const char *name; color_t accent, glow; } accents[ACCENT_COUNT + 1] = {
     { "Auto",   0,        0        },     /* follows the wallpaper */
@@ -46,6 +47,8 @@ color_t avatar_color(void)
 void theme_apply(void)
 {
     int mode = settings_get(SET_MODE);
+
+    theme_version++;
     int accent = settings_get(SET_ACCENT);
 
     if (mode == MODE_LIGHT)

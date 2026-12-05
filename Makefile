@@ -23,6 +23,7 @@ IMAGE = $(BUILD)/matrixos.img
 C_SOURCES = kernel/kernel.c kernel/matrixfs.c kernel/lib.c \
             kernel/idt.c kernel/timer.c kernel/rtc.c kernel/memory.c \
             kernel/sha256.c kernel/account.c kernel/settings.c kernel/theme.c \
+            kernel/cpu.c kernel/proc.c kernel/appicons.c \
             kernel/wallpaper.c kernel/ui.c kernel/login.c kernel/desktop.c \
             kernel/files.c kernel/terminal.c kernel/settings_app.c \
             kernel/fonts.c kernel/icons.c \
@@ -33,6 +34,32 @@ C_OBJECTS = $(patsubst %.c,$(BUILD)/%.o,$(C_SOURCES))
 ASM_OBJECTS = $(BUILD)/kernel/entry.o $(BUILD)/kernel/interrupts.o
 
 STAGE2_SECTORS = 4
+
+.DEFAULT_GOAL := all
+
+# Keep app object files between builds (make would delete them).
+.PRECIOUS: $(BUILD)/apps/%.o
+
+# ---------- apps ----------
+# Each app is a separate program, linked to run at 0x40000000 and written
+# to its own 32KB slot on the disk (sector 1600 + slot * 64).
+APPS = calculator
+APP_SLOT_SECTOR = 1600
+APP_BINS = $(patsubst %,$(BUILD)/apps/%.app,$(APPS))
+
+$(BUILD)/apps/start.o: apps/start.asm
+	@mkdir -p $(dir $@)
+	$(ASM) -f elf32 $< -o $@
+
+$(BUILD)/apps/%.o: apps/%.c apps/matrix.h include/matrix_abi.h
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD)/apps/%.app: $(BUILD)/apps/start.o $(BUILD)/apps/%.o $(BUILD)/apps/matrix.o apps/app.ld
+	$(LD) -flavor gnu -m elf_i386 -T apps/app.ld -nostdlib -o $(BUILD)/apps/$*.elf \
+		$(BUILD)/apps/start.o $(BUILD)/apps/$*.o $(BUILD)/apps/matrix.o
+	$(LD) -flavor gnu -m elf_i386 -T apps/app.ld -nostdlib --oformat binary -o $@ \
+		$(BUILD)/apps/start.o $(BUILD)/apps/$*.o $(BUILD)/apps/matrix.o
 
 .PHONY: all run clean reset-disk
 
@@ -73,6 +100,7 @@ $(BUILD)/boot.bin: boot/boot.asm $(BUILD)/kernel.bin
 #   sectors 5-1000    kernel
 #   sector 1020       user account        sector 1021  settings
 #   sectors 1024+     MatrixFS (your saved files)
+#   sectors 1600+     apps, 64 sectors (32KB) each
 #   sectors 2048+     wallpaper pack (assets/wallpapers.bin)
 #
 # Rebuilding only rewrites the boot code, kernel and wallpapers, so the
@@ -80,13 +108,18 @@ $(BUILD)/boot.bin: boot/boot.asm $(BUILD)/kernel.bin
 # "make reset-disk" wipes them.
 DISK_SECTORS = 32768
 
-$(IMAGE): $(BUILD)/boot.bin $(BUILD)/stage2.bin $(BUILD)/kernel.bin assets/wallpapers.bin
+$(IMAGE): $(BUILD)/boot.bin $(BUILD)/stage2.bin $(BUILD)/kernel.bin assets/wallpapers.bin $(APP_BINS)
 	@test -f $(IMAGE) && [ $$(wc -c < $(IMAGE)) -ge $$(( $(DISK_SECTORS) * 512 )) ] || \
 		dd if=/dev/zero of=$(IMAGE) bs=512 count=$(DISK_SECTORS) status=none
 	dd if=$(BUILD)/boot.bin of=$(IMAGE) conv=notrunc status=none
 	dd if=$(BUILD)/stage2.bin of=$(IMAGE) bs=512 seek=1 conv=notrunc status=none
 	dd if=$(BUILD)/kernel.bin of=$(IMAGE) bs=512 seek=$$(( 1 + $(STAGE2_SECTORS) )) conv=notrunc status=none
 	dd if=assets/wallpapers.bin of=$(IMAGE) bs=512 seek=2048 conv=notrunc status=none
+	@slot=0; for app in $(APP_BINS); do \
+		dd if=/dev/zero of=$(IMAGE) bs=512 seek=$$(( $(APP_SLOT_SECTOR) + slot * 64 )) count=64 conv=notrunc status=none; \
+		dd if=$$app of=$(IMAGE) bs=512 seek=$$(( $(APP_SLOT_SECTOR) + slot * 64 )) conv=notrunc status=none; \
+		slot=$$((slot + 1)); \
+	done
 	@echo "Built $(IMAGE)"
 
 run: $(IMAGE)

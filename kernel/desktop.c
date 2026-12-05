@@ -8,15 +8,20 @@
  */
 #include "../include/ui.h"
 
-struct window windows[APP_COUNT] = {
+struct window windows[WIN_COUNT] = {
     [APP_FILES]    = { 0, 0, 0, 660, 440, "Files" },
     [APP_TERMINAL] = { 0, 0, 0, 680, 420, "Terminal" },
     [APP_SETTINGS] = { 0, 0, 0, 780, 520, "Settings" },
-    [APP_HUB]      = { 0, 0, 0, 420, 360, "Matrix Hub" },
+    [APP_HUB]      = { 0, 0, 0, 440, 360, "Matrix Hub" },
 };
 
 /* Bottom to top. */
-static int z_order[APP_COUNT];
+static int z_order[WIN_COUNT];
+
+/* Message shown at the top of the screen for a few seconds. */
+static char banner[96];
+static unsigned int banner_until = 0;
+static int theme_seen = -1;
 static int z_count = 0;
 
 static int needs_redraw = 1;
@@ -44,10 +49,71 @@ static int icons_x;
 #define SIDEBAR_STEP  58
 #define DOCK_ICON     52
 #define DOCK_GAP      12
-#define DOCK_APPS     3
+#define DOCK_BUILTIN  3
+#define DOCK_MAX      (DOCK_BUILTIN + MAX_APPS)
+#define INSTALLED(i)  (100 + (i))        /* dock id for installed app i */
 #define DESKTOP_ICONS 5
 
-static const int dock_apps[DOCK_APPS] = { APP_FILES, APP_TERMINAL, APP_SETTINGS };
+static const int dock_builtin[DOCK_BUILTIN] = { APP_FILES, APP_TERMINAL, APP_SETTINGS };
+
+/* What's in the dock: built-in apps, then the apps installed on disk. */
+static int dock_count(void)
+{
+    int n = DOCK_BUILTIN + app_count();
+    return n > DOCK_MAX ? DOCK_MAX : n;
+}
+
+static int dock_item(int i)
+{
+    return i < DOCK_BUILTIN ? dock_builtin[i] : INSTALLED(i - DOCK_BUILTIN);
+}
+
+static int icon_kind(int item)
+{
+    if (item >= 100)
+        return icon_for_app(item - 100);
+
+    return item == APP_FILES ? ICON_FILES
+         : item == APP_TERMINAL ? ICON_TERMINAL
+         : item == APP_SETTINGS ? ICON_SETTINGS
+         : ICON_HUB;
+}
+
+/* Is a dock item's window open? */
+static int item_open(int item)
+{
+    if (item >= 100)
+        return proc_for_app(item - 100) >= 0;
+
+    return windows[item].open;
+}
+
+/* Open a built-in app, or launch / focus an installed one. */
+void launch_item(int item)
+{
+    if (item < 100)
+    {
+        if (item == APP_FILES && !windows[APP_FILES].open)
+            files_open_path("/");
+        window_open(item);
+        return;
+    }
+
+    int pid = proc_for_app(item - 100);
+
+    if (pid >= 0)
+    {
+        if (windows[WIN_PROC(pid)].open)
+            window_open(WIN_PROC(pid));
+        return;
+    }
+
+    if (proc_launch(item - 100) < 0)
+    {
+        str_copy(banner, "Couldn't start the app (not enough memory or too many apps open)", sizeof(banner));
+        banner_until = timer_ticks() + TIMER_HZ * 4;
+    }
+}
 
 
 void desktop_request_redraw(void)
@@ -123,6 +189,10 @@ void window_open(int app)
 
 void window_close(int app)
 {
+    /* Closing an app's window ends the app. */
+    if (app >= APP_COUNT)
+        proc_kill(app - APP_COUNT);
+
     windows[app].open = 0;
     z_remove(app);
 
@@ -156,7 +226,9 @@ static void draw_window(int app)
     int title_x = w->x + 18;
     int icon_y = w->y + (TITLE_BAR - 22) / 2;
 
-    if (app == APP_FILES)
+    if (app >= APP_COUNT)
+        gfx_image(title_x, icon_y, &art_calculator_small);
+    else if (app == APP_FILES)
         gfx_image(title_x, icon_y, &icon_folder_small);
     else if (app == APP_TERMINAL)
         gfx_mask(title_x, icon_y, &glyph_terminal, 0x7CF0A8, 255);
@@ -181,12 +253,25 @@ static void draw_window(int app)
     /* Contents, clipped to the window body. */
     gfx_set_clip(w->x + 1, w->y + TITLE_BAR + 1, w->w - 2, w->h - TITLE_BAR - 2);
 
-    switch (app)
+    if (app >= APP_COUNT)
     {
-    case APP_FILES:    files_draw(w); break;
-    case APP_TERMINAL: terminal_draw(w); break;
-    case APP_SETTINGS: settings_draw(w); break;
-    case APP_HUB:      hub_draw(w); break;
+        /* An app's window: copy what it drew. */
+        int cw, ch;
+        const char *title;
+        const unsigned int *pixels;
+
+        if (proc_window(app - APP_COUNT, &cw, &ch, &title, &pixels))
+            gfx_blit(w->x + 1, w->y + TITLE_BAR + 1, cw, ch, pixels);
+    }
+    else
+    {
+        switch (app)
+        {
+        case APP_FILES:    files_draw(w); break;
+        case APP_TERMINAL: terminal_draw(w); break;
+        case APP_SETTINGS: settings_draw(w); break;
+        case APP_HUB:      hub_draw(w); break;
+        }
     }
 
     gfx_reset_clip();
@@ -195,6 +280,25 @@ static void draw_window(int app)
 static void app_event(int app, struct event *e)
 {
     struct window *w = &windows[app];
+
+    if (app >= APP_COUNT)
+    {
+        /* Translate to the app's own coordinates and queue it. */
+        struct app_event ev = { 0, mouse_x - w->x - 1, mouse_y - w->y - TITLE_BAR - 1, 0, 0 };
+
+        switch (e->type)
+        {
+        case EVENT_PRESS:   ev.type = EVENT_APP_MOUSE_DOWN; break;
+        case EVENT_RELEASE: ev.type = EVENT_APP_MOUSE_UP; break;
+        case EVENT_MOVE:    ev.type = EVENT_APP_MOUSE_MOVE; break;
+        case EVENT_WHEEL:   ev.type = EVENT_APP_WHEEL; ev.wheel = e->wheel; break;
+        case EVENT_KEY:     ev.type = EVENT_APP_KEY; ev.key = (unsigned char)e->key; break;
+        default: return;
+        }
+
+        proc_send_event(app - APP_COUNT, &ev);
+        return;
+    }
 
     switch (app)
     {
@@ -226,7 +330,7 @@ static void layout(void)
     dock_h = 76;
     search_w = 250;
     dock_w = 20 + 56 + 16 + search_w + 16 + 1 + 16
-           + DOCK_APPS * DOCK_ICON + (DOCK_APPS - 1) * DOCK_GAP + 22;
+           + dock_count() * DOCK_ICON + (dock_count() - 1) * DOCK_GAP + 22;
     dock_x = (screen_width - dock_w) / 2;
     dock_y = screen_height - dock_h - 26;
     hub_btn_x = dock_x + 20;
@@ -375,7 +479,7 @@ static void draw_welcome_card(void)
     gfx_text(&font_small, x + 34, y + 89,
              saved ? "Files are saved to disk" : "Files are in memory only", TEXT_DIM);
 
-    gfx_image(x + w - icon_hub.w - 16, y + 16, &icon_hub);
+    draw_app_icon(ICON_HUB, x + w - 52 - 16, y + 16, 52);
 }
 
 static void draw_calendar_card(void)
@@ -552,33 +656,30 @@ static void draw_dock(void)
     gfx_fill(div_x, dock_y + 18, 1, dock_h - 36, theme.divider);
 
     /* App icons, with a dot under the ones that are open. */
-    for (int i = 0; i < DOCK_APPS; i++)
+    for (int i = 0; i < dock_count(); i++)
     {
-        int app = dock_apps[i];
+        int item = dock_item(i);
         int ix = apps_x + i * (DOCK_ICON + DOCK_GAP);
         int iy = dock_y + (dock_h - DOCK_ICON) / 2 - 2;
-        const struct image *icon = app == APP_FILES ? &icon_files
-                                 : app == APP_TERMINAL ? &icon_terminal
-                                 : &icon_settings;
 
         if (mouse_in(ix, iy, DOCK_ICON, DOCK_ICON))
             iy -= 3;
 
-        gfx_image(ix, iy, icon);
+        draw_app_icon(icon_kind(item), ix, iy, DOCK_ICON);
 
-        if (windows[app].open)
+        if (item_open(item))
             gfx_circle(ix + DOCK_ICON / 2, dock_y + dock_h - 7, 2, TEXT, 230);
     }
 }
 
 static int dock_app_hit(void)
 {
-    for (int i = 0; i < DOCK_APPS; i++)
+    for (int i = 0; i < dock_count(); i++)
     {
         int ix = apps_x + i * (DOCK_ICON + DOCK_GAP);
 
         if (mouse_in(ix, dock_y + 8, DOCK_ICON, dock_h - 16))
-            return dock_apps[i];
+            return dock_item(i);
     }
 
     return -1;
@@ -599,6 +700,17 @@ static void render(void)
 
     for (int i = 0; i < z_count; i++)
         draw_window(z_order[i]);
+
+    /* Message banner (e.g. an app that crashed). */
+    if (banner_until && timer_ticks() < banner_until)
+    {
+        int bw = gfx_text_width(&font_ui, banner) + 56;
+        int bx = (screen_width - bw) / 2;
+
+        ui_glass_strong(bx, 18, bw, 40, 20);
+        gfx_circle(bx + 22, 38, 5, DANGER, 255);
+        gfx_text(&font_ui, bx + 36, 38 - font_ui.height / 2, banner, TEXT);
+    }
 
     graphics_present();
     needs_redraw = 0;
@@ -633,6 +745,17 @@ static void run_search(void)
         {
             field_clear(&search);
             window_open(apps[i].app);
+            return;
+        }
+    }
+
+    /* An installed app? */
+    for (int i = 0; i < app_count(); i++)
+    {
+        if (starts_with_nocase(app_name(i), search.text))
+        {
+            field_clear(&search);
+            launch_item(100 + i);
             return;
         }
     }
@@ -706,13 +829,11 @@ static void desktop_press(void)
         return;
     }
 
-    int app = dock_app_hit();
+    int dock_hit = dock_app_hit();
 
-    if (app >= 0)
+    if (dock_hit >= 0)
     {
-        if (app == APP_FILES && !windows[APP_FILES].open)
-            files_open_path("/");
-        window_open(app);
+        launch_item(dock_hit);
         return;
     }
 
@@ -773,6 +894,15 @@ static void handle_event(struct event *e)
             if (w->y > screen_height - TITLE_BAR) w->y = screen_height - TITLE_BAR;
             if (w->x < 60 - w->w) w->x = 60 - w->w;
             if (w->x > screen_width - 60) w->x = screen_width - 60;
+        }
+
+        /* Apps get mouse moves over their own window (for hover effects). */
+        {
+            int app = window_at_mouse();
+
+            if (app >= APP_COUNT && dragging < 0 &&
+                mouse_y >= windows[app].y + TITLE_BAR)
+                app_event(app, e);
         }
 
         needs_redraw = 1;     /* hover effects */
@@ -851,6 +981,71 @@ static void handle_event(struct event *e)
    Main loop
    ======================================== */
 
+/* Open windows for apps that made one; close those whose app ended. */
+static void sync_app_windows(void)
+{
+    for (int pid = 0; pid < MAX_PROCS; pid++)
+    {
+        int win = WIN_PROC(pid);
+        struct window *w = &windows[win];
+        int cw, ch;
+        const char *title;
+        const unsigned int *pixels;
+
+        if (proc_window(pid, &cw, &ch, &title, &pixels))
+        {
+            w->w = cw + 2;
+            w->h = ch + TITLE_BAR + 2;
+            w->title = title;
+
+            if (!w->open)
+                window_open(win);
+        }
+        else if (w->open)
+        {
+            w->open = 0;
+            z_remove(win);
+
+            if (dragging == win)
+                dragging = -1;
+
+            needs_redraw = 1;
+        }
+    }
+}
+
+static void run_apps(void)
+{
+    /* Theme changed? Apps redraw in the new colours. */
+    if (theme_version != theme_seen)
+    {
+        theme_seen = theme_version;
+        proc_broadcast_redraw();
+    }
+
+    proc_run_ready();
+    sync_app_windows();
+
+    if (proc_take_dirty())
+        needs_redraw = 1;
+
+    const char *crash = proc_last_crash();
+
+    if (crash)
+    {
+        str_copy(banner, crash, sizeof(banner));
+        banner_until = timer_ticks() + TIMER_HZ * 5;
+        needs_redraw = 1;
+    }
+
+    /* Hide the banner when it's time. */
+    if (banner_until && timer_ticks() >= banner_until)
+    {
+        banner_until = 0;
+        needs_redraw = 1;
+    }
+}
+
 static void refresh_date(void)
 {
     rtc_read_date(&today_year, &today_month, &today_day);
@@ -886,6 +1081,8 @@ void desktop_run(void)
         while (ui_next_event(&e))
             handle_event(&e);
 
+        run_apps();
+
         /* Clock: redraw when the minute (or second, if shown) changes. */
         int h, m, s;
         rtc_read(&h, &m, &s);
@@ -911,6 +1108,10 @@ void desktop_run(void)
         }
     }
 
+    /* Logging out closes every window and ends every app. */
     while (z_count)
         window_close(z_order[0]);
+
+    for (int pid = 0; pid < MAX_PROCS; pid++)
+        proc_kill(pid);
 }

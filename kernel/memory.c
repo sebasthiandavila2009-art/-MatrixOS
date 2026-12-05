@@ -17,7 +17,7 @@
 #define E820_USABLE    1
 
 #define HEAP_START     0x100000          /* 1MB: above the BIOS / VGA area */
-#define HEAP_MAX_END   0xC0000000u       /* stay well clear of device memory */
+#define HEAP_MAX_END   0x40000000u       /* below the app window (APP_BASE) */
 #define FALLBACK_END   0x400000          /* 4MB if the BIOS gave no map */
 #define LOW_HEAP_START 0x30000           /* used only if A20 can't be enabled */
 #define LOW_HEAP_END   0x80000
@@ -265,4 +265,21 @@ void memory_heap_stats(unsigned int *used, unsigned int *free_bytes)
 int memory_a20_enabled(void)
 {
     return a20_enabled;
+}
+
+/*
+ * Allocate memory starting on an `align` boundary (a power of two).
+ * *raw gets the pointer to pass to kfree() later.
+ */
+void *kmalloc_aligned(unsigned int size, unsigned int align, void **raw)
+{
+    unsigned char *p = kmalloc(size + align);
+
+    *raw = p;
+
+    if (!p)
+        return 0;
+
+    unsigned int a = ((unsigned int)p + align - 1) & ~(align - 1);
+    return (void *)a;
 }

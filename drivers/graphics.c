@@ -35,6 +35,11 @@ static int pitch = 0;
 static int bytes_per_pixel = 4;
 static unsigned int *backbuffer = 0;
 
+/* Where drawing goes: normally the back buffer, or an app's surface. */
+static unsigned int *target = 0;
+static int target_w = 0;
+static int target_h = 0;
+
 static int clip_x0, clip_y0, clip_x1, clip_y1;
 
 #define CURSOR_W 12
@@ -80,7 +85,7 @@ int graphics_init(void)
     if (!backbuffer)
         return 0;
 
-    gfx_reset_clip();
+    gfx_target_screen();
     gfx_fill(0, 0, screen_width, screen_height, BLACK);
     graphics_present();
     return 1;
@@ -91,6 +96,19 @@ unsigned int *gfx_backbuffer(void)
     return backbuffer;
 }
 
+void gfx_target(unsigned int *buffer, int w, int h)
+{
+    target = buffer;
+    target_w = w;
+    target_h = h;
+    gfx_reset_clip();
+}
+
+void gfx_target_screen(void)
+{
+    gfx_target(backbuffer, screen_width, screen_height);
+}
+
 
 /* ---------- clipping ---------- */
 
@@ -98,16 +116,16 @@ void gfx_set_clip(int x, int y, int w, int h)
 {
     clip_x0 = x < 0 ? 0 : x;
     clip_y0 = y < 0 ? 0 : y;
-    clip_x1 = x + w > screen_width ? screen_width : x + w;
-    clip_y1 = y + h > screen_height ? screen_height : y + h;
+    clip_x1 = x + w > target_w ? target_w : x + w;
+    clip_y1 = y + h > target_h ? target_h : y + h;
 }
 
 void gfx_reset_clip(void)
 {
     clip_x0 = 0;
     clip_y0 = 0;
-    clip_x1 = screen_width;
-    clip_y1 = screen_height;
+    clip_x1 = target_w;
+    clip_y1 = target_h;
 }
 
 /* Clip a rectangle; returns 0 if nothing is left. */
@@ -151,7 +169,7 @@ static inline void plot(int x, int y, color_t c, int alpha)
     if (alpha <= 0 || !in_clip(x, y))
         return;
 
-    unsigned int *p = &backbuffer[y * screen_width + x];
+    unsigned int *p = &target[y * target_w + x];
     *p = alpha >= 255 ? c : blend(*p, c, alpha);
 }
 
@@ -170,7 +188,7 @@ void gfx_fill(int x, int y, int w, int h, color_t c)
         return;
 
     for (int row = 0; row < h; row++)
-        fill32(&backbuffer[(y + row) * screen_width + x], c, w);
+        fill32(&target[(y + row) * target_w + x], c, w);
 }
 
 void gfx_blend(int x, int y, int w, int h, color_t c, int alpha)
@@ -186,7 +204,7 @@ void gfx_blend(int x, int y, int w, int h, color_t c, int alpha)
 
     for (int row = 0; row < h; row++)
     {
-        unsigned int *p = &backbuffer[(y + row) * screen_width + x];
+        unsigned int *p = &target[(y + row) * target_w + x];
 
         for (int i = 0; i < w; i++)
             p[i] = blend(p[i], c, alpha);
@@ -342,6 +360,46 @@ void gfx_image_alpha(int x, int y, const struct image *img, int alpha)
     }
 }
 
+/* Draw an image's shape in one colour (its alpha channel only). */
+void gfx_image_tint(int x, int y, const struct image *img, color_t c)
+{
+    for (int row = 0; row < img->h; row++)
+        for (int col = 0; col < img->w; col++)
+        {
+            int a = (int)(img->px[row * img->w + col] >> 24);
+
+            if (a)
+                plot(x + col, y + row, c, a);
+        }
+}
+
+/* Rounded rectangle filled with a top-to-bottom gradient. */
+void gfx_round_gradient(int x, int y, int w, int h, int r, color_t top, color_t bottom, int alpha)
+{
+    if (r * 2 > w) r = w / 2;
+    if (r * 2 > h) r = h / 2;
+
+    for (int row = 0; row < h; row++)
+    {
+        color_t c = blend(top, bottom, h > 1 ? row * 255 / (h - 1) : 0);
+        int py = y + row;
+
+        if (row >= r && row < h - r)
+        {
+            gfx_blend(x, py, w, 1, c, alpha);
+            continue;
+        }
+
+        gfx_blend(x + r, py, w - 2 * r, 1, c, alpha);
+
+        for (int px = x; px < x + r; px++)
+            plot(px, py, c, alpha * round_coverage(px, py, x, y, w, h, r) / 16);
+
+        for (int px = x + w - r; px < x + w; px++)
+            plot(px, py, c, alpha * round_coverage(px, py, x, y, w, h, r) / 16);
+    }
+}
+
 void gfx_image(int x, int y, const struct image *img)
 {
     gfx_image_alpha(x, y, img, 255);
@@ -367,6 +425,19 @@ void gfx_copy_screen(const unsigned int *pixels)
     copy32(backbuffer, pixels, screen_width * screen_height);
 }
 
+/* Copy an opaque 0xRRGGBB picture (e.g. an app's window) quickly. */
+void gfx_blit(int x, int y, int w, int h, const unsigned int *pixels)
+{
+    int cx = x, cy = y, cw = w, ch = h;
+
+    if (!clip(&cx, &cy, &cw, &ch))
+        return;
+
+    for (int row = 0; row < ch; row++)
+        copy32(&target[(cy + row) * target_w + cx],
+               &pixels[(cy - y + row) * w + (cx - x)], cw);
+}
+
 /* Draw a raw 0xRRGGBB picture of any size. */
 void gfx_pixels(int x, int y, int w, int h, const unsigned int *pixels)
 {
@@ -384,7 +455,11 @@ static const struct glyph *glyph_of(const struct font *f, char ch)
 {
     unsigned char c = (unsigned char)ch;
 
-    if (c < 32 || c > 126)
+    if (c < 32 || c > 130)
+        c = '?';
+
+    /* Characters a font doesn't have come out empty; show '?' instead. */
+    if (c > 126 && f->glyphs[c - 32].advance == 0)
         c = '?';
 
     return &f->glyphs[c - 32];
