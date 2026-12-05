@@ -99,18 +99,24 @@ $(BUILD)/boot.bin: boot/boot.asm $(BUILD)/kernel.bin
 #   sectors 1-4       stage 2
 #   sectors 5-1000    kernel
 #   sector 1020       user account        sector 1021  settings
-#   sectors 1024+     MatrixFS (your saved files)
+#   sectors 1024+     old MatrixFS 1 (copied into MatrixFS 2 on first boot)
 #   sectors 1600+     apps, 64 sectors (32KB) each
 #   sectors 2048+     wallpaper pack (assets/wallpapers.bin)
+#   sectors 16384+    MatrixFS 2 (your saved files) - to the end of the disk
 #
-# Rebuilding only rewrites the boot code, kernel and wallpapers, so the
-# files and account you saved in MatrixOS survive a rebuild.
-# "make reset-disk" wipes them.
-DISK_SECTORS = 32768
+# Rebuilding only rewrites the boot code, kernel, apps and wallpapers, so
+# the files and account you saved in MatrixOS survive a rebuild. An older,
+# smaller disk is made bigger without losing anything.
+# "make reset-disk" wipes everything.
+DISK_SECTORS = 131072
 
 $(IMAGE): $(BUILD)/boot.bin $(BUILD)/stage2.bin $(BUILD)/kernel.bin assets/wallpapers.bin $(APP_BINS)
-	@test -f $(IMAGE) && [ $$(wc -c < $(IMAGE)) -ge $$(( $(DISK_SECTORS) * 512 )) ] || \
-		dd if=/dev/zero of=$(IMAGE) bs=512 count=$(DISK_SECTORS) status=none
+	@if [ ! -f $(IMAGE) ]; then \
+		dd if=/dev/zero of=$(IMAGE) bs=512 count=$(DISK_SECTORS) status=none; \
+	elif [ $$(wc -c < $(IMAGE)) -lt $$(( $(DISK_SECTORS) * 512 )) ]; then \
+		echo "Making $(IMAGE) bigger ($$(( $(DISK_SECTORS) / 2048 )) MB), keeping your files"; \
+		dd if=/dev/zero of=$(IMAGE) bs=512 count=0 seek=$(DISK_SECTORS) status=none; \
+	fi
 	dd if=$(BUILD)/boot.bin of=$(IMAGE) conv=notrunc status=none
 	dd if=$(BUILD)/stage2.bin of=$(IMAGE) bs=512 seek=1 conv=notrunc status=none
 	dd if=$(BUILD)/kernel.bin of=$(IMAGE) bs=512 seek=$$(( 1 + $(STAGE2_SECTORS) )) conv=notrunc status=none

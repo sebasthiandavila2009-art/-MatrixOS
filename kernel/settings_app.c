@@ -448,7 +448,7 @@ static void draw_about(struct area *a)
 
     gfx_image(left, a->y, &logo_medium);
     gfx_text_spaced(&font_brand, left + logo_medium.w + 18, a->y + 6, "MATRIX OS", TEXT, 5);
-    gfx_text(&font_small, left + logo_medium.w + 18, a->y + 32, "Version 4.1 - MatrixBook", TEXT_DIM);
+    gfx_text(&font_small, left + logo_medium.w + 18, a->y + 32, "Version 4.3 - MatrixBook", TEXT_DIM);
 
     int y = a->y + 72;
 
@@ -469,18 +469,22 @@ static void draw_about(struct area *a)
     usage_bar(left, y + 58, w, used / 1024, memory_total_kb());
 
     int files, max_files;
-    unsigned int bytes;
-    matrixfs_stats(&files, &max_files, &bytes);
-    str_number(value, (unsigned int)files);
-    str_append(value, " of ", sizeof(value));
-    str_number(num, (unsigned int)max_files);
+    unsigned int bytes, total;
+    matrixfs_stats(&files, &max_files, &bytes, &total);
+    /* "1.2 MB of 55 MB used, 14 items" */
+    str_number(value, bytes / (1024 * 1024));
+    str_append(value, ".", sizeof(value));
+    str_number(num, bytes % (1024 * 1024) * 10 / (1024 * 1024));
     str_append(value, num, sizeof(value));
-    str_append(value, " items, ", sizeof(value));
-    str_number(num, bytes);
+    str_append(value, " MB of ", sizeof(value));
+    str_number(num, total / (1024 * 1024));
     str_append(value, num, sizeof(value));
-    str_append(value, " bytes of text", sizeof(value));
+    str_append(value, " MB used, ", sizeof(value));
+    str_number(num, (unsigned int)files);
+    str_append(value, num, sizeof(value));
+    str_append(value, files == 1 ? " item" : " items", sizeof(value));
     info_row(left, y + 84, w, "Storage", value);
-    usage_bar(left, y + 108, w, (unsigned int)files, (unsigned int)max_files);
+    usage_bar(left, y + 108, w, bytes / 1024, total / 1024);
 
     if (ata_present())
     {

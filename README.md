@@ -8,7 +8,7 @@ MatrixOS is being built to provide a modern, independent software platform desig
 
 ## Development Status
 
-**Version:** 1.2 (kernel 4.2)
+**Version:** 1.3 (kernel 4.3)
 **Status:** Early Development — boots to a full-colour 1280x720 desktop
 
 What works today:
@@ -34,11 +34,14 @@ What works today:
 - **Hardware:** interrupts (IDT/PIC), 100 Hz timer, CMOS clock, PS/2 keyboard
   (Shift/Caps Lock) and mouse (with scroll wheel), ATA hard disk
 - **Memory:** BIOS memory map, A20, `kmalloc`/`kfree` heap from 1MB
-- **MatrixFS:** files and folders saved to disk, so they survive a restart
+- **MatrixFS 2:** a block filesystem on the disk: up to 2,048 files and folders,
+  files up to 4MB, folders inside folders, and every change saved straight away.
+  Disks from older versions are made bigger and their files copied over automatically
 
-Terminal commands: `help`, `ls`, `cd`, `cat`, `touch`, `mkdir`, `rm`,
+Terminal commands: `help`, `ls`, `cd`, `pwd`, `cat`, `touch`, `mkdir`, `rm`,
 `write FILE TEXT`, `mem`, `disk`, `date`, `uptime`, `whoami`, `wallpaper [NAME]`,
-`apps`, `run NAME`, `about`, `clear`, `logout`, `exit`
+`apps`, `run NAME`, `about`, `clear`, `logout`, `exit`. File commands take paths:
+`cd Documents/Work`, `cd ..`, `cat /System/About MatrixOS.txt`
 
 ## Writing an app
 
@@ -71,7 +74,7 @@ app slot on the disk and shows up in the dock and Matrix Hub. See
 You need `nasm`, `clang`, `ld.lld` and `make` (on Windows, use WSL):
 
 ```sh
-make            # builds build/matrixos.img (a 16MB hard-disk image)
+make            # builds build/matrixos.img (a 64MB hard-disk image; an older, smaller one is made bigger, keeping your files)
 make run        # boots it in QEMU (qemu-system-i386)
 make reset-disk # wipes your saved files AND your account, then rebuilds
 ```
@@ -127,9 +130,10 @@ Fonts: Inter, DejaVu Sans Mono and Montserrat (free, open licences).
 | 5 - 1000  | Kernel                                   |
 | 1020      | User account (name, salt, password hash) |
 | 1021      | Settings (wallpaper, appearance, clock, mouse...) |
-| 1024+     | MatrixFS: superblock, file table, file contents |
+| 1024+     | Old MatrixFS 1 (only read once, to copy files over) |
 | 1600+     | Apps: 32KB slot each (Calculator is slot 0) |
 | 2048+     | Wallpaper pack (`assets/wallpapers.bin`) |
+| 16384+    | MatrixFS 2, to the end of the disk: superblock, block bitmap, 2,048 inodes, 4KB blocks |
 
 ## Project Structure
 
@@ -147,7 +151,7 @@ MatrixOS/
 ├── kernel/cpu.c         GDT, TSS, paging (app memory protection)
 ├── kernel/proc.c        Running apps, system calls, crash handling
 ├── kernel/memory.c      Memory map, A20, kmalloc/kfree
-├── kernel/matrixfs.c    Filesystem, saved to disk
+├── kernel/matrixfs.c    MatrixFS 2 filesystem, saved to disk
 ├── kernel/account.c, sha256.c, settings.c, theme.c, wallpaper.c
 ├── kernel/ui.c          Buttons, text fields, input events
 ├── kernel/login.c       Splash, account setup, login

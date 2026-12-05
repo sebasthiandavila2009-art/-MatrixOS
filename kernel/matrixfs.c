@@ -1,89 +1,118 @@
 /*
- * MatrixOS MatrixFS
- * Version 0.3 - Saved to disk
+ * MatrixOS MatrixFS 2
  *
- * Files live in memory while MatrixOS runs, and every change is written
- * straight to the hard disk, so they're still there after a restart.
- * Without a disk (or on a disk error) everything still works in memory.
+ * A real block filesystem on the hard disk:
  *
- * On-disk layout (sectors are 512 bytes, LBA = sector number):
+ *   - up to 2048 files and folders, each pointing at its folder by
+ *     number, so folders can be nested without name mix-ups
+ *   - files up to ~4MB, stored in 4KB blocks (12 direct blocks + one
+ *     block listing further blocks)
+ *   - every change is written to disk straight away
  *
- *   FS_START            superblock: magic "MXFS", version, sizes
- *   FS_START + 1 ..     entry table: 64 entries x 128 bytes (16 sectors)
- *   DATA_START ..       one 4KB slot (8 sectors) of file data per entry
+ * On-disk layout, starting at sector FS_START (a block is 4KB = 8 sectors):
  *
- * The kernel occupies sectors 1..1000, so the filesystem starts at 1024.
+ *   block 0           superblock ("MXF2", sizes)
+ *   block 1           block bitmap (1 bit per block, 1 = used)
+ *   blocks 2..65      inode table: 2048 inodes x 128 bytes
+ *   blocks 66..       file contents and block lists
+ *
+ * Inode 0 is the top folder ("/"). Files from MatrixFS 1 (sector 1024)
+ * are copied over the first time MatrixFS 2 starts. Without a disk,
+ * everything works the same, in memory only.
  */
 #include "../include/matrixos.h"
 
-#define MATRIXFS_MAX_FILES   64
-#define MATRIXFS_NAME_MAX    32
-#define MATRIXFS_DATA_MAX    4095               /* + NUL = one 4KB slot */
+#define SECTOR          512
+#define BLOCK           4096
+#define SECTORS_PER_BLOCK (BLOCK / SECTOR)
+#define FS_START        16384           /* sector: 8MB into the disk */
+#define FS_VERSION      2
+#define MAX_INODES      2048
+#define MAX_BLOCKS      (BLOCK * 8)     /* one bitmap block = 128MB */
+#define BITMAP_BLOCK    1
+#define INODE_BLOCK     2
+#define INODE_BLOCKS    (MAX_INODES * 128 / BLOCK)
+#define FIRST_DATA      (INODE_BLOCK + INODE_BLOCKS)
+#define DIRECT          12
+#define PER_INDIRECT    (BLOCK / 4)
+#define MAX_FILE_BLOCKS (DIRECT + PER_INDIRECT)
+#define MEMORY_BLOCKS   2048            /* 8MB "disk" without a real one */
 
-#define SECTOR_SIZE          512
-#define FS_START             1024
-#define FS_VERSION           1
-#define TABLE_START          (FS_START + 1)
-#define ENTRIES_PER_SECTOR   (SECTOR_SIZE / sizeof(struct disk_entry))
-#define TABLE_SECTORS        (MATRIXFS_MAX_FILES / ENTRIES_PER_SECTOR)
-#define SLOT_SECTORS         8
-#define DATA_START           (TABLE_START + TABLE_SECTORS)
-#define FS_END               (DATA_START + MATRIXFS_MAX_FILES * SLOT_SECTORS)
+#define V1_START        1024            /* MatrixFS 1, for migration */
+
+#define TYPE_FILE 1
+#define TYPE_DIR  2
+#define FLAG_PROTECTED 1                /* built-in folders */
 
 struct superblock
 {
-    char magic[4];
+    char magic[4];                      /* "MXF2" */
     unsigned int version;
-    unsigned int max_files;
-    unsigned int slot_sectors;
-    unsigned char reserved[SECTOR_SIZE - 16];
+    unsigned int block_count;
+    unsigned int inode_count;
 } __attribute__((packed));
 
-/* Exactly 128 bytes, 4 per sector. */
-struct disk_entry
+struct inode
 {
     unsigned char used;
-    unsigned char directory;
-    unsigned char reserved[2];
+    unsigned char type;
+    unsigned char flags;
+    unsigned char pad;
     unsigned int size;
-    char name[MATRIXFS_NAME_MAX];
-    char parent[MATRIXFS_NAME_MAX];
-    unsigned char padding[56];
-} __attribute__((packed));
+    unsigned int parent;
+    unsigned int direct[DIRECT];
+    unsigned int indirect;
+    char name[FS_NAME_MAX];
+} __attribute__((packed));              /* 128 bytes */
 
-static struct disk_entry table[MATRIXFS_MAX_FILES];
-static char *file_data[MATRIXFS_MAX_FILES];        /* kmalloc'd contents */
-static unsigned char sector_buffer[SLOT_SECTORS * SECTOR_SIZE];
-
-static int matrixfs_initialized = 0;
-static int disk_backed = 0;     /* 1 = changes are being saved */
+static struct inode *inodes = 0;        /* whole table, kept in memory */
+static unsigned char *bitmap = 0;       /* one block */
+static char *cache[MAX_INODES];         /* file contents read so far */
+static unsigned int block_count = 0;
+static int on_disk = 0;
 static int disk_error = 0;
+static int ready = 0;
+static unsigned char *memory_disk = 0;  /* without a disk */
 
 
 /* ========================================
-   Internal string helpers
+   Small helpers
    ======================================== */
 
-static void fs_copy(char *destination, const char *source)
+static void copy_name(char *dst, const char *src)
 {
     int i = 0;
 
-    while (source[i] && i < MATRIXFS_NAME_MAX - 1)
+    while (src[i] && i < FS_NAME_MAX - 1)
     {
-        destination[i] = source[i];
+        dst[i] = src[i];
         i++;
     }
 
-    destination[i] = 0;
+    while (i < FS_NAME_MAX)
+        dst[i++] = 0;
 }
 
-static int fs_equal(const char *a, const char *b)
+static int same(const char *a, const char *b)
+{
+    while (*a && *a == *b)
+    {
+        a++;
+        b++;
+    }
+
+    return *a == *b;
+}
+
+static int same_nocase(const char *a, const char *b)
 {
     while (*a && *b)
     {
-        if (*a != *b)
-            return 0;
+        char x = *a >= 'A' && *a <= 'Z' ? (char)(*a + 32) : *a;
+        char y = *b >= 'A' && *b <= 'Z' ? (char)(*b + 32) : *b;
 
+        if (x != y)
+            return 0;
         a++;
         b++;
     }
@@ -91,9 +120,9 @@ static int fs_equal(const char *a, const char *b)
     return *a == 0 && *b == 0;
 }
 
-static int fs_length(const char *s)
+static unsigned int length(const char *s)
 {
-    int n = 0;
+    unsigned int n = 0;
 
     while (s[n])
         n++;
@@ -101,448 +130,844 @@ static int fs_length(const char *s)
     return n;
 }
 
-static int valid_index(int index)
+static void zero(void *p, unsigned int n)
 {
-    return index >= 0 &&
-           index < MATRIXFS_MAX_FILES &&
-           table[index].used;
+    unsigned char *b = p;
+
+    while (n--)
+        *b++ = 0;
+}
+
+static void copy(void *dst, const void *src, unsigned int n)
+{
+    unsigned char *d = dst;
+    const unsigned char *s = src;
+
+    while (n--)
+        *d++ = *s++;
+}
+
+static int valid(int i)
+{
+    return inodes && i >= 0 && i < MAX_INODES && inodes[i].used;
+}
+
+static int good_name(const char *name)
+{
+    if (!name || !name[0])
+        return 0;
+
+    for (int k = 0; name[k]; k++)
+        if (name[k] == '/')
+            return 0;                   /* "/" separates folders in paths */
+
+    return !same(name, ".") && !same(name, "..");
 }
 
 
 /* ========================================
-   File contents (heap)
+   Block I/O
    ======================================== */
 
-static void set_data(int index, const char *data)
+static int read_block(unsigned int block, void *buf)
 {
-    int size = data ? fs_length(data) : 0;
+    if (block >= block_count)
+        return 0;
 
-    if (size > MATRIXFS_DATA_MAX)
-        size = MATRIXFS_DATA_MAX;
-
-    kfree(file_data[index]);
-    file_data[index] = 0;
-
-    if (size > 0)
+    if (!on_disk)
     {
-        file_data[index] = kmalloc(size + 1);
-
-        if (!file_data[index])
-            size = 0;       /* out of memory: keep the file, empty */
-        else
-        {
-            for (int i = 0; i < size; i++)
-                file_data[index][i] = data[i];
-
-            file_data[index][size] = 0;
-        }
+        copy(buf, memory_disk + block * BLOCK, BLOCK);
+        return 1;
     }
 
-    table[index].size = size;
+    return ata_read(FS_START + block * SECTORS_PER_BLOCK, SECTORS_PER_BLOCK, buf);
 }
 
-
-/* ========================================
-   Disk
-   ======================================== */
-
-static void disk_write(unsigned int lba, unsigned int count, const void *buffer)
+/* Write part of a block: count sectors starting at sector `first` in it. */
+static int write_part(unsigned int block, unsigned int first, unsigned int count,
+                      const void *buf)
 {
-    if (!disk_backed)
-        return;
+    if (block >= block_count)
+        return 0;
 
-    if (!ata_write(lba, count, buffer))
+    if (!on_disk)
+    {
+        copy(memory_disk + block * BLOCK + first * SECTOR, buf, count * SECTOR);
+        return 1;
+    }
+
+    if (!ata_write(FS_START + block * SECTORS_PER_BLOCK + first, count, buf))
+    {
         disk_error = 1;
-}
-
-/* Save one entry: its table sector, plus its contents. */
-static void save_entry(int index)
-{
-    int first = index - index % ENTRIES_PER_SECTOR;
-
-    if (!disk_backed)
-        return;
-
-    disk_write(TABLE_START + index / ENTRIES_PER_SECTOR, 1, &table[first]);
-
-    if (table[index].used && !table[index].directory && table[index].size > 0)
-    {
-        unsigned int bytes = table[index].size + 1;
-        unsigned int sectors = (bytes + SECTOR_SIZE - 1) / SECTOR_SIZE;
-
-        for (unsigned int i = 0; i < sectors * SECTOR_SIZE; i++)
-            sector_buffer[i] = i < table[index].size ? file_data[index][i] : 0;
-
-        disk_write(DATA_START + index * SLOT_SECTORS, sectors, sector_buffer);
-    }
-}
-
-static void save_everything(void)
-{
-    struct superblock *sb = (struct superblock *)sector_buffer;
-
-    for (unsigned int i = 0; i < SECTOR_SIZE; i++)
-        sector_buffer[i] = 0;
-
-    sb->magic[0] = 'M';
-    sb->magic[1] = 'X';
-    sb->magic[2] = 'F';
-    sb->magic[3] = 'S';
-    sb->version = FS_VERSION;
-    sb->max_files = MATRIXFS_MAX_FILES;
-    sb->slot_sectors = SLOT_SECTORS;
-
-    disk_write(FS_START, 1, sector_buffer);
-    disk_write(TABLE_START, TABLE_SECTORS, table);
-
-    for (int i = 0; i < MATRIXFS_MAX_FILES; i++)
-    {
-        if (table[i].used && !table[i].directory && table[i].size > 0)
-            save_entry(i);
-    }
-}
-
-/* Returns 1 if a valid MatrixFS was found and loaded. */
-static int load_from_disk(void)
-{
-    struct superblock *sb = (struct superblock *)sector_buffer;
-
-    if (!ata_read(FS_START, 1, sector_buffer))
         return 0;
-
-    if (sb->magic[0] != 'M' || sb->magic[1] != 'X' ||
-        sb->magic[2] != 'F' || sb->magic[3] != 'S' ||
-        sb->version != FS_VERSION ||
-        sb->max_files != MATRIXFS_MAX_FILES)
-    {
-        return 0;
-    }
-
-    if (!ata_read(TABLE_START, TABLE_SECTORS, table))
-        return 0;
-
-    for (int i = 0; i < MATRIXFS_MAX_FILES; i++)
-    {
-        /* Never trust lengths read from disk blindly. */
-        table[i].name[MATRIXFS_NAME_MAX - 1] = 0;
-        table[i].parent[MATRIXFS_NAME_MAX - 1] = 0;
-        file_data[i] = 0;
-
-        if (!table[i].used || table[i].directory)
-        {
-            table[i].size = 0;
-            continue;
-        }
-
-        if (table[i].size > MATRIXFS_DATA_MAX)
-            table[i].size = MATRIXFS_DATA_MAX;
-
-        if (table[i].size == 0)
-            continue;
-
-        unsigned int sectors = (table[i].size + 1 + SECTOR_SIZE - 1) / SECTOR_SIZE;
-
-        if (!ata_read(DATA_START + i * SLOT_SECTORS, sectors, sector_buffer))
-        {
-            table[i].size = 0;
-            continue;
-        }
-
-        sector_buffer[table[i].size] = 0;
-        set_data(i, (const char *)sector_buffer);
     }
 
     return 1;
 }
 
-
-/* ========================================
-   Filesystem initialization
-   ======================================== */
-
-static void make_entry(int index, int directory, const char *name,
-                       const char *parent, const char *data)
+static int write_block(unsigned int block, const void *buf)
 {
-    table[index].used = 1;
-    table[index].directory = (unsigned char)directory;
-    fs_copy(table[index].name, name);
-    fs_copy(table[index].parent, parent);
-    set_data(index, directory ? 0 : data);
+    return write_part(block, 0, SECTORS_PER_BLOCK, buf);
 }
 
-static void create_defaults(void)
+/* The inode table has 4 inodes per sector: write just that sector. */
+static void save_inode(int i)
 {
-    for (int i = 0; i < MATRIXFS_MAX_FILES; i++)
+    unsigned int sector = (unsigned int)i / 4;
+
+    write_part(INODE_BLOCK + sector / SECTORS_PER_BLOCK, sector % SECTORS_PER_BLOCK, 1,
+               &inodes[i - i % 4]);
+}
+
+static void save_bitmap(void)
+{
+    write_block(BITMAP_BLOCK, bitmap);
+}
+
+
+/* ========================================
+   Block allocation
+   ======================================== */
+
+static int block_used(unsigned int b)
+{
+    return bitmap[b / 8] & (1 << (b % 8));
+}
+
+static void set_block(unsigned int b, int used)
+{
+    if (b >= block_count)
+        return;
+
+    if (used)
+        bitmap[b / 8] |= (unsigned char)(1 << (b % 8));
+    else
+        bitmap[b / 8] &= (unsigned char)~(1 << (b % 8));
+}
+
+static unsigned int free_blocks(void)
+{
+    unsigned int n = 0;
+
+    for (unsigned int b = FIRST_DATA; b < block_count; b++)
+        if (!block_used(b))
+            n++;
+
+    return n;
+}
+
+static unsigned int next_free = FIRST_DATA;
+
+static unsigned int allocate_block(void)
+{
+    for (unsigned int k = 0; k < block_count - FIRST_DATA; k++)
     {
-        unsigned char *p = (unsigned char *)&table[i];
+        unsigned int b = next_free;
 
-        for (unsigned int k = 0; k < sizeof(table[i]); k++)
-            p[k] = 0;
+        next_free = next_free + 1 < block_count ? next_free + 1 : FIRST_DATA;
 
-        kfree(file_data[i]);
-        file_data[i] = 0;
+        if (!block_used(b))
+        {
+            set_block(b, 1);
+            return b;
+        }
     }
 
-    make_entry(0, 1, "System", "/", 0);
-    make_entry(1, 1, "Documents", "/", 0);
-    make_entry(2, 1, "Downloads", "/", 0);
-    make_entry(3, 0, "Welcome.txt", "Documents",
-               "Welcome to MatrixOS!\n\nOpen files from the Files app, "
-               "type to edit them and press Save.");
-    make_entry(4, 0, "About MatrixOS.txt", "System",
-               "MatrixOS is an independent operating system by MatrixOS Co.");
+    return 0;
 }
 
-void matrixfs_init(void)
+/* How many blocks a file currently holds (contents + block list). */
+static unsigned int blocks_held(int i)
 {
-    if (matrixfs_initialized)
-        return;
+    unsigned int blocks = (inodes[i].size + BLOCK - 1) / BLOCK;
 
-    matrixfs_initialized = 1;
-
-    disk_backed = ata_present() && ata_sector_count() >= FS_END;
-
-    if (disk_backed && load_from_disk())
-        return;
-
-    /* First boot (or no disk): start with the default folders. */
-    create_defaults();
-    save_everything();
+    return blocks + (inodes[i].indirect ? 1 : 0);
 }
 
-/* 1 = saving to disk, 0 = memory only, -1 = a disk write failed. */
-int matrixfs_disk_status(void)
+/* Give back every block a file uses. */
+static void release_blocks(int i)
 {
-    if (!disk_backed)
-        return 0;
+    struct inode *n = &inodes[i];
 
-    return disk_error ? -1 : 1;
+    for (int k = 0; k < DIRECT; k++)
+    {
+        if (n->direct[k])
+            set_block(n->direct[k], 0);
+        n->direct[k] = 0;
+    }
+
+    if (n->indirect)
+    {
+        unsigned int *list = kmalloc(BLOCK);
+
+        if (list && read_block(n->indirect, list))
+            for (int k = 0; k < PER_INDIRECT; k++)
+                if (list[k] >= FIRST_DATA)
+                    set_block(list[k], 0);
+
+        kfree(list);
+        set_block(n->indirect, 0);
+        n->indirect = 0;
+    }
+
+    n->size = 0;
 }
 
 
 /* ========================================
-   Find entry
+   File contents
    ======================================== */
 
-int matrixfs_find(const char *parent, const char *name)
+/* Read a whole file into memory (cached). Always NUL-terminated. */
+static char *load(int i)
 {
-    matrixfs_init();
+    if (cache[i])
+        return cache[i];
 
-    for (int i = 0; i < MATRIXFS_MAX_FILES; i++)
+    struct inode *n = &inodes[i];
+    unsigned int blocks = (n->size + BLOCK - 1) / BLOCK;
+    char *data = kmalloc(blocks * BLOCK + 1);
+    unsigned int *list = 0;
+
+    if (!data)
+        return 0;
+
+    if (blocks > DIRECT)
     {
-        if (!table[i].used)
+        list = kmalloc(BLOCK);
+
+        if (!list || !read_block(n->indirect, list))
+        {
+            kfree(list);
+            kfree(data);
+            return 0;
+        }
+    }
+
+    for (unsigned int k = 0; k < blocks; k++)
+    {
+        unsigned int b = k < DIRECT ? n->direct[k] : list[k - DIRECT];
+
+        if (b < FIRST_DATA || !read_block(b, data + k * BLOCK))
+            zero(data + k * BLOCK, BLOCK);
+    }
+
+    kfree(list);
+    data[n->size] = 0;
+    cache[i] = data;
+    return data;
+}
+
+int matrixfs_write_bytes(int i, const void *bytes, unsigned int size)
+{
+    if (!valid(i) || inodes[i].type != TYPE_FILE)
+        return 0;
+
+    struct inode *n = &inodes[i];
+    unsigned int blocks = (size + BLOCK - 1) / BLOCK;
+    unsigned int needed = blocks + (blocks > DIRECT ? 1 : 0);
+
+    if (blocks > MAX_FILE_BLOCKS || needed > free_blocks() + blocks_held(i))
+        return 0;                       /* too big, or the disk is full */
+
+    unsigned char *block = kmalloc(BLOCK);
+    unsigned int *list = blocks > DIRECT ? kmalloc(BLOCK) : 0;
+    char *copy_of = kmalloc(size + 1);
+
+    if (!block || !copy_of || (blocks > DIRECT && !list))
+    {
+        kfree(block);
+        kfree(list);
+        kfree(copy_of);
+        return 0;
+    }
+
+    release_blocks(i);
+
+    if (list)
+        zero(list, BLOCK);
+
+    const unsigned char *src = bytes;
+
+    for (unsigned int k = 0; k < blocks; k++)
+    {
+        unsigned int b = allocate_block();
+        unsigned int chunk = size - k * BLOCK < BLOCK ? size - k * BLOCK : BLOCK;
+
+        copy(block, src + k * BLOCK, chunk);
+        zero(block + chunk, BLOCK - chunk);
+        write_block(b, block);
+
+        if (k < DIRECT)
+            n->direct[k] = b;
+        else
+            list[k - DIRECT] = b;
+    }
+
+    if (list)
+    {
+        n->indirect = allocate_block();
+        write_block(n->indirect, list);
+    }
+
+    n->size = size;
+    kfree(block);
+    kfree(list);
+
+    save_inode(i);
+    save_bitmap();
+
+    /* Keep the new contents cached. */
+    copy(copy_of, src, size);
+    copy_of[size] = 0;
+    kfree(cache[i]);
+    cache[i] = copy_of;
+    return 1;
+}
+
+int matrixfs_write(int i, const char *text)
+{
+    if (!text)
+        text = "";
+
+    return matrixfs_write_bytes(i, text, length(text));
+}
+
+
+/* ========================================
+   Creating, formatting, mounting
+   ======================================== */
+
+static int new_inode(int parent, const char *name, int type, int flags)
+{
+    for (int i = 1; i < MAX_INODES; i++)
+    {
+        if (inodes[i].used)
             continue;
 
-        if (!fs_equal(table[i].parent, parent))
-            continue;
-
-        if (!fs_equal(table[i].name, name))
-            continue;
-
+        zero(&inodes[i], sizeof(inodes[i]));
+        inodes[i].used = 1;
+        inodes[i].type = (unsigned char)type;
+        inodes[i].flags = (unsigned char)flags;
+        inodes[i].parent = (unsigned int)parent;
+        copy_name(inodes[i].name, name);
+        save_inode(i);
         return i;
     }
 
     return -1;
 }
 
-static int matrixfs_find_free(void)
+static void format(void)
 {
-    for (int i = 0; i < MATRIXFS_MAX_FILES; i++)
+    unsigned char *block = kmalloc(BLOCK);
+
+    zero(inodes, MAX_INODES * sizeof(struct inode));
+    zero(bitmap, BLOCK);
+
+    for (unsigned int b = 0; b < FIRST_DATA; b++)
+        set_block(b, 1);
+
+    /* Inode 0: the top folder. */
+    inodes[0].used = 1;
+    inodes[0].type = TYPE_DIR;
+    inodes[0].flags = FLAG_PROTECTED;
+    copy_name(inodes[0].name, "/");
+
+    for (int b = 0; b < INODE_BLOCKS; b++)
+        write_block(INODE_BLOCK + b, (unsigned char *)inodes + b * BLOCK);
+
+    save_bitmap();
+
+    /* The superblock goes last: until it's there, the disk isn't "MXF2". */
+    if (block)
     {
-        if (!table[i].used)
-            return i;
+        struct superblock *sb = (struct superblock *)block;
+
+        zero(block, BLOCK);
+        sb->magic[0] = 'M'; sb->magic[1] = 'X'; sb->magic[2] = 'F'; sb->magic[3] = '2';
+        sb->version = FS_VERSION;
+        sb->block_count = block_count;
+        sb->inode_count = MAX_INODES;
+        write_block(0, block);
+        kfree(block);
     }
+}
+
+static int mount(void)
+{
+    unsigned char *block = kmalloc(BLOCK);
+    struct superblock *sb = (struct superblock *)block;
+    int ok = 0;
+
+    if (block && read_block(0, block) &&
+        sb->magic[0] == 'M' && sb->magic[1] == 'X' && sb->magic[2] == 'F' && sb->magic[3] == '2' &&
+        sb->version == FS_VERSION && sb->inode_count == MAX_INODES &&
+        sb->block_count > FIRST_DATA && sb->block_count <= block_count)
+    {
+        /* A disk that got bigger since: the extra space is simply free. */
+        ok = read_block(BITMAP_BLOCK, bitmap);
+
+        for (int b = 0; b < INODE_BLOCKS && ok; b++)
+            ok = read_block(INODE_BLOCK + b, (unsigned char *)inodes + b * BLOCK);
+
+        if (ok && sb->block_count < block_count)
+        {
+            for (unsigned int b = sb->block_count; b < block_count; b++)
+                set_block(b, 0);
+
+            sb->block_count = block_count;
+            write_block(0, block);
+            save_bitmap();
+        }
+    }
+
+    kfree(block);
+
+    if (!ok)
+        return 0;
+
+    /* Never trust what's on disk blindly. */
+    inodes[0].used = 1;
+    inodes[0].type = TYPE_DIR;
+
+    for (int i = 0; i < MAX_INODES; i++)
+    {
+        inodes[i].name[FS_NAME_MAX - 1] = 0;
+
+        if (inodes[i].parent >= MAX_INODES || (int)inodes[i].parent == i)
+            inodes[i].parent = 0;
+
+        if (inodes[i].size > (unsigned int)MAX_FILE_BLOCKS * BLOCK)
+            inodes[i].size = 0;
+    }
+
+    return 1;
+}
+
+/* Copy files from MatrixFS 1 (64 entries at sector 1024), if there are any. */
+static int import_v1(void)
+{
+    struct v1_entry
+    {
+        unsigned char used, directory, reserved[2];
+        unsigned int size;
+        char name[32];
+        char parent[32];
+        unsigned char padding[56];
+    } __attribute__((packed));
+
+    unsigned char *table = kmalloc(SECTOR * 17);
+    char *data = kmalloc(4096);
+    int imported = 0;
+
+    if (!on_disk || !table || !data || !ata_read(V1_START, 17, table) ||
+        table[0] != 'M' || table[1] != 'X' || table[2] != 'F' || table[3] != 'S')
+    {
+        kfree(table);
+        kfree(data);
+        return 0;
+    }
+
+    struct v1_entry *old = (struct v1_entry *)(table + SECTOR);
+    int mapped[64];
+
+    for (int i = 0; i < 64; i++)
+    {
+        mapped[i] = -1;
+        old[i].name[31] = 0;
+        old[i].parent[31] = 0;
+    }
+
+    /* Top level first, then whatever is inside, until nothing new appears. */
+    for (int round = 0; round < 64; round++)
+    {
+        int progress = 0;
+
+        for (int i = 0; i < 64; i++)
+        {
+            if (!old[i].used || mapped[i] >= 0 || !good_name(old[i].name))
+                continue;
+
+            int parent = -1;
+
+            if (same(old[i].parent, "/"))
+                parent = 0;
+            else
+                for (int j = 0; j < 64 && parent < 0; j++)
+                    if (mapped[j] >= 0 && old[j].directory && same(old[j].name, old[i].parent))
+                        parent = mapped[j];
+
+            if (parent < 0)
+                continue;
+
+            int existing = matrixfs_find(parent, old[i].name);
+
+            if (old[i].directory)
+                mapped[i] = existing >= 0 ? existing
+                                          : new_inode(parent, old[i].name, TYPE_DIR, 0);
+            else if (existing < 0)
+            {
+                unsigned int size = old[i].size > 4095 ? 4095 : old[i].size;
+
+                mapped[i] = new_inode(parent, old[i].name, TYPE_FILE, 0);
+
+                if (mapped[i] >= 0 && size && ata_read(V1_START + 17 + i * 8, 8, data))
+                    matrixfs_write_bytes(mapped[i], data, size);
+            }
+
+            progress = 1;
+
+            if (mapped[i] < 0)
+                mapped[i] = 0x7FFFFFFF;     /* couldn't copy: don't retry */
+            else
+                imported++;
+        }
+
+        if (!progress)
+            break;
+    }
+
+    kfree(table);
+    kfree(data);
+    return imported;
+}
+
+static int folder(int parent, const char *name, int flags)
+{
+    int i = matrixfs_find(parent, name);
+
+    if (i < 0)
+        i = new_inode(parent, name, TYPE_DIR, flags);
+    else if (flags && (inodes[i].type != TYPE_DIR || !(inodes[i].flags & flags)))
+    {
+        inodes[i].type = TYPE_DIR;
+        inodes[i].flags |= (unsigned char)flags;
+        save_inode(i);
+    }
+
+    return i;
+}
+
+static void create_defaults(int welcome)
+{
+    int system = folder(0, "System", FLAG_PROTECTED);
+    int documents = folder(0, "Documents", FLAG_PROTECTED);
+    folder(0, "Downloads", FLAG_PROTECTED);
+
+    if (!welcome)
+        return;
+
+    if (documents >= 0 && matrixfs_find(documents, "Welcome.txt") < 0)
+        matrixfs_create_file(documents, "Welcome.txt",
+            "Welcome to MatrixOS!\n\n"
+            "Open files from the Files app, type to edit them and press Save.\n"
+            "Folders can go inside folders, and files can be up to 4MB.");
+
+    if (system >= 0 && matrixfs_find(system, "About MatrixOS.txt") < 0)
+        matrixfs_create_file(system, "About MatrixOS.txt",
+            "MatrixOS is an independent operating system by MatrixOS Co.\n"
+            "Storage: MatrixFS 2.");
+}
+
+void matrixfs_init(void)
+{
+    if (ready)
+        return;
+
+    ready = 1;
+    inodes = kmalloc(MAX_INODES * sizeof(struct inode));
+    bitmap = kmalloc(BLOCK);
+
+    if (!inodes || !bitmap)
+        kernel_panic("NOT ENOUGH MEMORY FOR FILES", 0);
+
+    for (int i = 0; i < MAX_INODES; i++)
+        cache[i] = 0;
+
+    unsigned int disk = ata_present() ? ata_sector_count() : 0;
+
+    if (disk >= FS_START + (FIRST_DATA + 256) * SECTORS_PER_BLOCK)
+    {
+        on_disk = 1;
+        block_count = (disk - FS_START) / SECTORS_PER_BLOCK;
+
+        if (block_count > MAX_BLOCKS)
+            block_count = MAX_BLOCKS;
+
+        if (mount())
+        {
+            create_defaults(0);         /* in case one went missing */
+            return;
+        }
+
+        format();
+        create_defaults(import_v1() == 0);
+        return;
+    }
+
+    /* No disk (or one too small): keep everything in memory. */
+    on_disk = 0;
+    block_count = MEMORY_BLOCKS;
+    memory_disk = kmalloc(MEMORY_BLOCKS * BLOCK);
+
+    if (!memory_disk)
+        kernel_panic("NOT ENOUGH MEMORY FOR FILES", 1);
+
+    format();
+    create_defaults(1);
+}
+
+
+/* ========================================
+   Public API
+   ======================================== */
+
+int matrixfs_disk_status(void)
+{
+    if (!on_disk)
+        return 0;
+
+    return disk_error ? -1 : 1;
+}
+
+int matrixfs_find(int dir, const char *name)
+{
+    if (!valid(dir) || !name)
+        return -1;
+
+    for (int i = 1; i < MAX_INODES; i++)
+        if (inodes[i].used && (int)inodes[i].parent == dir && same(inodes[i].name, name))
+            return i;
 
     return -1;
 }
 
-
-/* ========================================
-   Create / delete / rename / write
-   ======================================== */
-
-static int create_entry(const char *parent, const char *name,
-                        int directory, const char *data)
+int matrixfs_list(int dir, int *results, int max)
 {
-    int index;
+    int n = 0;
 
-    matrixfs_init();
-
-    if (!name || !name[0] || !parent)
-        return -1;
-
-    if (matrixfs_find(parent, name) >= 0)
-        return -1;
-
-    index = matrixfs_find_free();
-
-    if (index < 0)
-        return -1;
-
-    make_entry(index, directory, name, parent, data);
-    save_entry(index);
-
-    return index;
-}
-
-int matrixfs_create_file(const char *parent, const char *name, const char *data)
-{
-    return create_entry(parent, name, 0, data);
-}
-
-int matrixfs_create_directory(const char *parent, const char *name)
-{
-    return create_entry(parent, name, 1, 0);
-}
-
-int matrixfs_delete(int index)
-{
-    matrixfs_init();
-
-    if (!valid_index(index))
+    if (!valid(dir))
         return 0;
 
-    /* The built-in root folders can't be deleted for now. */
-    if (index <= 2)
-        return 0;
+    for (int i = 1; i < MAX_INODES && n < max; i++)
+        if (inodes[i].used && (int)inodes[i].parent == dir)
+            results[n++] = i;
 
-    /*
-     * Refuse to delete a folder that still has things in it,
-     * otherwise its files would be left with no parent.
-     */
-    if (table[index].directory)
+    return n;
+}
+
+static int create(int dir, const char *name, int type)
+{
+    if (!valid(dir) || inodes[dir].type != TYPE_DIR || !good_name(name))
+        return -1;
+
+    if (matrixfs_find(dir, name) >= 0)
+        return -1;
+
+    return new_inode(dir, name, type, 0);
+}
+
+int matrixfs_create_file(int dir, const char *name, const char *data)
+{
+    int i = create(dir, name, TYPE_FILE);
+
+    if (i >= 0 && data && data[0] && !matrixfs_write(i, data))
     {
-        for (int i = 0; i < MATRIXFS_MAX_FILES; i++)
-        {
-            if (table[i].used && fs_equal(table[i].parent, table[index].name))
-                return 0;
-        }
+        matrixfs_delete(i);
+        return -1;
     }
 
-    kfree(file_data[index]);
-    file_data[index] = 0;
+    return i;
+}
 
-    unsigned char *p = (unsigned char *)&table[index];
+int matrixfs_create_directory(int dir, const char *name)
+{
+    return create(dir, name, TYPE_DIR);
+}
 
-    for (unsigned int k = 0; k < sizeof(table[index]); k++)
-        p[k] = 0;
+/* Is anything protected at or inside i? */
+static int holds_protected(int i, int depth)
+{
+    if (inodes[i].flags & FLAG_PROTECTED)
+        return 1;
 
-    save_entry(index);
+    if (inodes[i].type != TYPE_DIR || depth > 64)
+        return 0;
 
+    for (int k = 1; k < MAX_INODES; k++)
+        if (inodes[k].used && (int)inodes[k].parent == i && k != i && holds_protected(k, depth + 1))
+            return 1;
+
+    return 0;
+}
+
+static void remove_tree(int i, int depth)
+{
+    if (inodes[i].type == TYPE_DIR && depth < 64)
+        for (int k = 1; k < MAX_INODES; k++)
+            if (inodes[k].used && (int)inodes[k].parent == i && k != i)
+                remove_tree(k, depth + 1);
+
+    release_blocks(i);
+    kfree(cache[i]);
+    cache[i] = 0;
+    zero(&inodes[i], sizeof(inodes[i]));
+    save_inode(i);
+}
+
+/* Folders go with everything inside them. */
+int matrixfs_delete(int i)
+{
+    if (!valid(i) || i == 0 || holds_protected(i, 0))
+        return 0;
+
+    remove_tree(i, 0);
+    save_bitmap();
     return 1;
 }
 
-int matrixfs_rename(int index, const char *new_name)
+int matrixfs_rename(int i, const char *name)
 {
-    matrixfs_init();
-
-    if (!valid_index(index) || !new_name || !new_name[0] || index <= 2)
+    if (!valid(i) || i == 0 || (inodes[i].flags & FLAG_PROTECTED) || !good_name(name))
         return 0;
 
-    if (matrixfs_find(table[index].parent, new_name) >= 0)
+    int other = matrixfs_find((int)inodes[i].parent, name);
+
+    if (other >= 0 && other != i)
         return 0;
 
-    /* Renaming a folder: move its contents along with it. */
-    if (table[index].directory)
-    {
-        for (int i = 0; i < MATRIXFS_MAX_FILES; i++)
-        {
-            if (table[i].used && fs_equal(table[i].parent, table[index].name))
-            {
-                fs_copy(table[i].parent, new_name);
-                save_entry(i);
-            }
-        }
-    }
-
-    fs_copy(table[index].name, new_name);
-    save_entry(index);
-
+    copy_name(inodes[i].name, name);
+    save_inode(i);
     return 1;
 }
 
-int matrixfs_write(int index, const char *data)
+int matrixfs_is_directory(int i)
 {
-    matrixfs_init();
-
-    if (!valid_index(index) || table[index].directory)
-        return 0;
-
-    set_data(index, data ? data : "");
-    save_entry(index);
-
-    return 1;
+    return valid(i) && inodes[i].type == TYPE_DIR;
 }
 
-
-/* ========================================
-   Queries
-   ======================================== */
-
-int matrixfs_is_directory(int index)
+int matrixfs_is_protected(int i)
 {
-    return valid_index(index) ? table[index].directory : 0;
+    return valid(i) && (inodes[i].flags & FLAG_PROTECTED);
 }
 
-const char *matrixfs_name(int index)
+const char *matrixfs_name(int i)
 {
-    return valid_index(index) ? table[index].name : "";
+    return valid(i) ? inodes[i].name : "";
 }
 
-const char *matrixfs_parent(int index)
+int matrixfs_parent(int i)
 {
-    return valid_index(index) ? table[index].parent : "";
+    return valid(i) ? (int)inodes[i].parent : 0;
 }
 
-const char *matrixfs_read(int index)
+int matrixfs_size(int i)
 {
-    if (!valid_index(index) || table[index].directory || !file_data[index])
+    return valid(i) ? (int)inodes[i].size : 0;
+}
+
+const char *matrixfs_read(int i)
+{
+    if (!valid(i) || inodes[i].type != TYPE_FILE)
         return "";
 
-    return file_data[index];
+    char *data = load(i);
+    return data ? data : "";
 }
 
-int matrixfs_size(int index)
+/* "/Documents/Work" for a folder or file, "/" for the top. */
+void matrixfs_path(int i, char *out, int max)
 {
-    return valid_index(index) ? (int)table[index].size : 0;
-}
+    int chain[32];
+    int depth = 0;
+    int n = 0;
 
-int matrixfs_list(const char *parent, int *results, int max_results)
-{
-    int count = 0;
-
-    matrixfs_init();
-
-    for (int i = 0; i < MATRIXFS_MAX_FILES; i++)
+    while (valid(i) && i != 0 && depth < 32)
     {
-        if (!table[i].used || !fs_equal(table[i].parent, parent))
+        chain[depth++] = i;
+        i = (int)inodes[i].parent;
+    }
+
+    if (depth == 0 && max > 1)
+        out[n++] = '/';
+
+    for (int d = depth - 1; d >= 0 && n < max - 1; d--)
+    {
+        out[n++] = '/';
+
+        for (const char *s = inodes[chain[d]].name; *s && n < max - 1; s++)
+            out[n++] = *s;
+    }
+
+    out[n] = 0;
+}
+
+/*
+ * Follow a path from a folder: "Work", "Work/2026", "/Documents", "..",
+ * "." - upper/lower case doesn't matter. -1 if it doesn't exist.
+ */
+int matrixfs_resolve(int start, const char *path)
+{
+    int at = path[0] == '/' ? 0 : start;
+    char part[FS_NAME_MAX];
+
+    if (!valid(at))
+        return -1;
+
+    while (*path)
+    {
+        while (*path == '/')
+            path++;
+
+        int n = 0;
+
+        while (*path && *path != '/')
+        {
+            if (n < FS_NAME_MAX - 1)
+                part[n++] = *path;
+            path++;
+        }
+
+        part[n] = 0;
+
+        if (n == 0 || same(part, "."))
             continue;
 
-        if (count >= max_results)
-            break;
+        if (same(part, ".."))
+        {
+            at = (int)inodes[at].parent;
+            continue;
+        }
 
-        results[count++] = i;
+        if (inodes[at].type != TYPE_DIR)
+            return -1;
+
+        int found = matrixfs_find(at, part);
+
+        for (int i = 1; i < MAX_INODES && found < 0; i++)
+            if (inodes[i].used && (int)inodes[i].parent == at && same_nocase(inodes[i].name, part))
+                found = i;
+
+        if (found < 0)
+            return -1;
+
+        at = found;
     }
 
-    return count;
+    return at;
 }
 
-/* How full the filesystem is: entries used, entry limit, bytes of file data. */
-void matrixfs_stats(int *used, int *max_entries, unsigned int *bytes)
+void matrixfs_stats(int *used, int *max_entries, unsigned int *bytes_used, unsigned int *bytes_total)
 {
     int u = 0;
-    unsigned int b = 0;
 
-    for (int i = 0; i < MATRIXFS_MAX_FILES; i++)
-    {
-        if (table[i].used)
-        {
+    for (int i = 1; i < MAX_INODES; i++)
+        if (inodes && inodes[i].used)
             u++;
-            b += table[i].size;
-        }
-    }
 
     *used = u;
-    *max_entries = MATRIXFS_MAX_FILES;
-    *bytes = b;
+    *max_entries = MAX_INODES - 1;
+    *bytes_total = (block_count - FIRST_DATA) * BLOCK;
+    *bytes_used = *bytes_total - free_blocks() * BLOCK;
 }

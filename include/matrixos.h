@@ -313,21 +313,29 @@ int mouse_get_packet(int *dx, int *dy, int *dz, unsigned char *buttons);
 
 /* ---------- filesystem (kernel/matrixfs.c) ---------- */
 
+/* Files and folders are numbered; 0 is the top folder ("/"). */
+#define FS_ROOT     0
+#define FS_NAME_MAX 64
+
 void matrixfs_init(void);
-int matrixfs_list(const char *parent, int *results, int max_results);
+int matrixfs_list(int dir, int *results, int max_results);
+int matrixfs_find(int dir, const char *name);
+int matrixfs_resolve(int start, const char *path);   /* "a/b", "/x", ".." */
 int matrixfs_is_directory(int index);
+int matrixfs_is_protected(int index);
 const char *matrixfs_name(int index);
-const char *matrixfs_parent(int index);
-const char *matrixfs_read(int index);
-int matrixfs_find(const char *parent, const char *name);
-int matrixfs_create_file(const char *parent, const char *name, const char *data);
-int matrixfs_create_directory(const char *parent, const char *name);
-int matrixfs_delete(int index);
+int matrixfs_parent(int index);
+void matrixfs_path(int index, char *out, int max);
+const char *matrixfs_read(int index);                /* text, NUL-terminated */
+int matrixfs_size(int index);
+int matrixfs_create_file(int dir, const char *name, const char *data);
+int matrixfs_create_directory(int dir, const char *name);
+int matrixfs_delete(int index);                      /* folders: with contents */
 int matrixfs_rename(int index, const char *new_name);
 int matrixfs_write(int index, const char *data);
-int matrixfs_size(int index);
+int matrixfs_write_bytes(int index, const void *data, unsigned int size);
 int matrixfs_disk_status(void);
-void matrixfs_stats(int *used, int *max_entries, unsigned int *bytes);
+void matrixfs_stats(int *used, int *max_entries, unsigned int *bytes_used, unsigned int *bytes_total);
 
 /* ---------- SHA-256 (sha256.c) ---------- */
 

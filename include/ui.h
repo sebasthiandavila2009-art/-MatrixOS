@@ -123,7 +123,7 @@ void window_close(int app);
 int window_is_focused(int app);
 
 /* Each app draws inside its window and handles events given to it. */
-void files_open_path(const char *folder);
+void files_open_folder(int folder);
 void files_draw(struct window *w);
 void files_event(struct window *w, struct event *e);
 void files_reset(void);

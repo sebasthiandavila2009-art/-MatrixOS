@@ -1,5 +1,5 @@
 // MatrixOS Kernel
-// Version 4.2 - Apps run as separate, protected programs
+// Version 4.3 - MatrixFS 2: 64MB disk, nested folders, big files
 //
 // kernel_main() sets up the hardware and services in order, then runs
 // the boot splash, the login screen and the desktop. The pieces live in:

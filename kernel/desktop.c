@@ -94,7 +94,7 @@ void launch_item(int item)
     if (item < 100)
     {
         if (item == APP_FILES && !windows[APP_FILES].open)
-            files_open_path("/");
+            files_open_folder(FS_ROOT);
         window_open(item);
         return;
     }
@@ -575,7 +575,7 @@ static int desktop_entry_count = 0;
 static void draw_desktop_icons(void)
 {
     int all[32];
-    int n = matrixfs_list("/", all, 32);
+    int n = matrixfs_list(FS_ROOT, all, 32);
 
     desktop_entry_count = 0;
 
@@ -762,14 +762,14 @@ static void run_search(void)
 
     /* Otherwise, a top-level folder? */
     int all[32];
-    int n = matrixfs_list("/", all, 32);
+    int n = matrixfs_list(FS_ROOT, all, 32);
 
     for (int i = 0; i < n; i++)
     {
         if (matrixfs_is_directory(all[i]) && starts_with_nocase(matrixfs_name(all[i]), search.text))
         {
             field_clear(&search);
-            files_open_path(matrixfs_name(all[i]));
+            files_open_folder(all[i]);
             window_open(APP_FILES);
             return;
         }
@@ -806,7 +806,7 @@ static void desktop_press(void)
             while (z_count)
                 window_close(z_order[0]);
             break;
-        case 1: files_open_path("/"); window_open(APP_FILES); break;
+        case 1: files_open_folder(FS_ROOT); window_open(APP_FILES); break;
         case 2: window_open(APP_TERMINAL); break;
         case 3: window_open(APP_SETTINGS); break;
         case 4: logout_requested = 1; break;
@@ -842,9 +842,9 @@ static void desktop_press(void)
     if (entry >= 0)
     {
         if (matrixfs_is_directory(entry))
-            files_open_path(matrixfs_name(entry));
+            files_open_folder(entry);
         else
-            files_open_path("/");
+            files_open_folder(FS_ROOT);
         window_open(APP_FILES);
         return;
     }

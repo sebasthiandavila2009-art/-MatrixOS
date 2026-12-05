@@ -11,21 +11,22 @@
 
 #define ROW_H        36
 #define TOOLBAR_H    34
-#define EDIT_MAX     4095
+#define EDIT_MAX     65535                  /* bigger files open read-only */
 #define DOUBLE_CLICK (TIMER_HZ / 2)
 
-static const char *current_dir = "/";
-static int entries[64];
+static int current_dir = FS_ROOT;
+static int entries[256];
 static int entry_count = 0;
 static int selected = -1;
 static int scroll = 0;
 
 static int viewing = -1;                    /* file open in the editor */
-static char edit_text[EDIT_MAX + 1];
+static char *edit_text = 0;                /* EDIT_MAX + 1, from the heap */
 static int edit_dirty = 0;
+static int edit_readonly = 0;
 
 static int renaming = 0;
-static struct text_field rename_field = { 0, 0, "", 31, 0, 0, 0, 0, 0 };
+static struct text_field rename_field = { 0, 0, "", FS_NAME_MAX - 1, 0, 0, 0, 0, 0 };
 
 static int confirm_delete = 0;
 static unsigned int confirm_since = 0;
@@ -38,7 +39,7 @@ static const char *status = 0;
 
 void files_reset(void)
 {
-    current_dir = "/";
+    current_dir = FS_ROOT;
     selected = -1;
     scroll = 0;
     viewing = -1;
@@ -47,16 +48,18 @@ void files_reset(void)
     status = 0;
 }
 
-void files_open_path(const char *folder)
+void files_open_folder(int folder)
 {
     files_reset();
-    current_dir = folder;
+
+    if (matrixfs_is_directory(folder))
+        current_dir = folder;
 }
 
 static void refresh(void)
 {
-    int all[64];
-    int n = matrixfs_list(current_dir, all, 64);
+    int all[256];
+    int n = matrixfs_list(current_dir, all, 256);
 
     entry_count = 0;
 
@@ -66,15 +69,6 @@ static void refresh(void)
                 entries[entry_count++] = all[i];
 }
 
-/* The folder that contains current_dir ("/" at the top). */
-static const char *parent_dir(void)
-{
-    for (int i = 0; i < 64; i++)
-        if (matrixfs_is_directory(i) && matrixfs_name(i) == current_dir)
-            return matrixfs_parent(i);
-
-    return "/";
-}
 
 
 /* ---------- layout ---------- */
@@ -107,7 +101,7 @@ static void get_layout(struct window *win, struct layout *l)
 
 static int at_top(void)
 {
-    return current_dir[0] == '/' && current_dir[1] == 0;
+    return current_dir == FS_ROOT;
 }
 
 
@@ -127,7 +121,7 @@ static void draw_editor(struct window *win, struct layout *l)
     gfx_text(&font_ui_bold, l->path_x, l->tool_y + 8, matrixfs_name(viewing), TEXT);
 
     ui_small_button(l->delete_x - 30, l->tool_y + 1, 106, 32,
-                    edit_dirty ? "Save" : "Saved", edit_dirty);
+                    edit_readonly ? "Read only" : edit_dirty ? "Save" : "Saved", edit_dirty);
 
     int bx = l->x, by = l->list_y, bw = l->w, bh = win->y + win->h - 16 - by;
 
@@ -135,7 +129,7 @@ static void draw_editor(struct window *win, struct layout *l)
     gfx_round_outline(bx, by, bw, bh, 12, GLASS_EDGE, 40);
 
     /* Wrap the text into lines that fit, then show the last ones. */
-    static int line_start[1024];
+    static int line_start[8192];
     int lines = 0;
     int max_w = bw - 32;
     int width = 0;
@@ -144,7 +138,7 @@ static void draw_editor(struct window *win, struct layout *l)
 
     int last_space = -1;
 
-    for (int i = 0; edit_text[i] && lines < 1022; i++)
+    for (int i = 0; edit_text[i] && lines < 8190; i++)
     {
         char ch[2] = { edit_text[i], 0 };
 
@@ -225,15 +219,18 @@ static void draw_list(struct window *win, struct layout *l)
     }
     else
     {
-        char path[48] = "/";
+        char path[256];
 
-        if (!at_top())
-        {
-            str_append(path, " ", sizeof(path));
-            str_append(path, current_dir, sizeof(path));
-        }
+        matrixfs_path(current_dir, path, sizeof(path));
 
-        gfx_text(&font_ui_bold, l->path_x, l->tool_y + 8, at_top() ? "This MatrixBook" : path, TEXT);
+        /* Long paths: keep the end, which is the part that matters. */
+        int max_w = l->new_x - 24 - l->path_x;
+        const char *shown = path;
+
+        while (shown[1] && gfx_text_width(&font_ui_bold, shown) > max_w)
+            shown++;
+
+        gfx_text(&font_ui_bold, l->path_x, l->tool_y + 8, at_top() ? "This MatrixBook" : shown, TEXT);
     }
 
     int has_sel = selected >= 0;
@@ -335,14 +332,24 @@ static void open_entry(int entry)
 {
     if (matrixfs_is_directory(entry))
     {
-        current_dir = matrixfs_name(entry);
+        current_dir = entry;
         selected = -1;
         scroll = 0;
     }
     else
     {
+        if (!edit_text)
+            edit_text = kmalloc(EDIT_MAX + 1);
+
+        if (!edit_text)
+        {
+            status = "Not enough memory to open that";
+            return;
+        }
+
         viewing = entry;
-        str_copy(edit_text, matrixfs_read(entry), sizeof(edit_text));
+        str_copy(edit_text, matrixfs_read(entry), EDIT_MAX + 1);
+        edit_readonly = matrixfs_size(entry) > EDIT_MAX;
         edit_dirty = 0;
     }
 
@@ -363,7 +370,7 @@ static void go_back(void)
 
     if (!at_top())
     {
-        current_dir = parent_dir();
+        current_dir = matrixfs_parent(current_dir);
         selected = -1;
         scroll = 0;
     }
@@ -374,17 +381,17 @@ static void unique_name(char *out, const char *base, const char *ext)
 {
     for (int n = 1; n < 100; n++)
     {
-        str_copy(out, base, 32);
+        str_copy(out, base, FS_NAME_MAX);
 
         if (n > 1)
         {
             char num[4];
-            str_append(out, " ", 32);
+            str_append(out, " ", FS_NAME_MAX);
             str_number(num, (unsigned int)n);
-            str_append(out, num, 32);
+            str_append(out, num, FS_NAME_MAX);
         }
 
-        str_append(out, ext, 32);
+        str_append(out, ext, FS_NAME_MAX);
 
         if (matrixfs_find(current_dir, out) < 0)
             return;
@@ -418,7 +425,7 @@ static void finish_rename(void)
 
 static void create(int folder)
 {
-    char name[32];
+    char name[FS_NAME_MAX];
     int index;
 
     unique_name(name, folder ? "New Folder" : "Untitled", folder ? "" : ".txt");
@@ -457,8 +464,8 @@ static void delete_selected(void)
     }
     else
     {
-        status = matrixfs_is_directory(selected)
-                     ? "Folders must be empty to delete (and built-in ones can't be)"
+        status = matrixfs_is_protected(selected) || matrixfs_is_directory(selected)
+                     ? "Built-in folders (and folders holding them) can't be deleted"
                      : "Couldn't delete that";
     }
 }
@@ -481,8 +488,10 @@ void files_event(struct window *win, struct event *e)
                 go_back();
             else if (edit_dirty && mouse_in(l.delete_x - 30, l.tool_y, 106, 34))
             {
-                matrixfs_write(viewing, edit_text);
-                edit_dirty = 0;
+                if (matrixfs_write(viewing, edit_text))
+                    edit_dirty = 0;
+                else
+                    status = "Couldn't save: the disk is full";
             }
         }
         else if (e->type == EVENT_KEY)
@@ -491,6 +500,8 @@ void files_event(struct window *win, struct event *e)
 
             if (e->key == 27)
                 go_back();
+            else if (edit_readonly)
+                ;                       /* too big to edit here */
             else if (e->key == '\b')
             {
                 if (n > 0)
