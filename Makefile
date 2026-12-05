@@ -22,6 +22,7 @@ IMAGE = $(BUILD)/matrixos.img
 
 C_SOURCES = kernel/kernel.c kernel/matrixfs.c kernel/lib.c \
             kernel/idt.c kernel/timer.c kernel/rtc.c kernel/memory.c \
+            kernel/sha256.c kernel/account.c \
             drivers/keyboard.c drivers/mouse.c drivers/graphics.c drivers/ata.c
 C_OBJECTS = $(patsubst %.c,$(BUILD)/%.o,$(C_SOURCES))
 

@@ -132,6 +132,33 @@ int matrixfs_write(int index, const char *data);
 int matrixfs_size(int index);
 int matrixfs_disk_status(void);
 
+/* ---------- SHA-256 (sha256.c) ---------- */
+
+struct sha256_context
+{
+    unsigned int state[8];
+    unsigned long long length;
+    unsigned char buffer[64];
+    unsigned int buffered;
+};
+
+void sha256_init(struct sha256_context *ctx);
+void sha256_update(struct sha256_context *ctx, const void *data, unsigned int size);
+void sha256_final(struct sha256_context *ctx, unsigned char digest[32]);
+
+/* ---------- user account (account.c) ---------- */
+
+#define ACCOUNT_NAME_MAX     12
+#define ACCOUNT_PASSWORD_MAX 24
+
+int account_persistent(void);
+int account_load(void);
+int account_exists(void);
+const char *account_username(void);
+int account_create(const char *username, const char *password);
+int account_check_password(const char *password);
+void account_add_entropy(unsigned int value);
+
 /* ---------- kernel.c ---------- */
 
 void kernel_panic(const char *message, unsigned int code);
