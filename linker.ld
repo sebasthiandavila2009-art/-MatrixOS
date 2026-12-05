@@ -1,15 +1,16 @@
 /*
  * MatrixOS kernel linker script
  *
- * The bootloader loads kernel.bin to physical 0x10000 and jumps to
- * its first byte, so entry.asm's .text.entry section must come first.
+ * The boot sector loads stage 2 (2KB) and the kernel together to
+ * physical 0x10000. Stage 2 jumps to the kernel's first byte at
+ * 0x10800, so entry.asm's .text.entry section must come first.
  */
 
 ENTRY(_start)
 
 SECTIONS
 {
-    . = 0x10000;
+    . = 0x10800;
 
     .text : {
         *(.text.entry)
@@ -44,5 +45,6 @@ SECTIONS
     }
 }
 
-/* Kernel image + bss must stay below the stack at 0x90000. */
-ASSERT(__bss_end < 0x80000, "MatrixOS kernel is too large")
+/* Kernel image + bss must stay below the stack at 0x90000 (and the
+   boot sector can load at most 1000 sectors). */
+ASSERT(__bss_end < 0x88000, "MatrixOS kernel is too large")

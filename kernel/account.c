@@ -115,7 +115,7 @@ int account_exists(void)
 
 const char *account_username(void)
 {
-    return account_loaded ? record.username : "GUEST";
+    return account_loaded ? record.username : "Guest";
 }
 
 int account_create(const char *username, const char *password)
@@ -132,14 +132,7 @@ int account_create(const char *username, const char *password)
     record.version = ACCOUNT_VERSION;
 
     for (int i = 0; i < ACCOUNT_NAME_MAX && username[i]; i++)
-    {
-        char c = username[i];
-
-        if (c >= 'a' && c <= 'z')
-            c = (char)(c - 'a' + 'A');
-
-        record.username[i] = c;
-    }
+        record.username[i] = username[i];
 
     make_salt(record.salt);
     hash_password(password, record.salt, record.hash);

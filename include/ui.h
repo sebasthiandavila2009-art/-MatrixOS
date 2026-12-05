@@ -1,0 +1,133 @@
+/*
+ * MatrixOS UI toolkit
+ *
+ * Shared pieces used by the login screens, the desktop and the apps:
+ * mouse/keyboard events, glass panels, buttons and text fields.
+ */
+#ifndef MATRIXOS_UI_H
+#define MATRIXOS_UI_H
+
+#include "matrixos.h"
+
+/* ---------- input ---------- */
+
+enum event_type
+{
+    EVENT_NONE,
+    EVENT_MOVE,         /* mouse moved (mouse_x / mouse_y updated) */
+    EVENT_PRESS,        /* left button went down                   */
+    EVENT_RELEASE,      /* left button went up                     */
+    EVENT_WHEEL,        /* scroll wheel: wheel > 0 = down          */
+    EVENT_KEY,          /* key typed: key                          */
+};
+
+struct event
+{
+    int type;
+    int wheel;
+    char key;
+};
+
+extern int mouse_x;
+extern int mouse_y;
+extern int mouse_down;
+
+void ui_input_reset(void);
+int ui_next_event(struct event *e);         /* 0 = nothing waiting */
+void ui_wait(void);                          /* sleep until an interrupt */
+
+static inline int mouse_in(int x, int y, int w, int h)
+{
+    return mouse_x >= x && mouse_x < x + w && mouse_y >= y && mouse_y < y + h;
+}
+
+/* ---------- drawing helpers ---------- */
+
+void ui_glass(int x, int y, int w, int h, int r);
+void ui_glass_strong(int x, int y, int w, int h, int r);
+void ui_glow_outline(int x, int y, int w, int h, int r, color_t c);
+void ui_button(int x, int y, int w, int h, const char *label, int primary);
+void ui_small_button(int x, int y, int w, int h, const char *label, int enabled);
+
+/* ---------- text fields ---------- */
+
+#define FIELD_MAX 63
+
+struct text_field
+{
+    const char *label;          /* shown above the box (may be 0)  */
+    const char *placeholder;    /* shown while empty (may be 0)    */
+    char text[FIELD_MAX + 1];
+    int max;
+    int masked;
+    int x, y, w, h;
+};
+
+void field_draw(const struct text_field *f, int focused);
+void field_clear(struct text_field *f);
+void field_set(struct text_field *f, const char *text);
+int field_key(struct text_field *f, char c);   /* 1 = Enter pressed */
+
+/* ---------- strings ---------- */
+
+void str_initial(char out[2], const char *name);
+int str_len(const char *s);
+int str_eq(const char *a, const char *b);
+int str_eq_nocase(const char *a, const char *b);
+void str_copy(char *dst, const char *src, int max);
+void str_append(char *dst, const char *src, int max);
+void str_number(char *out, unsigned int value);
+void str_time_12h(char *out, int hour, int minute);   /* "11:24 PM" */
+
+extern const char *const month_names[12];
+extern const char *const month_short[12];
+extern const char *const weekday_names[7];
+extern const char *const weekday_short[7];
+
+/* ---------- screens (login.c) ---------- */
+
+void boot_splash(void);
+void login(void);
+
+/* ---------- desktop (desktop.c) ---------- */
+
+void desktop_run(void);         /* returns when the user logs out */
+void desktop_request_redraw(void);
+void desktop_logout(void);
+
+/* ---------- windows and apps ---------- */
+
+enum app_id { APP_FILES, APP_TERMINAL, APP_SETTINGS, APP_HUB, APP_COUNT };
+
+struct window
+{
+    int open;
+    int x, y, w, h;
+    const char *title;
+};
+
+extern struct window windows[APP_COUNT];
+
+void window_open(int app);
+void window_close(int app);
+int window_is_focused(int app);
+
+/* Each app draws inside its window and handles events given to it. */
+void files_open_path(const char *folder);
+void files_draw(struct window *w);
+void files_event(struct window *w, struct event *e);
+void files_reset(void);
+
+void terminal_draw(struct window *w);
+void terminal_event(struct window *w, struct event *e);
+void terminal_reset(void);
+
+void settings_draw(struct window *w);
+void settings_event(struct window *w, struct event *e);
+
+void hub_draw(struct window *w);
+void hub_event(struct window *w, struct event *e);
+
+#define TITLE_BAR 42
+
+#endif

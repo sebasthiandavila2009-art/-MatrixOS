@@ -6,116 +6,116 @@
 
 MatrixOS is being built to provide a modern, independent software platform designed for future devices, including smartphones and other connected hardware.
 
-## MatrixOS Base
-
-The initial development focuses on building the core operating system:
-
-- Bootloader
-- Kernel
-- Hardware drivers
-- Filesystem
-- System services
-- User interface
-- Applications
-
 ## Development Status
 
-**Version:** 0.11 (kernel 3.2)
-**Status:** Early Development — boots through splash and login to the MatrixBook desktop
+**Version:** 1.0 (kernel 4.0)
+**Status:** Early Development — boots to a full-colour 1280x720 desktop
 
 What works today:
 
-- Floppy-image bootloader that also boots from USB (reads real drive geometry)
-- 32-bit protected-mode kernel in VGA mode 13h (320x200), double buffered
-- Boot splash with the MatrixOS logo fading in
-- User account: first boot asks you to create a username and password;
-  after that the login screen asks for the password. Passwords are stored
-  as a salted, iterated SHA-256 hash, never as text. No disk = guest mode
-- Interrupts: IDT, remapped PIC, 100 Hz timer, crash screen for CPU exceptions
-- Live clock from the CMOS real-time clock
-- PS/2 mouse and keyboard (interrupt driven, Shift / Caps Lock)
-- Memory manager: reads the BIOS memory map, enables A20, `kmalloc`/`kfree` heap from 1MB
-- ATA hard-disk driver (PIO); MatrixFS is saved to disk, so files survive a restart
-- Desktop with Terminal and Files app
+- **Boot:** boot sector + stage 2 loader; works from a hard-disk image, floppy or USB stick
+- **Graphics:** VESA linear framebuffer, 1280x720 in 32-bit colour (falls back to
+  1024x768 / 800x600), double buffered, anti-aliased fonts, rounded glass panels
+- **Boot splash** with the MatrixOS logo, then **account setup** on first boot and a
+  **password login** after that (salted, iterated SHA-256 — the password is never stored)
+- **Desktop:** wallpaper, top bar with date/time, sidebar, widgets (welcome, a real
+  calendar, wallpaper), desktop folder icons, and a dock with search
+- **Apps:** Files (browse, create, rename, delete, edit and save text files),
+  Terminal, Settings (wallpaper picker, log out) and Matrix Hub (about)
+- **Wallpapers:** Blue, Silver, Pink, Red and Spectrum; the accent colour follows the wallpaper
+- **Hardware:** interrupts (IDT/PIC), 100 Hz timer, CMOS clock, PS/2 keyboard
+  (Shift/Caps Lock) and mouse (with scroll wheel), ATA hard disk
+- **Memory:** BIOS memory map, A20, `kmalloc`/`kfree` heap from 1MB
+- **MatrixFS:** files and folders saved to disk, so they survive a restart
 
-Terminal commands: `help`, `about`, `ls`, `cd NAME` / `cd ..`, `cat NAME`,
-`touch NAME`, `mkdir NAME`, `rm NAME`, `write NAME TEXT`, `mem`, `disk`,
-`whoami`, `logout`, `time`, `uptime`, `clear`, `exit`
+Terminal commands: `help`, `ls`, `cd`, `cat`, `touch`, `mkdir`, `rm`,
+`write FILE TEXT`, `mem`, `disk`, `date`, `uptime`, `whoami`, `wallpaper [NAME]`,
+`about`, `clear`, `logout`, `exit`
 
 ## Building
 
 You need `nasm`, `clang`, `ld.lld` and `make` (on Windows, use WSL):
 
 ```sh
-make            # builds build/matrixos.img (an 8MB hard-disk image)
+make            # builds build/matrixos.img (a 16MB hard-disk image)
 make run        # boots it in QEMU (qemu-system-i386)
 make reset-disk # wipes your saved files AND your account, then rebuilds
 ```
 
-Rebuilding keeps the files you saved inside MatrixOS; `make clean` deletes
-the whole `build/` folder, image included.
+Rebuilding keeps the files and account you saved inside MatrixOS; `make clean`
+deletes the whole `build/` folder, image included.
 
 To boot without make (in PowerShell keep the quotes):
 
 ```
-qemu-system-i386 -drive "file=build/matrixos.img,format=raw" -rtc base=localtime
+qemu-system-i386 -drive "file=build/matrixos.img,format=raw" -rtc base=localtime -m 256
 ```
 
-(`-rtc base=localtime` makes the clock show your local time instead of UTC.)
+`-rtc base=localtime` makes the clock show your local time instead of UTC.
 
 ### Forgot your password?
 
 There's no reset yet. `make reset-disk` gives you a fresh disk (this also
 deletes your saved files).
 
-### Changing the logo
+## Artwork, fonts and wallpapers
 
-Replace `assets/logo.png` (transparent background works best), then run
-`python3 tools/make_logo.py` (needs Pillow) to regenerate `include/logo.h`.
+The generated files are committed, so building doesn't need Python. To change
+the artwork, edit the sources and re-run the tools (they need Pillow):
+
+| Change                | Edit                       | Then run                         |
+|-----------------------|----------------------------|----------------------------------|
+| Logo / icons          | `assets/logo.png`, `tools/make_icons.py` | `python3 tools/make_icons.py` |
+| Fonts                 | `tools/make_fonts.py`      | `python3 tools/make_fonts.py`    |
+| Wallpapers            | `assets/wallpapers/*.png`  | `python3 tools/make_wallpapers.py` |
+
+Fonts: Inter, DejaVu Sans Mono and Montserrat (free, open licences).
 
 ## Memory layout
 
-| Address   | What                                   |
-|-----------|----------------------------------------|
-| `0x8000`  | BIOS memory map from the bootloader    |
-| `0x7C00`  | Boot sector                            |
-| `0x10000` | Kernel (`kernel.bin`, linked by `linker.ld`) |
-| `0x90000` | Top of kernel stack                    |
-| `0xA0000` | VGA framebuffer                        |
-| `0x100000`| Kernel heap (`kmalloc`) up to end of RAM |
+| Address    | What                                     |
+|------------|------------------------------------------|
+| `0x7C00`   | Boot sector                              |
+| `0x8000`   | BIOS memory map (from stage 2)           |
+| `0x8400`   | Graphics mode details (from stage 2)     |
+| `0x10000`  | Stage 2                                  |
+| `0x10800`  | Kernel (`linker.ld`)                     |
+| `0x90000`  | Top of kernel stack                      |
+| `0x100000` | Heap (`kmalloc`): back buffer, wallpaper, files |
 
 ## Disk layout
 
-| Sector    | What                                   |
-|-----------|----------------------------------------|
-| 0         | Boot sector                            |
-| 1 - 1000  | Kernel                                 |
+| Sector    | What                                     |
+|-----------|------------------------------------------|
+| 0         | Boot sector                              |
+| 1 - 4     | Stage 2                                  |
+| 5 - 1000  | Kernel                                   |
 | 1020      | User account (name, salt, password hash) |
-| 1024      | MatrixFS superblock ("MXFS")           |
-| 1025-1040 | File table (64 entries)                |
-| 1041+     | File contents, 4KB slot per entry      |
+| 1021      | Settings (chosen wallpaper)              |
+| 1024+     | MatrixFS: superblock, file table, file contents |
+| 2048+     | Wallpaper pack (`assets/wallpapers.bin`) |
 
 ## Project Structure
 
 ```text
 MatrixOS/
-├── assets/logo.png      MatrixOS logo (source image)
-├── boot/boot.asm        Bootloader (512-byte boot sector)
-├── include/matrixos.h   Shared kernel header
-├── include/logo.h       Logo pixels (generated by tools/make_logo.py)
-├── kernel/entry.asm     Kernel entry: stack + zero BSS, calls kernel_main
-├── kernel/interrupts.asm  Interrupt entry stubs
-├── kernel/idt.c         IDT, PIC, interrupt dispatch
-├── kernel/timer.c       PIT timer (100 Hz)
-├── kernel/rtc.c         CMOS real-time clock
-├── kernel/memory.c      Memory map, A20, kmalloc/kfree heap
-├── kernel/sha256.c      SHA-256
-├── kernel/account.c     User account: create, check password
-├── kernel/kernel.c      Splash, account setup, login, desktop, terminal
+├── assets/              Logo, wallpapers (+ generated wallpaper pack)
+├── boot/boot.asm        Boot sector: loads stage 2 + kernel
+├── boot/stage2.asm      A20, memory map, VESA mode, 32-bit mode
+├── include/matrixos.h   Kernel-wide declarations
+├── include/ui.h         UI toolkit and apps
+├── kernel/entry.asm     Kernel entry: stack + zero BSS
+├── kernel/interrupts.asm, idt.c, timer.c, rtc.c
+├── kernel/memory.c      Memory map, A20, kmalloc/kfree
 ├── kernel/matrixfs.c    Filesystem, saved to disk
-├── kernel/lib.c         memset/memcpy for the compiler
+├── kernel/account.c, sha256.c, settings.c, wallpaper.c
+├── kernel/ui.c          Buttons, text fields, input events
+├── kernel/login.c       Splash, account setup, login
+├── kernel/desktop.c     Desktop, dock, sidebar, widgets, windows
+├── kernel/files.c, terminal.c, settings_app.c   Apps
+├── kernel/fonts.c, icons.c   Generated by tools/
 ├── drivers/             Graphics, keyboard, mouse, ATA disk
-├── tools/make_logo.py   Converts the logo for the 256-colour screen
-├── linker.ld            Kernel memory layout
+├── tools/               Asset generators (Python + Pillow)
+├── linker.ld
 └── Makefile
 ```

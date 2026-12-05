@@ -1,5 +1,5 @@
 // MatrixOS PS/2 Mouse Driver
-// Version 0.7 - Interrupt driven
+// Version 0.8 - Interrupt driven, scroll wheel
 
 #include "../include/matrixos.h"
 
@@ -13,6 +13,9 @@
 static volatile unsigned char buffer[BUFFER_SIZE];
 static volatile unsigned int buffer_head = 0;
 static volatile unsigned int buffer_tail = 0;
+
+/* 3 for a plain mouse, 4 once the scroll wheel has been switched on. */
+static int packet_size = 3;
 
 static int wait_write(void)
 {
@@ -71,6 +74,28 @@ static void discard_mouse_response(void)
         (void)inb(MOUSE_DATA_PORT);
         return;
     }
+}
+
+/* Wait for one byte from the mouse; returns -1 on timeout. */
+static int read_mouse_byte(void)
+{
+    unsigned int timeout = 100000;
+
+    while (timeout--)
+    {
+        if (inb(MOUSE_STATUS_PORT) & 1)
+            return inb(MOUSE_DATA_PORT);
+    }
+
+    return -1;
+}
+
+static void set_sample_rate(unsigned char rate)
+{
+    mouse_command(0xF3);
+    discard_mouse_response();
+    mouse_command(rate);
+    discard_mouse_response();
 }
 
 static void mouse_irq(void)
@@ -136,6 +161,19 @@ void mouse_init(void)
     mouse_command(0xF6);
     discard_mouse_response();
 
+    /*
+     * The "IntelliMouse" knock: sample rates 200, 100, 80 in a row.
+     * A mouse with a scroll wheel then reports ID 3 and starts
+     * sending 4-byte packets (the 4th byte is the wheel).
+     */
+    set_sample_rate(200);
+    set_sample_rate(100);
+    set_sample_rate(80);
+
+    mouse_command(0xF2);                /* get device ID */
+    if (read_mouse_byte() == 0xFA && read_mouse_byte() == 3)
+        packet_size = 4;
+
     /* Enable movement reporting. */
     mouse_command(0xF4);
     discard_mouse_response();
@@ -146,9 +184,10 @@ void mouse_init(void)
 int mouse_get_packet(
     int *dx,
     int *dy,
+    int *dz,
     unsigned char *buttons)
 {
-    static unsigned char packet[3];
+    static unsigned char packet[4];
     static int packet_index = 0;
 
     while (buffer_tail != buffer_head)
@@ -165,7 +204,7 @@ int mouse_get_packet(
 
         packet[packet_index++] = value;
 
-        if (packet_index < 3)
+        if (packet_index < packet_size)
             continue;
 
         packet_index = 0;
@@ -178,6 +217,15 @@ int mouse_get_packet(
          */
         *dx = (int)packet[1] - ((packet[0] & 0x10) ? 256 : 0);
         *dy = (int)packet[2] - ((packet[0] & 0x20) ? 256 : 0);
+
+        /* Wheel: low 4 bits of byte 3, signed. Positive = towards you. */
+        *dz = 0;
+
+        if (packet_size == 4)
+        {
+            int z = packet[3] & 0x0F;
+            *dz = z >= 8 ? z - 16 : z;
+        }
 
         /* Overflow bits set: the movement value is garbage. */
         if (packet[0] & 0xC0)
