@@ -1,160 +1,121 @@
 // MatrixOS Keyboard Driver
-// Version 0.6 - Keyboard/Mouse Separation
+// Version 0.7 - Interrupt driven, Shift / Caps Lock
 
-#define KEYBOARD_DATA    0x60
-#define KEYBOARD_STATUS  0x64
+#include "../include/matrixos.h"
 
-static inline unsigned char inb(unsigned short port)
-{
-    unsigned char value;
+#define KEYBOARD_DATA 0x60
 
-    __asm__ volatile (
-        "inb %1, %0"
-        : "=a"(value)
-        : "Nd"(port)
-    );
-
-    return value;
-}
-
+#define BUFFER_SIZE 64
 
 /*
- * Read keyboard input without blocking.
- *
- * PS/2 controller status:
- *
- * Bit 0 = output buffer has data
- * Bit 5 = data came from mouse
- *
- * We only accept data when:
- *
- * Bit 0 = 1
- * Bit 5 = 0
+ * IRQ1 puts raw scancodes here; keyboard_get_char() takes them out.
+ * One writer (the interrupt) and one reader (the main loop), so no
+ * locking is needed.
+ */
+static volatile unsigned char buffer[BUFFER_SIZE];
+static volatile unsigned int buffer_head = 0;
+static volatile unsigned int buffer_tail = 0;
+
+static int shift_down = 0;
+static int caps_lock = 0;
+static int extended = 0;
+
+/* Scancode set 1 -> character, without and with Shift. */
+static const char normal_map[0x3A] = {
+    0, 27, '1','2','3','4','5','6','7','8','9','0','-','=','\b',
+    '\t','q','w','e','r','t','y','u','i','o','p','[',']','\n',
+    0, 'a','s','d','f','g','h','j','k','l',';','\'','`',
+    0, '\\','z','x','c','v','b','n','m',',','.','/', 0,
+    '*', 0, ' '
+};
+
+static const char shift_map[0x3A] = {
+    0, 27, '!','@','#','$','%','^','&','*','(',')','_','+','\b',
+    '\t','Q','W','E','R','T','Y','U','I','O','P','{','}','\n',
+    0, 'A','S','D','F','G','H','J','K','L',':','"','~',
+    0, '|','Z','X','C','V','B','N','M','<','>','?', 0,
+    '*', 0, ' '
+};
+
+static void keyboard_irq(void)
+{
+    unsigned char scancode = inb(KEYBOARD_DATA);
+    unsigned int next = (buffer_head + 1) % BUFFER_SIZE;
+
+    if (next != buffer_tail)        /* drop keys if the buffer is full */
+    {
+        buffer[buffer_head] = scancode;
+        buffer_head = next;
+    }
+}
+
+void keyboard_init(void)
+{
+    irq_install_handler(1, keyboard_irq);
+}
+
+/*
+ * Return the next typed character, or 0 if there is none.
+ * Handles Shift and Caps Lock; ignores key releases and keys that
+ * don't produce a character.
  */
 char keyboard_get_char(void)
 {
-    unsigned char status;
-    unsigned char scancode;
-
-    status = inb(KEYBOARD_STATUS);
-
-    /*
-     * No data available.
-     */
-    if ((status & 0x01) == 0)
-        return 0;
-
-    /*
-     * Data came from the mouse.
-     *
-     * DO NOT read it as keyboard input.
-     */
-    if (status & 0x20)
-        return 0;
-
-    /*
-     * Now we know the byte is keyboard data.
-     */
-    scancode = inb(KEYBOARD_DATA);
-
-    /*
-     * Ignore key-release codes.
-     */
-    if (scancode & 0x80)
-        return 0;
-
-
-    /*
-     * Number row.
-     */
-
-    switch (scancode)
+    while (buffer_tail != buffer_head)
     {
-        case 0x02: return '1';
-        case 0x03: return '2';
-        case 0x04: return '3';
-        case 0x05: return '4';
-        case 0x06: return '5';
-        case 0x07: return '6';
-        case 0x08: return '7';
-        case 0x09: return '8';
-        case 0x0A: return '9';
-        case 0x0B: return '0';
+        unsigned char scancode = buffer[buffer_tail];
+        buffer_tail = (buffer_tail + 1) % BUFFER_SIZE;
 
+        if (scancode == 0xE0)
+        {
+            extended = 1;
+            continue;
+        }
 
-        /*
-         * QWERTY row.
-         */
+        int released = scancode & 0x80;
+        unsigned char key = scancode & 0x7F;
 
-        case 0x10: return 'q';
-        case 0x11: return 'w';
-        case 0x12: return 'e';
-        case 0x13: return 'r';
-        case 0x14: return 't';
-        case 0x15: return 'y';
-        case 0x16: return 'u';
-        case 0x17: return 'i';
-        case 0x18: return 'o';
-        case 0x19: return 'p';
+        if (extended)
+        {
+            extended = 0;
 
+            /* Keypad Enter is the only extended key we need for now. */
+            if (key == 0x1C && !released)
+                return '\n';
+            continue;
+        }
 
-        /*
-         * ASDF row.
-         */
+        if (key == 0x2A || key == 0x36)          /* left / right Shift */
+        {
+            shift_down = !released;
+            continue;
+        }
 
-        case 0x1E: return 'a';
-        case 0x1F: return 's';
-        case 0x20: return 'd';
-        case 0x21: return 'f';
-        case 0x22: return 'g';
-        case 0x23: return 'h';
-        case 0x24: return 'j';
-        case 0x25: return 'k';
-        case 0x26: return 'l';
+        if (released)
+            continue;
 
+        if (key == 0x3A)                         /* Caps Lock */
+        {
+            caps_lock = !caps_lock;
+            continue;
+        }
 
-        /*
-         * ZXCV row.
-         */
+        if (key >= sizeof(normal_map))
+            continue;
 
-        case 0x2C: return 'z';
-        case 0x2D: return 'x';
-        case 0x2E: return 'c';
-        case 0x2F: return 'v';
-        case 0x30: return 'b';
-        case 0x31: return 'n';
-        case 0x32: return 'm';
+        char c = shift_down ? shift_map[key] : normal_map[key];
 
+        if (caps_lock)
+        {
+            if (c >= 'a' && c <= 'z')
+                c = c - 'a' + 'A';
+            else if (c >= 'A' && c <= 'Z')
+                c = c - 'A' + 'a';
+        }
 
-        /*
-         * Space.
-         */
-
-        case 0x39:
-            return ' ';
-
-
-        /*
-         * Enter.
-         */
-
-        case 0x1C:
-            return '\n';
-
-
-        /*
-         * Backspace.
-         */
-
-        case 0x0E:
-            return '\b';
-
-
-        /*
-         * Unknown key.
-         */
-
-        default:
-            return 0;
+        if (c)
+            return c;
     }
+
+    return 0;
 }

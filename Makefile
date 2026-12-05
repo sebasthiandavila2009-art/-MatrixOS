@@ -15,12 +15,13 @@ CFLAGS = -target i386-unknown-none -m32 -std=gnu11 \
          -ffreestanding -fno-builtin -nostdlib \
          -fno-stack-protector -fno-pic -fno-pie \
          -mno-sse -mno-sse2 -mno-mmx -mno-80387 \
-         -O2 -Wall -Wextra -Wno-unused-function
+         -O2 -fno-strict-aliasing -Wall -Wextra -Wno-unused-function
 
 BUILD = build
 IMAGE = $(BUILD)/matrixos.img
 
 C_SOURCES = kernel/kernel.c kernel/matrixfs.c kernel/lib.c \
+            kernel/idt.c kernel/timer.c kernel/rtc.c \
             drivers/keyboard.c drivers/mouse.c drivers/graphics.c
 C_OBJECTS = $(patsubst %.c,$(BUILD)/%.o,$(C_SOURCES))
 
@@ -43,13 +44,23 @@ $(BUILD)/%.o: %.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(BUILD)/kernel.elf: $(BUILD)/kernel/entry.o $(C_OBJECTS) linker.ld
+$(BUILD)/kernel/interrupts.o: kernel/interrupts.asm
+	@mkdir -p $(dir $@)
+	$(ASM) -f elf32 $< -o $@
+
+# entry.o must be first: the bootloader jumps to the first byte.
+ASM_OBJECTS = $(BUILD)/kernel/entry.o $(BUILD)/kernel/interrupts.o
+
+$(BUILD)/kernel.elf: $(ASM_OBJECTS) $(C_OBJECTS) linker.ld
 	$(LD) -flavor gnu -m elf_i386 -T linker.ld -nostdlib \
-		-o $@ $(BUILD)/kernel/entry.o $(C_OBJECTS)
+		-o $@ $(ASM_OBJECTS) $(C_OBJECTS)
 
 $(BUILD)/kernel.bin: $(BUILD)/kernel.elf
 	$(LD) -flavor gnu -m elf_i386 -T linker.ld -nostdlib --oformat binary \
-		-o $@ $(BUILD)/kernel/entry.o $(C_OBJECTS)
+		-o $@ $(ASM_OBJECTS) $(C_OBJECTS)
+
+# C files depend on the shared headers.
+$(C_OBJECTS): include/matrixos.h include/logo.h
 
 $(IMAGE): $(BUILD)/boot.bin $(BUILD)/kernel.bin
 	dd if=/dev/zero of=$(IMAGE) bs=512 count=2880 status=none
@@ -58,7 +69,7 @@ $(IMAGE): $(BUILD)/boot.bin $(BUILD)/kernel.bin
 	@echo "Built $(IMAGE)"
 
 run: $(IMAGE)
-	$(QEMU) -drive file=$(IMAGE),format=raw,if=floppy -boot a
+	$(QEMU) -drive file=$(IMAGE),format=raw,if=floppy -boot a -rtc base=localtime
 
 clean:
 	rm -rf $(BUILD)

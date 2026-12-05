@@ -1,0 +1,141 @@
+/*
+ * MatrixOS interrupts
+ *
+ * Sets up the IDT (which code runs for each interrupt), remaps the two
+ * 8259 PICs so hardware IRQs 0-15 arrive as interrupts 32-47 instead of
+ * colliding with CPU exceptions, and dispatches each interrupt.
+ */
+#include "../include/matrixos.h"
+
+#define PIC1_COMMAND 0x20
+#define PIC1_DATA    0x21
+#define PIC2_COMMAND 0xA0
+#define PIC2_DATA    0xA1
+#define PIC_EOI      0x20
+
+#define IRQ_BASE 32
+
+struct idt_entry
+{
+    unsigned short offset_low;
+    unsigned short selector;
+    unsigned char zero;
+    unsigned char flags;
+    unsigned short offset_high;
+} __attribute__((packed));
+
+struct idt_pointer
+{
+    unsigned short limit;
+    unsigned int base;
+} __attribute__((packed));
+
+static struct idt_entry idt[256];
+struct idt_pointer idt_descriptor;     /* used by idt_load in interrupts.asm */
+
+static irq_handler_t irq_handlers[16];
+
+extern unsigned int isr_stub_table[48];
+extern void idt_load(void);
+
+static const char *exception_names[] = {
+    "DIVIDE BY ZERO", "DEBUG", "NMI", "BREAKPOINT", "OVERFLOW",
+    "BOUND RANGE", "INVALID OPCODE", "NO FPU", "DOUBLE FAULT",
+    "FPU SEGMENT", "INVALID TSS", "SEGMENT MISSING", "STACK FAULT",
+    "GENERAL PROTECTION", "PAGE FAULT", "RESERVED", "FPU ERROR",
+    "ALIGNMENT CHECK", "MACHINE CHECK", "SIMD ERROR",
+};
+
+static void idt_set_gate(int n, unsigned int handler)
+{
+    idt[n].offset_low = handler & 0xFFFF;
+    idt[n].selector = 0x08;            /* kernel code segment from the GDT */
+    idt[n].zero = 0;
+    idt[n].flags = 0x8E;               /* present, ring 0, 32-bit interrupt gate */
+    idt[n].offset_high = (handler >> 16) & 0xFFFF;
+}
+
+static void pic_remap(void)
+{
+    /* Start initialisation, cascade mode, expect ICW4. */
+    outb(PIC1_COMMAND, 0x11); io_wait();
+    outb(PIC2_COMMAND, 0x11); io_wait();
+
+    /* New vector offsets. */
+    outb(PIC1_DATA, IRQ_BASE); io_wait();
+    outb(PIC2_DATA, IRQ_BASE + 8); io_wait();
+
+    /* Slave PIC is on master IRQ2. */
+    outb(PIC1_DATA, 0x04); io_wait();
+    outb(PIC2_DATA, 0x02); io_wait();
+
+    /* 8086 mode. */
+    outb(PIC1_DATA, 0x01); io_wait();
+    outb(PIC2_DATA, 0x01); io_wait();
+
+    /*
+     * Masks (1 = disabled). Enable only what MatrixOS uses:
+     *   master: IRQ0 timer, IRQ1 keyboard, IRQ2 cascade
+     *   slave:  IRQ12 mouse (bit 4)
+     */
+    outb(PIC1_DATA, 0xF8);
+    outb(PIC2_DATA, 0xEF);
+}
+
+void irq_install_handler(int irq, irq_handler_t handler)
+{
+    if (irq >= 0 && irq < 16)
+        irq_handlers[irq] = handler;
+}
+
+void interrupt_dispatch(struct interrupt_frame *frame)
+{
+    unsigned int n = frame->int_no;
+
+    if (n < IRQ_BASE)
+    {
+        kernel_panic(
+            n < sizeof(exception_names) / sizeof(exception_names[0])
+                ? exception_names[n]
+                : "CPU EXCEPTION",
+            frame->eip);
+        return;
+    }
+
+    int irq = n - IRQ_BASE;
+
+    /*
+     * IRQ7 / IRQ15 can be "spurious" (noise on the line). Check the
+     * PIC's in-service register and ignore it if nothing is there.
+     */
+    if (irq == 7 || irq == 15)
+    {
+        unsigned short port = irq == 7 ? PIC1_COMMAND : PIC2_COMMAND;
+        outb(port, 0x0B);
+        if (!(inb(port) & 0x80))
+        {
+            if (irq == 15)
+                outb(PIC1_COMMAND, PIC_EOI);
+            return;
+        }
+    }
+
+    if (irq_handlers[irq])
+        irq_handlers[irq]();
+
+    if (irq >= 8)
+        outb(PIC2_COMMAND, PIC_EOI);
+    outb(PIC1_COMMAND, PIC_EOI);
+}
+
+void interrupts_init(void)
+{
+    for (int i = 0; i < 48; i++)
+        idt_set_gate(i, isr_stub_table[i]);
+
+    idt_descriptor.limit = sizeof(idt) - 1;
+    idt_descriptor.base = (unsigned int)idt;
+    idt_load();
+
+    pic_remap();
+}
