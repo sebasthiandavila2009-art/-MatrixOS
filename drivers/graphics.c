@@ -1,189 +1,559 @@
 // MatrixOS Graphics Driver
-// Version 0.3 - Double buffering, palette, images, cursor
+// Version 1.0 - VESA linear framebuffer, 32-bit colour
 //
-// Everything is drawn into an off-screen back buffer first, then
-// graphics_present() copies the finished frame to the VGA screen in
-// one go. That removes flicker (you never see a half-drawn frame).
+// Stage 2 picks a VESA mode (1280x720 if the card has it) and leaves
+// the details at VIDEO_INFO. Everything is drawn into a back buffer in
+// memory (0xRRGGBB per pixel) and graphics_present() copies finished
+// frames to the screen, so you never see half-drawn frames.
 //
-// The mouse cursor is drawn straight onto the VGA screen, never into
-// the back buffer, so moving it only means copying a few pixels back
-// from the back buffer - no full redraw needed.
+// The mouse cursor is drawn straight onto the screen, never into the
+// back buffer, so moving it only means restoring a few pixels.
+//
+// All drawing respects a clip rectangle (gfx_set_clip), which windows
+// use to keep their contents inside their borders.
 
 #include "../include/matrixos.h"
 
-#define CURSOR_SIZE 9
+#define VIDEO_INFO 0x8400
 
-static volatile unsigned char *const vga = (volatile unsigned char *)0xA0000;
-static unsigned char backbuffer[SCREEN_WIDTH * SCREEN_HEIGHT] __attribute__((aligned(4)));
+struct video_info
+{
+    unsigned int magic;             /* 'MXVB' */
+    unsigned int framebuffer;
+    unsigned short width;
+    unsigned short height;
+    unsigned short pitch;
+    unsigned char bpp;
+    unsigned char boot_drive;
+} __attribute__((packed));
 
+int screen_width = 0;
+int screen_height = 0;
+
+static unsigned char *framebuffer = 0;
+static int pitch = 0;
+static int bytes_per_pixel = 4;
+static unsigned int *backbuffer = 0;
+
+static int clip_x0, clip_y0, clip_x1, clip_y1;
+
+#define CURSOR_W 12
+#define CURSOR_H 19
 static int cursor_x = 0;
 static int cursor_y = 0;
 static int cursor_visible = 0;
 
-static void set_palette(unsigned char index, unsigned char r, unsigned char g, unsigned char b)
+
+/* ---------- fast copies ---------- */
+
+static inline void copy32(void *dst, const void *src, unsigned int count)
 {
-    /* VGA DAC: write the index, then R, G, B (each 0..63). */
-    outb(0x3C8, index);
-    outb(0x3C9, r);
-    outb(0x3C9, g);
-    outb(0x3C9, b);
+    __asm__ volatile ("rep movsl"
+                      : "+D"(dst), "+S"(src), "+c"(count) : : "memory");
 }
 
-/*
- * Set the grey ramp (16..31) at a brightness from 0 to 100%.
- * The logo is drawn only with these colours, so this fades it in
- * without redrawing anything.
- */
-void graphics_logo_brightness(int percent)
+static inline void fill32(void *dst, unsigned int value, unsigned int count)
 {
-    for (int i = 0; i < 16; i++)
-    {
-        unsigned char v = (unsigned char)(i * 63 * percent / (15 * 100));
-        set_palette(GRAY_BASE + i, v, v, v);
-    }
+    __asm__ volatile ("rep stosl"
+                      : "+D"(dst), "+c"(count) : "a"(value) : "memory");
 }
 
-void graphics_init(void)
+
+/* ---------- setup ---------- */
+
+int graphics_init(void)
 {
-    graphics_logo_brightness(100);
+    struct video_info *info = (struct video_info *)VIDEO_INFO;
 
-    /* 32..47: deep navy -> MatrixOS blue, for backgrounds. */
-    for (int i = 0; i < 16; i++)
-    {
-        set_palette(NIGHT_BASE + i,
-                    (unsigned char)(1 + i / 3),
-                    (unsigned char)(2 + i * 2 / 3),
-                    (unsigned char)(8 + i * 2));
-    }
+    /* The bytes 'M','X','V','B' read as a little-endian number. */
+    if (info->magic != 0x4256584D)
+        return 0;
 
-    graphics_clear(BLACK);
+    framebuffer = (unsigned char *)info->framebuffer;
+    screen_width = info->width;
+    screen_height = info->height;
+    pitch = info->pitch;
+    bytes_per_pixel = info->bpp / 8;
+
+    backbuffer = kmalloc(screen_width * screen_height * 4);
+
+    if (!backbuffer)
+        return 0;
+
+    gfx_reset_clip();
+    gfx_fill(0, 0, screen_width, screen_height, BLACK);
     graphics_present();
+    return 1;
 }
 
-void graphics_put_pixel(int x, int y, unsigned char color)
+unsigned int *gfx_backbuffer(void)
 {
-    if (x < 0 || x >= SCREEN_WIDTH ||
-        y < 0 || y >= SCREEN_HEIGHT)
+    return backbuffer;
+}
+
+
+/* ---------- clipping ---------- */
+
+void gfx_set_clip(int x, int y, int w, int h)
+{
+    clip_x0 = x < 0 ? 0 : x;
+    clip_y0 = y < 0 ? 0 : y;
+    clip_x1 = x + w > screen_width ? screen_width : x + w;
+    clip_y1 = y + h > screen_height ? screen_height : y + h;
+}
+
+void gfx_reset_clip(void)
+{
+    clip_x0 = 0;
+    clip_y0 = 0;
+    clip_x1 = screen_width;
+    clip_y1 = screen_height;
+}
+
+/* Clip a rectangle; returns 0 if nothing is left. */
+static int clip(int *x, int *y, int *w, int *h)
+{
+    int x0 = *x < clip_x0 ? clip_x0 : *x;
+    int y0 = *y < clip_y0 ? clip_y0 : *y;
+    int x1 = *x + *w > clip_x1 ? clip_x1 : *x + *w;
+    int y1 = *y + *h > clip_y1 ? clip_y1 : *y + *h;
+
+    if (x1 <= x0 || y1 <= y0)
+        return 0;
+
+    *x = x0;
+    *y = y0;
+    *w = x1 - x0;
+    *h = y1 - y0;
+    return 1;
+}
+
+static inline int in_clip(int x, int y)
+{
+    return x >= clip_x0 && x < clip_x1 && y >= clip_y0 && y < clip_y1;
+}
+
+
+/* ---------- colour maths ---------- */
+
+/* Mix src over dst with alpha 0..255. */
+static inline unsigned int blend(unsigned int dst, unsigned int src, int alpha)
+{
+    unsigned int a = (unsigned int)alpha + (alpha >> 7);   /* 0..256 */
+    unsigned int inv = 256 - a;
+    unsigned int rb = (((src & 0xFF00FF) * a + (dst & 0xFF00FF) * inv) >> 8) & 0xFF00FF;
+    unsigned int g = (((src & 0x00FF00) * a + (dst & 0x00FF00) * inv) >> 8) & 0x00FF00;
+    return rb | g;
+}
+
+static inline void plot(int x, int y, color_t c, int alpha)
+{
+    if (alpha <= 0 || !in_clip(x, y))
+        return;
+
+    unsigned int *p = &backbuffer[y * screen_width + x];
+    *p = alpha >= 255 ? c : blend(*p, c, alpha);
+}
+
+/* t = 0 gives a, t = 255 gives b. */
+color_t gfx_mix(color_t a, color_t b, int t)
+{
+    return blend(a, b, t);
+}
+
+
+/* ---------- rectangles ---------- */
+
+void gfx_fill(int x, int y, int w, int h, color_t c)
+{
+    if (!clip(&x, &y, &w, &h))
+        return;
+
+    for (int row = 0; row < h; row++)
+        fill32(&backbuffer[(y + row) * screen_width + x], c, w);
+}
+
+void gfx_blend(int x, int y, int w, int h, color_t c, int alpha)
+{
+    if (alpha >= 255)
     {
+        gfx_fill(x, y, w, h, c);
         return;
     }
 
-    backbuffer[y * SCREEN_WIDTH + x] = color;
-}
+    if (alpha <= 0 || !clip(&x, &y, &w, &h))
+        return;
 
-void graphics_clear(unsigned char color)
-{
-    unsigned int fill = color * 0x01010101u;
-    unsigned int *p = (unsigned int *)backbuffer;
-
-    for (int i = 0; i < SCREEN_WIDTH * SCREEN_HEIGHT / 4; i++)
-        p[i] = fill;
-}
-
-void graphics_rectangle(
-    int x,
-    int y,
-    int width,
-    int height,
-    unsigned char color)
-{
-    /* Clip to the screen once, then fill whole rows. */
-    int x0 = x < 0 ? 0 : x;
-    int y0 = y < 0 ? 0 : y;
-    int x1 = x + width > SCREEN_WIDTH ? SCREEN_WIDTH : x + width;
-    int y1 = y + height > SCREEN_HEIGHT ? SCREEN_HEIGHT : y + height;
-
-    for (int py = y0; py < y1; py++)
+    for (int row = 0; row < h; row++)
     {
-        unsigned char *row = &backbuffer[py * SCREEN_WIDTH];
+        unsigned int *p = &backbuffer[(y + row) * screen_width + x];
 
-        for (int px = x0; px < x1; px++)
-            row[px] = color;
+        for (int i = 0; i < w; i++)
+            p[i] = blend(p[i], c, alpha);
     }
 }
 
-/* Draw a palette image; pixels equal to 0xFF are transparent. */
-void graphics_image(int x, int y, int width, int height, const unsigned char *pixels)
+void gfx_gradient_v(int x, int y, int w, int h, color_t top, color_t bottom, int alpha)
 {
-    for (int row = 0; row < height; row++)
+    for (int row = 0; row < h; row++)
     {
-        for (int col = 0; col < width; col++)
-        {
-            unsigned char c = pixels[row * width + col];
+        color_t c = blend(top, bottom, h > 1 ? row * 255 / (h - 1) : 0);
+        gfx_blend(x, y + row, w, 1, c, alpha);
+    }
+}
 
-            if (c != 0xFF)
-                graphics_put_pixel(x + col, y + row, c);
+/*
+ * How much of pixel (px, py) is inside a rounded rectangle, in 16ths.
+ * Sampled on a 4x4 grid so the corners are smooth. Positions are
+ * worked out in eighths of a pixel to stay in integer maths.
+ */
+static int round_coverage(int px, int py, int x, int y, int w, int h, int r)
+{
+    int cx, cy;
+
+    if (r <= 0)
+        return (px >= x && px < x + w && py >= y && py < y + h) ? 16 : 0;
+
+    if (px < x + r)
+        cx = x + r;
+    else if (px >= x + w - r)
+        cx = x + w - r;
+    else
+        return 16;
+
+    if (py < y + r)
+        cy = y + r;
+    else if (py >= y + h - r)
+        cy = y + h - r;
+    else
+        return 16;
+
+    int covered = 0;
+    int limit = (r * 8) * (r * 8);
+
+    for (int sy = 0; sy < 4; sy++)
+    {
+        int dy = (py - cy) * 8 + sy * 2 + 1;
+
+        for (int sx = 0; sx < 4; sx++)
+        {
+            int dx = (px - cx) * 8 + sx * 2 + 1;
+
+            if (dx * dx + dy * dy <= limit)
+                covered++;
+        }
+    }
+
+    return covered;
+}
+
+void gfx_round_rect(int x, int y, int w, int h, int r, color_t c, int alpha)
+{
+    if (r * 2 > w) r = w / 2;
+    if (r * 2 > h) r = h / 2;
+
+    /* Middle band: plain rows. */
+    gfx_blend(x, y + r, w, h - 2 * r, c, alpha);
+
+    /* Top and bottom bands: straight part plus antialiased corners. */
+    for (int row = 0; row < r; row++)
+    {
+        int ys[2] = { y + row, y + h - 1 - row };
+
+        for (int k = 0; k < 2; k++)
+        {
+            int py = ys[k];
+
+            gfx_blend(x + r, py, w - 2 * r, 1, c, alpha);
+
+            for (int px = x; px < x + r; px++)
+                plot(px, py, c, alpha * round_coverage(px, py, x, y, w, h, r) / 16);
+
+            for (int px = x + w - r; px < x + w; px++)
+                plot(px, py, c, alpha * round_coverage(px, py, x, y, w, h, r) / 16);
+        }
+    }
+}
+
+/* A 1-pixel antialiased border around a rounded rectangle. */
+void gfx_round_outline(int x, int y, int w, int h, int r, color_t c, int alpha)
+{
+    if (r * 2 > w) r = w / 2;
+    if (r * 2 > h) r = h / 2;
+
+    /* Straight edges. */
+    gfx_blend(x + r, y, w - 2 * r, 1, c, alpha);
+    gfx_blend(x + r, y + h - 1, w - 2 * r, 1, c, alpha);
+    gfx_blend(x, y + r, 1, h - 2 * r, c, alpha);
+    gfx_blend(x + w - 1, y + r, 1, h - 2 * r, c, alpha);
+
+    /* Corners: outer shape minus the shape 1px further in. */
+    for (int row = 0; row < r; row++)
+    {
+        for (int col = 0; col < r; col++)
+        {
+            int corners[4][2] = {
+                { x + col, y + row },
+                { x + w - 1 - col, y + row },
+                { x + col, y + h - 1 - row },
+                { x + w - 1 - col, y + h - 1 - row },
+            };
+
+            for (int k = 0; k < 4; k++)
+            {
+                int px = corners[k][0];
+                int py = corners[k][1];
+                int outer = round_coverage(px, py, x, y, w, h, r);
+                int inner = round_coverage(px, py, x + 1, y + 1, w - 2, h - 2, r - 1);
+                int cov = outer - inner;
+
+                if (cov > 0)
+                    plot(px, py, c, alpha * cov / 16);
+            }
+        }
+    }
+}
+
+void gfx_circle(int cx, int cy, int r, color_t c, int alpha)
+{
+    gfx_round_rect(cx - r, cy - r, r * 2, r * 2, r, c, alpha);
+}
+
+
+/* ---------- images and masks ---------- */
+
+void gfx_image_alpha(int x, int y, const struct image *img, int alpha)
+{
+    for (int row = 0; row < img->h; row++)
+    {
+        int py = y + row;
+
+        if (py < clip_y0 || py >= clip_y1)
+            continue;
+
+        for (int col = 0; col < img->w; col++)
+        {
+            unsigned int p = img->px[row * img->w + col];
+            int a = (int)(p >> 24) * alpha / 255;
+
+            if (a)
+                plot(x + col, py, p & 0xFFFFFF, a);
+        }
+    }
+}
+
+void gfx_image(int x, int y, const struct image *img)
+{
+    gfx_image_alpha(x, y, img, 255);
+}
+
+void gfx_mask(int x, int y, const struct mask *m, color_t c, int alpha)
+{
+    for (int row = 0; row < m->h; row++)
+    {
+        for (int col = 0; col < m->w; col++)
+        {
+            int a = m->a[row * m->w + col];
+
+            if (a)
+                plot(x + col, y + row, c, a * alpha / 255);
+        }
+    }
+}
+
+/* Copy a full-screen picture (e.g. the wallpaper) into the back buffer. */
+void gfx_copy_screen(const unsigned int *pixels)
+{
+    copy32(backbuffer, pixels, screen_width * screen_height);
+}
+
+/* Draw a raw 0xRRGGBB picture of any size. */
+void gfx_pixels(int x, int y, int w, int h, const unsigned int *pixels)
+{
+    for (int row = 0; row < h; row++)
+    {
+        for (int col = 0; col < w; col++)
+            plot(x + col, y + row, pixels[row * w + col], 255);
+    }
+}
+
+
+/* ---------- text ---------- */
+
+static const struct glyph *glyph_of(const struct font *f, char ch)
+{
+    unsigned char c = (unsigned char)ch;
+
+    if (c < 32 || c > 126)
+        c = '?';
+
+    return &f->glyphs[c - 32];
+}
+
+int gfx_text_width_spaced(const struct font *f, const char *text, int spacing)
+{
+    int w = 0;
+    int n = 0;
+
+    for (; *text; text++, n++)
+        w += glyph_of(f, *text)->advance + spacing;
+
+    return n ? w - spacing : 0;
+}
+
+int gfx_text_width(const struct font *f, const char *text)
+{
+    return gfx_text_width_spaced(f, text, 0);
+}
+
+/* (x, y) is the top-left of the line. Returns the x after the text. */
+int gfx_text_spaced(const struct font *f, int x, int y, const char *text,
+                    color_t c, int spacing)
+{
+    for (; *text; text++)
+    {
+        const struct glyph *g = glyph_of(f, *text);
+        const unsigned char *a = &f->data[g->offset];
+
+        for (int row = 0; row < g->h; row++)
+        {
+            for (int col = 0; col < g->w; col++)
+            {
+                int alpha = a[row * g->w + col];
+
+                if (alpha)
+                    plot(x + g->xoff + col, y + g->yoff + row, c, alpha);
+            }
+        }
+
+        x += g->advance + spacing;
+    }
+
+    return x;
+}
+
+int gfx_text(const struct font *f, int x, int y, const char *text, color_t c)
+{
+    return gfx_text_spaced(f, x, y, text, c, 0);
+}
+
+void gfx_text_centered(const struct font *f, int center_x, int y,
+                       const char *text, color_t c, int spacing)
+{
+    gfx_text_spaced(f, center_x - gfx_text_width_spaced(f, text, spacing) / 2,
+                    y, text, c, spacing);
+}
+
+
+/* ---------- putting it on the screen ---------- */
+
+static void present_rows(int x, int y, int w, int h)
+{
+    for (int row = y; row < y + h; row++)
+    {
+        unsigned int *src = &backbuffer[row * screen_width + x];
+        unsigned char *dst = framebuffer + row * pitch + x * bytes_per_pixel;
+
+        if (bytes_per_pixel == 4)
+        {
+            copy32(dst, src, w);
+        }
+        else
+        {
+            for (int i = 0; i < w; i++)
+            {
+                dst[i * 3] = src[i] & 0xFF;
+                dst[i * 3 + 1] = (src[i] >> 8) & 0xFF;
+                dst[i * 3 + 2] = (src[i] >> 16) & 0xFF;
+            }
         }
     }
 }
 
 void graphics_present(void)
 {
-    const unsigned int *src = (const unsigned int *)backbuffer;
-    volatile unsigned int *dst = (volatile unsigned int *)vga;
+    present_rows(0, 0, screen_width, screen_height);
 
-    for (int i = 0; i < SCREEN_WIDTH * SCREEN_HEIGHT / 4; i++)
-        dst[i] = src[i];
-
-    /* The copy wiped the cursor off the screen - put it back. */
     if (cursor_visible)
         cursor_show(cursor_x, cursor_y);
 }
 
-/* Arrow: 'X' = black outline, 'o' = white fill. */
-static const char *const arrow[CURSOR_SIZE] = {
-    "X        ",
-    "XX       ",
-    "XoX      ",
-    "XooX     ",
-    "XoooX    ",
-    "XooooX   ",
-    "XoooXXX  ",
-    "XoXoX    ",
-    "XX XX    ",
+
+/* ---------- mouse cursor ---------- */
+
+/* 'X' = dark outline, 'o' = white fill. */
+static const char *const arrow[CURSOR_H] = {
+    "X           ",
+    "XX          ",
+    "XoX         ",
+    "XooX        ",
+    "XoooX       ",
+    "XooooX      ",
+    "XoooooX     ",
+    "XooooooX    ",
+    "XoooooooX   ",
+    "XooooooooX  ",
+    "XoooooooooX ",
+    "XooooooXXXXX",
+    "XoooXooX    ",
+    "XooX XooX   ",
+    "XoX  XooX   ",
+    "XX    XooX  ",
+    "X     XooX  ",
+    "       XooX ",
+    "        XX  ",
 };
 
-/* Put back the screen pixels under the cursor from the back buffer. */
+static void screen_put(int x, int y, unsigned int c)
+{
+    if (x < 0 || y < 0 || x >= screen_width || y >= screen_height)
+        return;
+
+    unsigned char *p = framebuffer + y * pitch + x * bytes_per_pixel;
+
+    if (bytes_per_pixel == 4)
+        *(unsigned int *)p = c;
+    else
+    {
+        p[0] = c & 0xFF;
+        p[1] = (c >> 8) & 0xFF;
+        p[2] = (c >> 16) & 0xFF;
+    }
+}
+
 void cursor_hide(void)
 {
     if (!cursor_visible)
         return;
 
-    for (int y = 0; y < CURSOR_SIZE; y++)
-    {
-        for (int x = 0; x < CURSOR_SIZE; x++)
-        {
-            int px = cursor_x + x;
-            int py = cursor_y + y;
-
-            if (px >= 0 && px < SCREEN_WIDTH && py >= 0 && py < SCREEN_HEIGHT)
-                vga[py * SCREEN_WIDTH + px] = backbuffer[py * SCREEN_WIDTH + px];
-        }
-    }
-
     cursor_visible = 0;
+
+    int w = CURSOR_W, h = CURSOR_H;
+
+    if (cursor_x + w > screen_width) w = screen_width - cursor_x;
+    if (cursor_y + h > screen_height) h = screen_height - cursor_y;
+
+    if (w > 0 && h > 0)
+        present_rows(cursor_x, cursor_y, w, h);
 }
 
-void cursor_show(int new_x, int new_y)
+void cursor_show(int x, int y)
 {
     cursor_hide();
 
-    cursor_x = new_x;
-    cursor_y = new_y;
+    cursor_x = x;
+    cursor_y = y;
 
-    for (int y = 0; y < CURSOR_SIZE; y++)
+    for (int row = 0; row < CURSOR_H; row++)
     {
-        for (int x = 0; x < CURSOR_SIZE; x++)
+        for (int col = 0; col < CURSOR_W; col++)
         {
-            int px = cursor_x + x;
-            int py = cursor_y + y;
-            char c = arrow[y][x];
+            char c = arrow[row][col];
 
-            if (c == ' ' || px < 0 || px >= SCREEN_WIDTH ||
-                py < 0 || py >= SCREEN_HEIGHT)
-                continue;
-
-            vga[py * SCREEN_WIDTH + px] = c == 'X' ? BLACK : WHITE;
+            if (c == 'X')
+                screen_put(x + col, y + row, 0x0A0F1E);
+            else if (c == 'o')
+                screen_put(x + col, y + row, 0xFFFFFF);
         }
     }
 

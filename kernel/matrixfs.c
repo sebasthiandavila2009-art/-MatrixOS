@@ -283,11 +283,14 @@ static void create_defaults(void)
         file_data[i] = 0;
     }
 
-    make_entry(0, 1, "SYSTEM", "/", 0);
-    make_entry(1, 1, "DOCUMENTS", "/", 0);
-    make_entry(2, 1, "DOWNLOADS", "/", 0);
-    make_entry(3, 0, "README.TXT", "DOCUMENTS", "WELCOME TO MATRIXOS");
-    make_entry(4, 0, "MATRIXOS.TXT", "DOCUMENTS", "MATRIXOS SYSTEM FILE");
+    make_entry(0, 1, "System", "/", 0);
+    make_entry(1, 1, "Documents", "/", 0);
+    make_entry(2, 1, "Downloads", "/", 0);
+    make_entry(3, 0, "Welcome.txt", "Documents",
+               "Welcome to MatrixOS!\n\nOpen files from the Files app, "
+               "type to edit them and press Save.");
+    make_entry(4, 0, "About MatrixOS.txt", "System",
+               "MatrixOS is an independent operating system by MatrixOS Co.");
 }
 
 void matrixfs_init(void)

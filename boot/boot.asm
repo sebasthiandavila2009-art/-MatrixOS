@@ -1,43 +1,35 @@
-; MatrixOS Bootloader
-; Version 6.0 - Robust kernel loader
+; MatrixOS Boot Sector
+; Version 7.0 - Loads stage 2 + kernel
 ;
-; What it does:
-;   1. Sets up segments and a stack (before touching memory).
-;   2. Asks the BIOS for the boot drive's real geometry, so the same
-;      image boots as a floppy in an emulator AND from a USB stick
-;      (where the BIOS may emulate a hard disk with other geometry).
-;   3. Loads the kernel to physical 0x10000, one sector at a time,
-;      moving ES forward each sector so it never wraps a 64K segment
-;      and never overwrites this boot sector at 0x7C00.
-;   4. Turns on the A20 line (so memory above 1MB works) and asks the
-;      BIOS for the memory map, which it leaves at BOOT_INFO.
-;   5. Switches to VGA mode 13h, enters 32-bit protected mode and
-;      jumps to the kernel.
+; The BIOS loads this 512-byte sector to 0x7C00. It:
+;   1. Sets up segments and a stack.
+;   2. Asks the BIOS for the boot drive's geometry (works for floppies,
+;      hard disks and USB sticks).
+;   3. Loads stage 2 and the kernel (LOAD_SECTORS sectors, starting at
+;      sector 1) to physical 0x10000, one sector at a time.
+;   4. Jumps to stage 2 (boot/stage2.asm), still in 16-bit real mode.
+;      Stage 2 does the rest: A20, memory map, graphics mode, 32-bit mode.
 
 BITS 16
 ORG 0x7C00
 
-KERNEL_SEGMENT  equ 0x1000              ; 0x1000:0000 = physical 0x10000
-KERNEL_ADDRESS  equ 0x10000
-STACK_TOP       equ 0x90000
-BOOT_INFO       equ 0x8000                ; memory map for the kernel (see memory.c)
-E820_MAX        equ 32
+LOAD_SEGMENT    equ 0x1000              ; 0x1000:0000 = physical 0x10000
 
-%ifndef KERNEL_SECTORS
-    %error "KERNEL_SECTORS not defined - build with the Makefile"
+%ifndef LOAD_SECTORS
+    %error "LOAD_SECTORS not defined - build with the Makefile"
 %endif
 
-; Kernel + stack must fit between 0x10000 and the stack at 0x90000.
-%if KERNEL_SECTORS > 1000
+; Stage 2 + kernel must fit between 0x10000 and the stack at 0x90000.
+%if LOAD_SECTORS > 1000
     %error "Kernel too large for the bootloader (max 1000 sectors)"
 %endif
 
 ; ----------------------------------------
 ; BIOS Parameter Block
 ;
-; Some BIOSes (especially when booting a USB stick as a floppy)
-; write geometry values into bytes 3..61 of the boot sector. Reserving
-; a proper BPB here stops them from corrupting our code.
+; Some BIOSes (especially when booting a USB stick as a floppy) write
+; geometry values into bytes 3..61 of the boot sector. Reserving a BPB
+; here stops them from corrupting our code.
 ; ----------------------------------------
 
     jmp short start
@@ -105,63 +97,13 @@ start:
     mov es, ax                          ; some buggy BIOSes) - restore them
 
     ; ========================================
-    ; Enable A20 so memory above 1MB is usable
-    ; (BIOS call first, then the "fast A20" port)
+    ; Load stage 2 + kernel, starting at LBA 1
     ; ========================================
 
-    mov ax, 0x2401
-    int 0x15
-
-    in al, 0x92
-    test al, 2
-    jnz .a20_done
-    or al, 2
-    and al, 0xFE                        ; bit 0 would reset the PC
-    out 0x92, al
-.a20_done:
-
-    ; ========================================
-    ; BIOS memory map (INT 15h, E820)
-    ;   BOOT_INFO + 0 : number of entries (word)
-    ;   BOOT_INFO + 4 : entries, 24 bytes each
-    ;                   (base qword, length qword, type dword, attr dword)
-    ; ========================================
-
-    xor ax, ax
-    mov es, ax
-    mov [BOOT_INFO], ax
-    mov di, BOOT_INFO + 4
-    xor ebx, ebx
-
-.e820_next:
-    mov eax, 0xE820
-    mov edx, 0x534D4150                 ; 'SMAP'
-    mov ecx, 24
-    mov dword [di + 20], 1              ; default attr if BIOS returns 20 bytes
-    int 0x15
-    jc .e820_done
-    cmp eax, 0x534D4150
-    jne .e820_done
-    add di, 24
-    inc word [BOOT_INFO]
-    cmp word [BOOT_INFO], E820_MAX
-    jae .e820_done
-    test ebx, ebx
-    jnz .e820_next
-.e820_done:
-
-    ; ========================================
-    ; Load the kernel
-    ;
-    ; KERNEL_SECTORS comes from the Makefile (real size of
-    ; kernel.bin). The kernel starts at LBA 1, right after
-    ; this boot sector.
-    ; ========================================
-
-    mov ax, KERNEL_SEGMENT
+    mov ax, LOAD_SEGMENT
     mov es, ax
     mov si, 1                           ; current LBA
-    mov di, KERNEL_SECTORS              ; sectors left to read
+    mov di, LOAD_SECTORS                ; sectors left to read
 
 .read_sector:
     ; LBA -> CHS
@@ -213,24 +155,11 @@ start:
     jnz .read_sector
 
     ; ========================================
-    ; VGA Mode 13h (320x200, 256 colours)
+    ; Hand over to stage 2 (boot drive in DL)
     ; ========================================
 
-    mov ax, 0x0013
-    int 0x10
-
-    ; ========================================
-    ; Enter protected mode
-    ; ========================================
-
-    cli
-    lgdt [gdt_descriptor]
-
-    mov eax, cr0
-    or eax, 1
-    mov cr0, eax
-
-    jmp dword CODE_SELECTOR:protected_mode
+    mov dl, [boot_drive]
+    jmp LOAD_SEGMENT:0x0000
 
 
 ; ========================================
@@ -254,60 +183,6 @@ disk_error:
     cli
     hlt
     jmp .hang
-
-
-; ========================================
-; Protected Mode
-; ========================================
-
-BITS 32
-
-protected_mode:
-    mov ax, DATA_SELECTOR
-    mov ds, ax
-    mov es, ax
-    mov fs, ax
-    mov gs, ax
-    mov ss, ax
-
-    mov esp, STACK_TOP
-    cld
-
-    mov eax, KERNEL_ADDRESS
-    jmp eax
-
-
-; ========================================
-; GDT - flat 4GB code and data segments
-; ========================================
-
-align 8
-gdt_start:
-    dq 0                                ; null descriptor
-
-    ; Code: base 0, limit 4GB, ring 0, 32-bit
-    dw 0xFFFF
-    dw 0x0000
-    db 0x00
-    db 10011010b
-    db 11001111b
-    db 0x00
-
-    ; Data: base 0, limit 4GB, ring 0, 32-bit
-    dw 0xFFFF
-    dw 0x0000
-    db 0x00
-    db 10010010b
-    db 11001111b
-    db 0x00
-gdt_end:
-
-gdt_descriptor:
-    dw gdt_end - gdt_start - 1
-    dd gdt_start
-
-CODE_SELECTOR equ 0x08
-DATA_SELECTOR equ 0x10
 
 
 ; ========================================

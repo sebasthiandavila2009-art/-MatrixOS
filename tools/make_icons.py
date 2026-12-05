@@ -1,0 +1,299 @@
+"""Draw the MatrixOS logo and icons into kernel/icons.c.
+
+Everything is drawn here with Pillow at 4x size and scaled down, so the
+edges come out smooth. The kernel just copies the finished pixels.
+
+  - logo_*:  the MatrixOS "M" from assets/logo.png, as grey + alpha
+  - icon_*:  app tiles (rounded glass squares) in full colour (ARGB)
+  - glyph_*: single-colour symbols (alpha only) for the sidebar etc.
+
+Run from the repo root after changing artwork (needs Pillow):
+    python3 tools/make_icons.py
+"""
+import math
+from PIL import Image, ImageDraw, ImageFont, ImageFilter
+
+SS = 4   # supersampling factor
+MONO = '/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf'
+
+LOGO_SIZES = [('logo_huge', 150), ('logo_card', 84), ('logo_medium', 60),
+              ('logo_small', 30), ('logo_tiny', 22)]
+
+
+# ---------------------------------------------------------------- helpers
+
+def vertical_gradient(size, top, bottom):
+    w, h = size
+    img = Image.new('RGBA', size)
+    px = img.load()
+    for y in range(h):
+        t = y / max(1, h - 1)
+        c = tuple(round(top[i] + (bottom[i] - top[i]) * t) for i in range(4))
+        for x in range(w):
+            px[x, y] = c
+    return img
+
+
+def rounded_mask(size, radius):
+    m = Image.new('L', size, 0)
+    ImageDraw.Draw(m).rounded_rectangle((0, 0, size[0] - 1, size[1] - 1), radius, fill=255)
+    return m
+
+
+def finish(img, size):
+    return img.resize((size, size), Image.LANCZOS)
+
+
+def tile_base(size, glow=(70, 130, 255)):
+    """Dark glass tile with a soft blue rim, like the reference dock."""
+    S = size * SS
+    r = int(S * 0.24)
+    tile = Image.new('RGBA', (S, S), (0, 0, 0, 0))
+    body = vertical_gradient((S, S), (22, 40, 82, 255), (8, 16, 38, 255))
+    tile.paste(body, (0, 0), rounded_mask((S, S), r))
+
+    # top sheen
+    sheen = vertical_gradient((S, S // 2), (255, 255, 255, 46), (255, 255, 255, 0))
+    sheen_mask = Image.new('L', (S, S), 0)
+    sheen_mask.paste(rounded_mask((S, S), r).crop((0, 0, S, S // 2)), (0, 0))
+    layer = Image.new('RGBA', (S, S), (0, 0, 0, 0))
+    layer.paste(sheen, (0, 0))
+    tile = Image.alpha_composite(tile, Image.composite(layer, Image.new('RGBA', (S, S)), sheen_mask))
+
+    # rim
+    rim = Image.new('RGBA', (S, S), (0, 0, 0, 0))
+    ImageDraw.Draw(rim).rounded_rectangle((SS, SS, S - SS - 1, S - SS - 1), r - SS,
+                                          outline=glow + (170,), width=int(SS * 1.6))
+    return Image.alpha_composite(tile, rim)
+
+
+def folder_shape(S, top=(90, 175, 255), bottom=(10, 95, 245)):
+    img = Image.new('RGBA', (S, S), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    back = (int(S * 0.10), int(S * 0.16), int(S * 0.90), int(S * 0.84))
+    tab = (int(S * 0.10), int(S * 0.12), int(S * 0.45), int(S * 0.30))
+    d.rounded_rectangle(tab, int(S * 0.05), fill=(30, 110, 235, 255))
+    d.rounded_rectangle(back, int(S * 0.07), fill=(30, 110, 235, 255))
+    front = vertical_gradient((S, S), top + (255,), bottom + (255,))
+    fm = Image.new('L', (S, S), 0)
+    ImageDraw.Draw(fm).rounded_rectangle(
+        (int(S * 0.10), int(S * 0.28), int(S * 0.90), int(S * 0.84)), int(S * 0.07), fill=255)
+    img.paste(front, (0, 0), fm)
+    return img
+
+
+def file_shape(S):
+    img = Image.new('RGBA', (S, S), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    d.rounded_rectangle((int(S * 0.2), int(S * 0.08), int(S * 0.8), int(S * 0.92)),
+                        int(S * 0.08), fill=(236, 242, 255, 255))
+    for i, y in enumerate((0.34, 0.48, 0.62)):
+        d.rounded_rectangle((int(S * 0.32), int(S * y), int(S * (0.68 if i < 2 else 0.56)),
+                             int(S * y + S * 0.05)), int(S * 0.02), fill=(120, 140, 175, 255))
+    return img
+
+
+def gear_shape(S, color=(200, 210, 228, 255), teeth=8):
+    img = Image.new('RGBA', (S, S), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    cx = cy = S / 2
+    ro, ri, rt = S * 0.30, S * 0.12, S * 0.40
+    pts = []
+    steps = teeth * 2
+    for i in range(steps * 4):
+        a = 2 * math.pi * i / (steps * 4)
+        tooth = (i // 4) % 2 == 0
+        r = rt if tooth else ro
+        pts.append((cx + r * math.cos(a), cy + r * math.sin(a)))
+    d.polygon(pts, fill=color)
+    d.ellipse((cx - ro, cy - ro, cx + ro, cy + ro), fill=color)
+    d.ellipse((cx - ri, cy - ri, cx + ri, cy + ri), fill=(0, 0, 0, 0))
+    return img
+
+
+def logo_gray_alpha(width):
+    src = Image.open('assets/logo.png').convert('RGBA')
+    src = src.crop(src.getchannel('A').point(lambda a: 255 if a > 128 else 0).getbbox())
+    h = round(src.height * width / src.width)
+    return src.resize((width, h), Image.LANCZOS)
+
+
+# ---------------------------------------------------------------- icons
+
+def icon_hub(size):
+    base = tile_base(size)
+    S = size * SS
+    logo = logo_gray_alpha(int(S * 0.58))
+    base.alpha_composite(logo, ((S - logo.width) // 2, (S - logo.height) // 2))
+    return finish(base, size)
+
+
+def icon_files(size):
+    base = tile_base(size)
+    S = size * SS
+    f = folder_shape(int(S * 0.70))
+    base.alpha_composite(f, ((S - f.width) // 2, (S - f.height) // 2 + SS))
+    return finish(base, size)
+
+
+def icon_terminal(size):
+    base = tile_base(size)
+    S = size * SS
+    d = ImageDraw.Draw(base)
+    pad = int(S * 0.20)
+    d.rounded_rectangle((pad, int(S * 0.24), S - pad, S - int(S * 0.24)), int(S * 0.06),
+                        fill=(4, 8, 18, 255), outline=(90, 140, 255, 200), width=SS)
+    font = ImageFont.truetype(MONO, int(S * 0.26))
+    d.text((pad + int(S * 0.07), S // 2), '>_', font=font, fill=(110, 255, 160, 255), anchor='lm')
+    return finish(base, size)
+
+
+def icon_settings(size):
+    base = tile_base(size)
+    S = size * SS
+    g = gear_shape(int(S * 0.72))
+    base.alpha_composite(g, ((S - g.width) // 2, (S - g.height) // 2))
+    return finish(base, size)
+
+
+def plain(shape_fn, size):
+    return finish(shape_fn(size * SS), size)
+
+
+# ---------------------------------------------------------------- glyphs (alpha)
+
+def glyph(draw_fn, size):
+    S = size * SS
+    img = Image.new('L', (S, S), 0)
+    draw_fn(ImageDraw.Draw(img), S)
+    return img.resize((size, size), Image.LANCZOS)
+
+
+def g_home(d, S):
+    w = int(S * 0.09)
+    d.polygon([(S * 0.5, S * 0.12), (S * 0.92, S * 0.50), (S * 0.08, S * 0.50)], fill=255)
+    d.rectangle((S * 0.20, S * 0.46, S * 0.80, S * 0.88), fill=255)
+    d.rectangle((S * 0.42, S * 0.62, S * 0.58, S * 0.88), fill=0)
+
+
+def g_folder(d, S):
+    w = int(S * 0.08)
+    d.rounded_rectangle((S * 0.08, S * 0.22, S * 0.46, S * 0.40), S * 0.04, outline=255, width=w)
+    d.rounded_rectangle((S * 0.08, S * 0.32, S * 0.92, S * 0.82), S * 0.06, outline=255, width=w)
+
+
+def g_terminal(d, S):
+    w = int(S * 0.09)
+    d.line([(S * 0.14, S * 0.26), (S * 0.42, S * 0.50), (S * 0.14, S * 0.74)], fill=255, width=w, joint='curve')
+    d.line([(S * 0.50, S * 0.76), (S * 0.86, S * 0.76)], fill=255, width=w)
+
+
+def g_gear(d, S):
+    g = gear_shape(S, color=(255, 255, 255, 255)).getchannel('A')
+    d.bitmap((0, 0), g, fill=255)
+
+
+def g_power(d, S):
+    w = int(S * 0.09)
+    d.arc((S * 0.14, S * 0.18, S * 0.86, S * 0.90), 300, 240, fill=255, width=w)
+    d.line([(S * 0.5, S * 0.08), (S * 0.5, S * 0.50)], fill=255, width=w)
+
+
+def g_search(d, S):
+    w = int(S * 0.10)
+    d.ellipse((S * 0.10, S * 0.10, S * 0.66, S * 0.66), outline=255, width=w)
+    d.line([(S * 0.58, S * 0.58), (S * 0.90, S * 0.90)], fill=255, width=int(w * 1.2))
+
+
+def g_chevron_left(d, S):
+    w = int(S * 0.12)
+    d.line([(S * 0.62, S * 0.18), (S * 0.32, S * 0.50), (S * 0.62, S * 0.82)], fill=255, width=w, joint='curve')
+
+
+def g_chevron_right(d, S):
+    w = int(S * 0.12)
+    d.line([(S * 0.38, S * 0.18), (S * 0.68, S * 0.50), (S * 0.38, S * 0.82)], fill=255, width=w, joint='curve')
+
+
+def g_close(d, S):
+    w = int(S * 0.12)
+    d.line([(S * 0.25, S * 0.25), (S * 0.75, S * 0.75)], fill=255, width=w)
+    d.line([(S * 0.75, S * 0.25), (S * 0.25, S * 0.75)], fill=255, width=w)
+
+
+def g_check(d, S):
+    w = int(S * 0.14)
+    d.line([(S * 0.18, S * 0.52), (S * 0.42, S * 0.76), (S * 0.84, S * 0.26)], fill=255, width=w, joint='curve')
+
+
+# ---------------------------------------------------------------- output
+
+def emit_rgba(name, img):
+    img = img.convert('RGBA')
+    w, h = img.size
+    px = img.load()
+    vals = []
+    for y in range(h):
+        for x in range(w):
+            r, g, b, a = px[x, y]
+            vals.append('0x%02x%02x%02x%02x' % (a, r, g, b))
+    out = ['static const unsigned int %s_px[%d] = {' % (name, w * h)]
+    for i in range(0, len(vals), 12):
+        out.append('    ' + ','.join(vals[i:i + 12]) + ',')
+    out.append('};')
+    out.append('const struct image %s = { %d, %d, %s_px };' % (name, w, h, name))
+    return out
+
+
+def emit_alpha(name, img, ctype='mask'):
+    w, h = img.size
+    data = img.tobytes()
+    out = ['static const unsigned char %s_a[%d] = {' % (name, w * h)]
+    for i in range(0, len(data), 32):
+        out.append('    ' + ','.join(str(b) for b in data[i:i + 32]) + ',')
+    out.append('};')
+    out.append('const struct mask %s = { %d, %d, %s_a };' % (name, w, h, name))
+    return out
+
+
+def main():
+    lines = ['/* Generated by tools/make_icons.py - do not edit. */',
+             '#include "../include/matrixos.h"', '']
+
+    for name, width in LOGO_SIZES:
+        lines += emit_rgba(name, logo_gray_alpha(width))
+
+    lines += emit_rgba('icon_hub', icon_hub(52))
+    lines += emit_rgba('icon_files', icon_files(52))
+    lines += emit_rgba('icon_terminal', icon_terminal(52))
+    lines += emit_rgba('icon_settings', icon_settings(52))
+    lines += emit_rgba('icon_folder', plain(folder_shape, 56))
+    lines += emit_rgba('icon_folder_small', plain(folder_shape, 22))
+    lines += emit_rgba('icon_file_small', plain(file_shape, 22))
+
+    for name, fn, size in [('glyph_home', g_home, 22), ('glyph_folder', g_folder, 22),
+                           ('glyph_terminal', g_terminal, 22), ('glyph_gear', g_gear, 22),
+                           ('glyph_power', g_power, 22), ('glyph_search', g_search, 16),
+                           ('glyph_left', g_chevron_left, 14), ('glyph_right', g_chevron_right, 14),
+                           ('glyph_close', g_close, 10), ('glyph_check', g_check, 14)]:
+        lines += emit_alpha(name, glyph(fn, size))
+
+    open('kernel/icons.c', 'w').write('\n'.join(lines) + '\n')
+
+    # preview sheet for checking by eye
+    prev = Image.new('RGBA', (560, 90), (10, 16, 34, 255))
+    x = 10
+    for img in (icon_hub(52), icon_files(52), icon_terminal(52), icon_settings(52),
+                plain(folder_shape, 56), logo_gray_alpha(60)):
+        prev.alpha_composite(img, (x, 15))
+        x += 75
+    for fn in (g_home, g_folder, g_terminal, g_gear, g_power):
+        m = glyph(fn, 22)
+        prev.paste(Image.new('RGBA', m.size, (255, 255, 255, 255)), (x, 30), m)
+        x += 28
+    prev.save('/tmp/icons_preview.png')
+    print('wrote kernel/icons.c')
+
+
+if __name__ == '__main__':
+    main()
