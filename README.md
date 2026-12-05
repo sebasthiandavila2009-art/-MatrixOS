@@ -8,14 +8,19 @@ MatrixOS is being built to provide a modern, independent software platform desig
 
 ## Development Status
 
-**Version:** 1.3 (kernel 4.3)
+**Version:** 1.4 (kernel 4.4)
 **Status:** Early Development — boots to a full-colour 1280x720 desktop
 
 What works today:
 
 - **Boot:** boot sector + stage 2 loader; works from a hard-disk image, floppy or USB stick
-- **Graphics:** VESA linear framebuffer, 1280x720 in 32-bit colour (falls back to
-  1024x768 / 800x600), double buffered, anti-aliased fonts, rounded glass panels
+- **Graphics driver:** drives the Bochs/QEMU display adapter (QEMU's standard VGA,
+  also VirtualBox) directly, so the resolution can be changed in Settings at any time
+  (1024x768 up to 1920x1080); falls back to the VESA mode picked at boot on other
+  cards. Double buffered, and only the pixels that changed are sent to the screen.
+  Anti-aliased fonts, lines and rounded glass panels
+- **Sound driver:** Sound Blaster 16 (8-bit DMA, 22 kHz) with a 4-voice synthesizer,
+  or the PC speaker when there's no sound card. Volume and a startup chime in Settings
 - **Boot splash** with the MatrixOS logo, then **account setup** on first boot and a
   **password login** after that (salted, iterated SHA-256 — the password is never stored)
 - **Desktop:** wallpaper, top bar with date/time, sidebar, widgets (welcome, a real
@@ -23,12 +28,17 @@ What works today:
 - **Apps as separate programs:** apps are stored on the disk, run in the CPU's user
   mode (ring 3) with their own memory (paging), and talk to MatrixOS through system
   calls (`int 0x30`). If an app crashes or hangs, only that app is closed
-- **Calculator** — the first separate app (`apps/calculator.c`)
+- **Separate apps:** Calculator, **Clock** (analog clock, stopwatch with laps, timer
+  that rings), **Photos** (browse pictures, set one as the wallpaper), **Music** (a
+  player with 7 tunes, melody + bass) and **Web** (a browser for HTML pages on the disk:
+  links, headings, lists, back/forward; no internet yet)
+- **Windows:** drag them by the title bar, minimize them to the dock (yellow button),
+  close them (red button)
 - **Built-in apps:** Files (browse, create, rename, delete, edit and save text files),
   Terminal, Settings and Matrix Hub (app launcher)
 - **Icons** follow the mode: glowing blue tiles, dark glass or soft white tiles
 - **Settings** (all system-wide and saved to disk): wallpaper; Blue / Dark / Light
-  mode and accent colour; account (username, password, avatar colour); 12/24-hour
+  mode and accent colour; display resolution; volume and startup sound; account (username, password, avatar colour); 12/24-hour
   clock, seconds and date; mouse pointer and scroll speed; About with storage use
 - **Wallpapers:** Blue, Silver, Pink, Red and Spectrum; the accent colour follows the wallpaper
 - **Hardware:** interrupts (IDT/PIC), 100 Hz timer, CMOS clock, PS/2 keyboard
@@ -65,7 +75,9 @@ int main(void)
 }
 ```
 
-Add its name to `APPS` in the Makefile and run `make`: it's written to the next
+Apps can also draw lines, play notes (`sound_play`), get timer events
+(`set_timer`), show pictures and read and write files by path (`file_read`,
+`file_write`). Add its name to `APPS` in the Makefile and run `make`: it's written to the next
 app slot on the disk and shows up in the dock and Matrix Hub. See
 `include/matrix_abi.h` for every system call and event.
 
@@ -75,7 +87,8 @@ You need `nasm`, `clang`, `ld.lld` and `make` (on Windows, use WSL):
 
 ```sh
 make            # builds build/matrixos.img (a 64MB hard-disk image; an older, smaller one is made bigger, keeping your files)
-make run        # boots it in QEMU (qemu-system-i386)
+make run        # boots it in QEMU (qemu-system-i386), with sound
+make run AUDIO=pa   # pick QEMU's audio backend: dsound (Windows, default), coreaudio, pa, alsa
 make reset-disk # wipes your saved files AND your account, then rebuilds
 ```
 
@@ -85,10 +98,12 @@ deletes the whole `build/` folder, image included.
 To boot without make (in PowerShell keep the quotes):
 
 ```
-qemu-system-i386 -drive "file=build/matrixos.img,format=raw" -rtc base=localtime -m 256
+qemu-system-i386 -drive "file=build/matrixos.img,format=raw" -rtc base=localtime -m 256 -audiodev dsound,id=snd0 -device sb16,audiodev=snd0 -machine pcspk-audiodev=snd0
 ```
 
-`-rtc base=localtime` makes the clock show your local time instead of UTC.
+`-rtc base=localtime` makes the clock show your local time instead of UTC. The
+`-audiodev ... -device sb16 ...` part adds the sound card (`dsound` is for Windows;
+use `coreaudio` on a Mac or `pa` on Linux). Without it MatrixOS still runs, silently.
 
 ### Forgot your password?
 
@@ -131,7 +146,7 @@ Fonts: Inter, DejaVu Sans Mono and Montserrat (free, open licences).
 | 1020      | User account (name, salt, password hash) |
 | 1021      | Settings (wallpaper, appearance, clock, mouse...) |
 | 1024+     | Old MatrixFS 1 (only read once, to copy files over) |
-| 1600+     | Apps: 32KB slot each (Calculator is slot 0) |
+| 1600+     | Apps: 32KB slot each (Calculator, Clock, Photos, Music, Web) |
 | 2048+     | Wallpaper pack (`assets/wallpapers.bin`) |
 | 16384+    | MatrixFS 2, to the end of the disk: superblock, block bitmap, 2,048 inodes, 4KB blocks |
 
@@ -152,6 +167,9 @@ MatrixOS/
 ├── kernel/proc.c        Running apps, system calls, crash handling
 ├── kernel/memory.c      Memory map, A20, kmalloc/kfree
 ├── kernel/matrixfs.c    MatrixFS 2 filesystem, saved to disk
+├── kernel/pci.c         Finding PCI devices (the graphics card)
+├── kernel/webpages.c    The Web app's built-in pages (/System/Web)
+├── drivers/sound.c      Sound Blaster 16 + PC speaker
 ├── kernel/account.c, sha256.c, settings.c, theme.c, wallpaper.c
 ├── kernel/ui.c          Buttons, text fields, input events
 ├── kernel/login.c       Splash, account setup, login

@@ -15,6 +15,7 @@ static volatile unsigned int ticks = 0;
 static void timer_irq(void)
 {
     ticks++;
+    sound_tick();
 }
 
 void timer_init(void)

@@ -19,6 +19,73 @@ u32 mix(u32 a, u32 b, int t)
     return (r << 16) | (g << 8) | bl;
 }
 
+int str_eq(const char *a, const char *b)
+{
+    while (*a && *a == *b)
+    {
+        a++;
+        b++;
+    }
+    return *a == *b;
+}
+
+void str_number(char *out, int value)
+{
+    char tmp[12];
+    int n = 0, i = 0;
+    unsigned int v = value < 0 ? (unsigned int)-value : (unsigned int)value;
+
+    do
+    {
+        tmp[n++] = (char)('0' + v % 10);
+        v /= 10;
+    } while (v);
+
+    if (value < 0)
+        out[i++] = '-';
+    while (n)
+        out[i++] = tmp[--n];
+    out[i] = 0;
+}
+
+void str_two(char *out, int value)
+{
+    out[0] = (char)('0' + value / 10 % 10);
+    out[1] = (char)('0' + value % 10);
+    out[2] = 0;
+}
+
+/* sin(0, 6, 12 ... 90 degrees) * 1000 */
+static const short quarter[16] = {
+    0, 105, 208, 309, 407, 500, 588, 669, 743, 809, 866, 914, 951, 978, 995, 1000
+};
+
+int sin1000(int step)
+{
+    step = ((step % 60) + 60) % 60;
+
+    if (step <= 15) return quarter[step];
+    if (step <= 30) return quarter[30 - step];
+    if (step <= 45) return -quarter[step - 30];
+    return -quarter[60 - step];
+}
+
+int cos1000(int step)
+{
+    return sin1000(step + 15);
+}
+
+int inside(int px, int py, int x, int y, int w, int h)
+{
+    return px >= x && py >= y && px < x + w && py < y + h;
+}
+
+void button(int x, int y, int w, int h, const char *label, u32 fill, u32 ink, int hover)
+{
+    round_rect(x, y, w, h, h / 2 < 12 ? h / 2 : 12, hover ? mix(fill, 0xFFFFFF, 30) : fill, 255);
+    text_centered(x + w / 2, y + (h - font_height(FONT_UI_BOLD)) / 2, label, ink, FONT_UI_BOLD);
+}
+
 int str_len(const char *s)
 {
     int n = 0;

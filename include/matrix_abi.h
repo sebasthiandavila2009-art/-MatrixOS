@@ -29,7 +29,11 @@ struct app_header
     unsigned int reserved[3];
 };
 
-enum app_icon { APP_ICON_GENERIC, APP_ICON_CALCULATOR };
+enum app_icon
+{
+    APP_ICON_GENERIC, APP_ICON_CALCULATOR, APP_ICON_CLOCK, APP_ICON_PHOTOS,
+    APP_ICON_MUSIC, APP_ICON_WEB,
+};
 
 /* System calls. */
 enum
@@ -47,7 +51,38 @@ enum
     SYS_TIME,           /* (struct app_time *)                   */
     SYS_TICKS,          /* () -> timer ticks (100 per second)    */
     SYS_FONT_HEIGHT,    /* (font) -> line height                 */
+
+    /* Added in MatrixOS 4.4 */
+    SYS_LINE,           /* (x1|y1<<16, x2|y2<<16, width, argb)   smooth line */
+    SYS_TIMER,          /* (ticks)  EVENT_APP_TIMER every so often, 0 = off */
+    SYS_SOUND_PLAY,     /* (notes, count, voice)  count 0 = stop  */
+    SYS_SOUND_STATUS,   /* (voice) -> note playing, -1 = silent  */
+    SYS_IMAGE_COUNT,    /* () -> pictures (the wallpapers)       */
+    SYS_IMAGE_NAME,     /* (index, buffer, size)                 */
+    SYS_IMAGE_DRAW,     /* (index, x|y<<16, w|h<<16, quick)      fills the box */
+    SYS_IMAGE_SIZE,     /* (index) -> width | height << 16       */
+    SYS_SET_WALLPAPER,  /* (index)                               */
+    SYS_WALLPAPER,      /* () -> index of the current wallpaper  */
+    SYS_FILE_READ,      /* (path, buffer, size) -> bytes, -1     */
+    SYS_FILE_WRITE,     /* (path, data, size) -> 0, -1           */
+    SYS_FILE_INFO,      /* (path) -> size, -1 missing, -2 folder */
+    SYS_FILE_LIST,      /* (folder, n, name[64]) -> 1 file, 2 folder, 0 end */
 };
+
+/* Keys that aren't characters. */
+#define KEY_UP    0x11
+#define KEY_DOWN  0x12
+#define KEY_LEFT  0x13
+#define KEY_RIGHT 0x14
+
+/* One note for SYS_SOUND_PLAY: a frequency (0 = rest) and how long. */
+struct app_note
+{
+    unsigned short hz;
+    unsigned short ticks;       /* 100 per second */
+};
+
+#define MAX_NOTES 2048
 
 /* Fonts apps can draw with. */
 enum { FONT_UI, FONT_UI_BOLD, FONT_SMALL, FONT_TITLE, FONT_DISPLAY, FONT_MONO };
@@ -67,6 +102,7 @@ enum
     EVENT_APP_MOUSE_MOVE,
     EVENT_APP_KEY,
     EVENT_APP_WHEEL,
+    EVENT_APP_TIMER,        /* from SYS_TIMER */
 };
 
 struct app_event
@@ -83,6 +119,7 @@ struct app_theme
     unsigned int window, text, text_dim, text_faint;
     unsigned int accent, glow, hover, divider, field;
     int light;
+    int clock_24h;          /* the user's clock setting */
 };
 
 struct app_time

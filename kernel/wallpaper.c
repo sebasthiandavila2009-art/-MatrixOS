@@ -272,3 +272,83 @@ const unsigned int *wallpaper_thumbnail(int index)
     thumbs[index] = px;
     return px;
 }
+
+/* The screen changed size: rescale the wallpaper to fit. */
+void wallpaper_resize(void)
+{
+    kfree(screen_pixels);
+    screen_pixels = kmalloc(screen_width * screen_height * 4);
+
+    if (!screen_pixels)
+        kernel_panic("NOT ENOUGH MEMORY FOR THE WALLPAPER", 1);
+
+    if (!pack_ok || current < 0 || !load(current))
+        draw_fallback();
+}
+
+int wallpaper_size(int index, int *w, int *h)
+{
+    if (!pack_ok || index < 0 || index >= (int)pack->count)
+        return 0;
+
+    *w = (int)pack->full_w;
+    *h = (int)pack->full_h;
+    return 1;
+}
+
+/* Full-size pictures for the Photos app; the last one stays loaded. */
+static unsigned int *full_cache = 0;
+static int full_cache_index = -1;
+
+static const unsigned int *full_picture(int index)
+{
+    if (index == full_cache_index && full_cache)
+        return full_cache;
+
+    unsigned int n = pack->full_w * pack->full_h;
+    unsigned char *raw = kmalloc(sectors_for(n * 3) * 512);
+
+    if (!full_cache)
+        full_cache = kmalloc(n * 4);
+
+    if (!raw || !full_cache ||
+        !ata_read(WALLPAPER_SECTOR + pack->entries[index].full_sector, sectors_for(n * 3), raw))
+    {
+        kfree(raw);
+        full_cache_index = -1;
+        return 0;
+    }
+
+    for (unsigned int i = 0; i < n; i++)
+        full_cache[i] = RGB(raw[i * 3], raw[i * 3 + 1], raw[i * 3 + 2]);
+
+    kfree(raw);
+    full_cache_index = index;
+    return full_cache;
+}
+
+/* Draw wallpaper `index` scaled into a box (quick = from the thumbnail). */
+int wallpaper_draw(int index, int x, int y, int w, int h, int quick)
+{
+    if (!pack_ok || index < 0 || index >= (int)pack->count)
+        return 0;
+
+    if (quick && w <= WALLPAPER_THUMB_W * 2)
+    {
+        const unsigned int *t = wallpaper_thumbnail(index);
+
+        if (!t)
+            return 0;
+
+        gfx_scale(x, y, w, h, t, WALLPAPER_THUMB_W, WALLPAPER_THUMB_H);
+        return 1;
+    }
+
+    const unsigned int *px = full_picture(index);
+
+    if (!px)
+        return 0;
+
+    gfx_scale(x, y, w, h, px, (int)pack->full_w, (int)pack->full_h);
+    return 1;
+}

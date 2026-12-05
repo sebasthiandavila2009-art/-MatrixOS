@@ -9,7 +9,7 @@
 #include "../include/matrixos.h"
 
 #define SETTINGS_SECTOR  1021
-#define SETTINGS_VERSION 2
+#define SETTINGS_VERSION 3
 
 struct settings_record
 {
@@ -32,6 +32,9 @@ static const int maximum[SET_COUNT] = {
     [SET_MOUSE_SPEED] = 2,
     [SET_SCROLL_SPEED] = 2,
     [SET_AVATAR] = ACCENT_COUNT,
+    [SET_RESOLUTION] = 6,
+    [SET_VOLUME] = 10,
+    [SET_SOUNDS] = 1,
 };
 
 static void set_defaults(void)
@@ -49,6 +52,9 @@ static void set_defaults(void)
     record.values[SET_SHOW_DATE] = 1;
     record.values[SET_MOUSE_SPEED] = 1;
     record.values[SET_SCROLL_SPEED] = 1;
+    record.values[SET_RESOLUTION] = 1;      /* 1280 x 720 */
+    record.values[SET_VOLUME] = 7;
+    record.values[SET_SOUNDS] = 1;
 }
 
 static void save(void)
@@ -74,6 +80,13 @@ void settings_load(void)
     {
         /* Version 1 only had the wallpaper, in the same place. */
         record.values[SET_WALLPAPER] = disk.values[SET_WALLPAPER];
+        save();
+    }
+    else if (disk.version == 2)
+    {
+        /* Version 2 ended at SET_AVATAR; the rest keep their defaults. */
+        for (int i = 0; i <= SET_AVATAR; i++)
+            record.values[i] = disk.values[i];
         save();
     }
     else if (disk.version == SETTINGS_VERSION)

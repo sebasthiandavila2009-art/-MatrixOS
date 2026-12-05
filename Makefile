@@ -26,8 +26,8 @@ C_SOURCES = kernel/kernel.c kernel/matrixfs.c kernel/lib.c \
             kernel/cpu.c kernel/proc.c kernel/appicons.c \
             kernel/wallpaper.c kernel/ui.c kernel/login.c kernel/desktop.c \
             kernel/files.c kernel/terminal.c kernel/settings_app.c \
-            kernel/fonts.c kernel/icons.c \
-            drivers/keyboard.c drivers/mouse.c drivers/graphics.c drivers/ata.c
+            kernel/fonts.c kernel/icons.c kernel/pci.c kernel/webpages.c \
+            drivers/keyboard.c drivers/mouse.c drivers/graphics.c drivers/ata.c drivers/sound.c
 C_OBJECTS = $(patsubst %.c,$(BUILD)/%.o,$(C_SOURCES))
 
 # entry.o must be first: stage 2 jumps to the kernel's first byte.
@@ -43,7 +43,7 @@ STAGE2_SECTORS = 4
 # ---------- apps ----------
 # Each app is a separate program, linked to run at 0x40000000 and written
 # to its own 32KB slot on the disk (sector 1600 + slot * 64).
-APPS = calculator
+APPS = calculator clock photos music web
 APP_SLOT_SECTOR = 1600
 APP_BINS = $(patsubst %,$(BUILD)/apps/%.app,$(APPS))
 
@@ -128,8 +128,13 @@ $(IMAGE): $(BUILD)/boot.bin $(BUILD)/stage2.bin $(BUILD)/kernel.bin assets/wallp
 	done
 	@echo "Built $(IMAGE)"
 
+# Sound: a Sound Blaster 16 card. AUDIO picks QEMU's audio backend:
+# dsound (Windows), coreaudio (macOS), pa or alsa (Linux).
+AUDIO ?= dsound
+
 run: $(IMAGE)
-	$(QEMU) -drive file=$(IMAGE),format=raw -rtc base=localtime -m 256
+	$(QEMU) -drive file=$(IMAGE),format=raw -rtc base=localtime -m 256 \
+		-audiodev $(AUDIO),id=snd0 -device sb16,audiodev=snd0 -machine pcspk-audiodev=snd0
 
 reset-disk:
 	rm -f $(IMAGE)

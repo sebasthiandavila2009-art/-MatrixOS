@@ -23,7 +23,7 @@ CLOCK = ' 0123456789:APM'
 # Codes 127-130 hold symbols ASCII doesn't have (see CHAR_* in matrix_abi.h).
 EXTRA = {127: '\u00d7', 128: '\u00f7', 129: '\u2212', 130: '\u232b'}   # x  /  -  backspace
 SYMBOLS = ''.join(EXTRA.values())
-DISPLAY = ' 0123456789.,-%Error' + SYMBOLS
+DISPLAY = ' 0123456789.,:-%Error' + SYMBOLS
 
 FONTS = [
     # name,          path,                        size, weight, charset
