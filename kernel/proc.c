@@ -14,11 +14,11 @@
  * If an app crashes (CPU exception) or runs for too long without
  * waiting, only that app is closed and a message says why.
  */
-#include "../include/matrixos.h"
+#include "../include/ui.h"
 
-#define APP_SLOT_SECTOR  1600       /* app slots on the disk          */
-#define APP_SLOT_SECTORS 64         /* 32KB per app                   */
-#define APP_SLOTS        6
+#define APP_SLOT_SECTOR  13312      /* app slots on the disk (after the wallpapers) */
+#define APP_SLOT_SECTORS 128        /* 64KB per app                   */
+#define APP_SLOTS        8
 #define QUEUE_SIZE       32
 #define MAX_RUN_TICKS    (TIMER_HZ * 3)      /* "not responding" limit */
 #define MAX_WINDOW_W     1000
@@ -153,6 +153,7 @@ int proc_alive(int pid)
 static void release(struct proc *p)
 {
     sound_stop_owner((int)(p - procs) + 1);
+    net_fetch_cancel((int)(p - procs) + 1);
 
     kfree(p->surface);
     kfree(p->memory_raw);
@@ -776,6 +777,60 @@ void syscall_dispatch(struct interrupt_frame *f)
         if (index >= 0 && !matrixfs_is_directory(index) &&
             matrixfs_write_bytes(index, (const void *)b, c))
             result = 0;
+        break;
+    }
+
+    case SYS_NET_FETCH:
+        result = user_string(a, text, sizeof(text)) ? net_fetch(text, current + 1) : -1;
+        break;
+
+    case SYS_NET_RESULT:
+    {
+        static struct app_fetch_info info;
+
+        if (!user_range(b, sizeof(info)) || (d && !user_range(c, d)))
+        {
+            result = -1;
+            break;
+        }
+
+        result = net_fetch_result((int)a, &info, d ? (char *)c : 0, (int)d);
+        *(struct app_fetch_info *)b = info;
+        break;
+    }
+
+    case SYS_NET_INFO:
+        if (user_range(a, sizeof(struct app_net_info)))
+            net_info((struct app_net_info *)a);
+        else
+            result = -1;
+        break;
+
+    case SYS_CLIPBOARD_SET:
+        if (b <= 256 * 1024 && user_range(a, b))
+            clipboard_set((const char *)a, (int)b);
+        else
+            result = -1;
+        break;
+
+    case SYS_CLIPBOARD_GET:
+    {
+        const char *clip = clipboard_get();
+        int n = 0;
+
+        if (!b || !user_range(a, b))
+        {
+            result = -1;
+            break;
+        }
+
+        while (clip[n] && n < (int)b - 1)
+        {
+            ((char *)a)[n] = clip[n];
+            n++;
+        }
+        ((char *)a)[n] = 0;
+        result = n;
         break;
     }
 

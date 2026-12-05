@@ -183,6 +183,7 @@ static int form_run(struct form *f)
                     if (mouse_in(t->x, t->y, t->w, t->h))
                     {
                         f->focus = i;
+                        field_click(t, mouse_x);
                         redraw = 1;
                     }
                 }
@@ -283,9 +284,9 @@ static void setup_screen(void)
     int fx = x + 40, fw = SETUP_W - 80;
 
     struct text_field fields[3] = {
-        { "Username", "Pick a name", "", ACCOUNT_NAME_MAX, 0, fx, y + 160, fw, 40 },
-        { "Password", "At least 4 characters", "", ACCOUNT_PASSWORD_MAX, 1, fx, y + 228, fw, 40 },
-        { "Confirm password", "Type it again", "", ACCOUNT_PASSWORD_MAX, 1, fx, y + 296, fw, 40 },
+        { "Username", "Pick a name", "", ACCOUNT_NAME_MAX, 0, fx, y + 160, fw, 40, 0, 0 },
+        { "Password", "At least 4 characters", "", ACCOUNT_PASSWORD_MAX, 1, fx, y + 228, fw, 40, 0, 0 },
+        { "Confirm password", "Type it again", "", ACCOUNT_PASSWORD_MAX, 1, fx, y + 296, fw, 40, 0, 0 },
     };
 
     struct form f = { fields, 3, 0, fx, y + 358, fw, 42, 0, DANGER, draw_setup };
@@ -375,7 +376,7 @@ static void password_screen(void)
     int y = screen_height / 2 - 70;
 
     struct text_field field = { 0, "Password", "", ACCOUNT_PASSWORD_MAX, 1,
-                                x + 40, y + 140, LOGIN_W - 80, 42 };
+                                x + 40, y + 140, LOGIN_W - 80, 42, 0, 0 };
     struct form f = { &field, 1, 0, x + 40, y + 198, LOGIN_W - 80, 42,
                       0, DANGER, draw_login };
 
@@ -425,7 +426,7 @@ static void guest_screen(void)
 {
     int x = (screen_width - LOGIN_W) / 2;
     int y = screen_height / 2 - 70;
-    struct text_field none = { 0, 0, "", 0, 0, -100, -100, 0, 0 };
+    struct text_field none = { 0, 0, "", 0, 0, -100, -100, 0, 0, 0, 0 };
     struct form f = { &none, 1, 0, x + 40, y + 180, LOGIN_W - 80, 42, 0, DANGER, draw_guest };
 
     form_run(&f);

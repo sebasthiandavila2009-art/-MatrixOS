@@ -20,6 +20,13 @@ static int scroll_back = 0;          /* lines scrolled up from the bottom */
 
 static char input[INPUT_MAX + 1];
 static int input_len = 0;
+static int input_cursor = 0;
+
+/* Commands typed before (Up / Down bring them back). */
+#define HISTORY 24
+static char history[HISTORY][INPUT_MAX + 1];
+static int history_count = 0;
+static int history_pos = 0;
 
 static int cwd = FS_ROOT;
 
@@ -85,6 +92,7 @@ void terminal_reset(void)
     scroll_back = 0;
     input_len = 0;
     input[0] = 0;
+    input_cursor = 0;
     cwd = FS_ROOT;
 
     print("MatrixOS Terminal", C_ACCENT);
@@ -275,6 +283,113 @@ static void cmd_mem(void)
         print("A20 is off: only low memory is being used", C_ERR);
 }
 
+/* "10.0.2.15" */
+static void ip_text(char *out, unsigned int ip, int max)
+{
+    char num[4];
+
+    out[0] = 0;
+    for (int i = 3; i >= 0; i--)
+    {
+        str_number(num, (ip >> (i * 8)) & 255);
+        str_append(out, num, max);
+        if (i)
+            str_append(out, ".", max);
+    }
+}
+
+static void cmd_net(void)
+{
+    struct app_net_info n;
+    char line[80], part[32];
+
+    net_info(&n);
+
+    if (!n.card)
+    {
+        print("No network card found.", C_ERR);
+        print("Start QEMU with:  -nic user,model=e1000", C_DIM);
+        return;
+    }
+
+    say("Card:       ", n.device, C_TEXT);
+
+    str_copy(line, "Address:    ", sizeof(line));
+    for (int i = 0; i < 6; i++)
+    {
+        static const char hex[] = "0123456789abcdef";
+        char h[4] = { hex[n.mac[i] >> 4], hex[n.mac[i] & 15], i < 5 ? ':' : 0, 0 };
+        str_append(line, h, sizeof(line));
+    }
+    print(line, C_TEXT);
+
+    if (!n.connected)
+    {
+        print("Not connected yet (waiting for an address from DHCP).", C_ERR);
+        return;
+    }
+
+    ip_text(part, n.ip, sizeof(part));
+    say("IP address: ", part, C_OK);
+    ip_text(part, n.gateway, sizeof(part));
+    say("Gateway:    ", part, C_TEXT);
+    ip_text(part, n.dns, sizeof(part));
+    say("DNS server: ", part, C_TEXT);
+}
+
+static void cmd_ping(const char *host)
+{
+    unsigned int ip;
+    char line[96], part[32];
+
+    if (!host[0])
+    {
+        print("Use: ping HOST   (for example: ping example.com)", C_ERR);
+        return;
+    }
+
+    struct app_net_info n;
+    net_info(&n);
+
+    if (!n.connected)
+    {
+        print(n.card ? "Not connected to a network yet." : "No network card found.", C_ERR);
+        return;
+    }
+
+    if (!net_resolve(host, &ip))
+    {
+        say("ping: couldn't find ", host, C_ERR);
+        return;
+    }
+
+    ip_text(part, ip, sizeof(part));
+    str_copy(line, "Pinging ", sizeof(line));
+    str_append(line, host, sizeof(line));
+    str_append(line, " (", sizeof(line));
+    str_append(line, part, sizeof(line));
+    str_append(line, ")", sizeof(line));
+    print(line, C_DIM);
+
+    for (int i = 0; i < 4; i++)
+    {
+        int t = net_ping(ip);
+
+        if (t < 0)
+            print("  no answer", C_ERR);
+        else
+        {
+            str_copy(line, "  answer in ", sizeof(line));
+            str_number(part, (unsigned int)t * 10);
+            str_append(line, part, sizeof(line));
+            str_append(line, " ms", sizeof(line));
+            print(line, C_OK);
+        }
+
+        desktop_render_now();
+    }
+}
+
 static void cmd_disk(void)
 {
     char line[80], num[12];
@@ -408,13 +523,14 @@ static void run_command(void)
         print("          mkdir FOLDER   rm NAME   write FILE TEXT", C_TEXT);
         print("          Paths work too: cd Documents/Work   cat /System/About.txt", C_DIM);
         print("System:   mem   disk   date   uptime   whoami   wallpaper [NAME]", C_TEXT);
+        print("Network:  net   ping HOST", C_TEXT);
         print("Apps:     apps   run NAME", C_TEXT);
         print("Other:    about   clear   logout   exit", C_TEXT);
     }
     else if (str_eq_nocase(command, "about"))
     {
         char line[64], num[8];
-        print("MatrixOS 4.4 - MatrixBook desktop", C_ACCENT);
+        print("MatrixOS 4.5 - MatrixBook desktop", C_ACCENT);
         str_copy(line, "Display ", sizeof(line));
         str_number(num, (unsigned int)screen_width);
         str_append(line, num, sizeof(line));
@@ -514,6 +630,8 @@ static void run_command(void)
     else if (str_eq_nocase(command, "mem")) cmd_mem();
     else if (str_eq_nocase(command, "disk")) cmd_disk();
     else if (str_eq_nocase(command, "date") || str_eq_nocase(command, "time")) cmd_date();
+    else if (str_eq_nocase(command, "net") || str_eq_nocase(command, "ifconfig")) cmd_net();
+    else if (str_eq_nocase(command, "ping")) cmd_ping(name);
     else if (str_eq_nocase(command, "uptime"))
     {
         char num[12];
@@ -591,10 +709,25 @@ void terminal_draw(struct window *w)
     while (*shown && px + gfx_text_width(&font_mono, shown) > x + width - 24)
         shown++;
 
-    int end = gfx_text(&font_mono, px, ty, shown, WHITE);
+    gfx_text(&font_mono, px, ty, shown, WHITE);
 
     if (window_is_focused(APP_TERMINAL))
-        gfx_fill(end + 1, ty + 1, 8, font_mono.height - 2, C_OK);
+    {
+        /* Block cursor at the editing position. */
+        char before[INPUT_MAX + 1];
+        int n = input_cursor - (int)(shown - input);
+
+        if (n < 0)
+            n = 0;
+        str_copy(before, shown, n + 1);
+
+        int cx = px + gfx_text_width(&font_mono, before);
+        char under[2] = { input[input_cursor] ? input[input_cursor] : ' ', 0 };
+
+        gfx_fill(cx, ty + 1, gfx_text_width(&font_mono, under), font_mono.height - 2, C_OK);
+        if (input[input_cursor])
+            gfx_text(&font_mono, cx, ty, under, 0x05080F);
+    }
 }
 
 void terminal_event(struct window *w, struct event *e)
@@ -617,21 +750,73 @@ void terminal_event(struct window *w, struct event *e)
     if (e->type != EVENT_KEY)
         return;
 
-    if (e->key == '\n')
+    char k = e->key;
+
+    if (k == '\n')
     {
+        if (input_len && (!history_count || !str_eq(history[(history_count - 1) % HISTORY], input)))
+            str_copy(history[history_count++ % HISTORY], input, INPUT_MAX + 1);
+        history_pos = history_count;
+
         run_command();
         input_len = 0;
         input[0] = 0;
+        input_cursor = 0;
     }
-    else if (e->key == '\b')
+    else if (k == KEY_UP || k == KEY_DOWN)
     {
-        if (input_len > 0)
-            input[--input_len] = 0;
+        int oldest = history_count > HISTORY ? history_count - HISTORY : 0;
+
+        history_pos += k == KEY_UP ? -1 : 1;
+        if (history_pos < oldest) history_pos = oldest;
+        if (history_pos > history_count) history_pos = history_count;
+
+        str_copy(input, history_pos < history_count ? history[history_pos % HISTORY] : "",
+                 INPUT_MAX + 1);
+        input_len = input_cursor = str_len(input);
     }
-    else if (e->key >= ' ' && e->key <= '~' && input_len < INPUT_MAX)
+    else if (k == KEY_LEFT || k == KEY_SEL_LEFT)
     {
-        input[input_len++] = e->key;
-        input[input_len] = 0;
+        if (input_cursor > 0) input_cursor--;
+    }
+    else if (k == KEY_RIGHT || k == KEY_SEL_RIGHT)
+    {
+        if (input_cursor < input_len) input_cursor++;
+    }
+    else if (k == KEY_HOME || k == KEY_SEL_HOME)
+        input_cursor = 0;
+    else if (k == KEY_END || k == KEY_SEL_END)
+        input_cursor = input_len;
+    else if (k == '\b' || k == KEY_DELETE)
+    {
+        int at = k == '\b' ? input_cursor - 1 : input_cursor;
+
+        if (at >= 0 && at < input_len)
+        {
+            for (int i = at; i < input_len; i++)
+                input[i] = input[i + 1];
+            input_len--;
+            input_cursor = at;
+        }
+    }
+    else if (k == KEY_COPY)
+        clipboard_set(input, input_len);
+    else
+    {
+        /* Typing or pasting (one line) at the cursor. */
+        char one[2] = { k, 0 };
+        const char *add = k == KEY_PASTE ? clipboard_get() : one;
+
+        for (; *add && *add != '\n' && input_len < INPUT_MAX; add++)
+        {
+            if (*add < ' ' || *add > '~')
+                continue;
+
+            for (int i = input_len; i >= input_cursor; i--)
+                input[i + 1] = input[i];
+            input[input_cursor++] = *add;
+            input_len++;
+        }
     }
 
     scroll_back = 0;

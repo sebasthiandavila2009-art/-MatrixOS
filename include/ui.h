@@ -66,12 +66,43 @@ struct text_field
     int max;
     int masked;
     int x, y, w, h;
+    int cursor;                 /* where typing goes (clamped to the length) */
+    int all;                    /* everything selected (Ctrl+A): typing replaces it */
 };
 
 void field_draw(const struct text_field *f, int focused);
 void field_clear(struct text_field *f);
 void field_set(struct text_field *f, const char *text);
 int field_key(struct text_field *f, char c);   /* 1 = Enter pressed */
+void field_click(struct text_field *f, int x); /* put the cursor where clicked */
+
+/* ---------- multi-line text editor (editor.c) ---------- */
+
+struct editor
+{
+    char *text;
+    int length, max;
+    int cursor, anchor;         /* selection is between these two */
+    int scroll;                 /* first line shown */
+    int readonly, dirty, selecting;
+    int *line_start, lines, laid_w;
+    int x, y, w, h;             /* where it was last drawn */
+    int want_x;                 /* column kept when moving up / down */
+};
+
+int editor_open(struct editor *e, const char *text, int max, int readonly);
+void editor_draw(struct editor *e, int x, int y, int w, int h, int focused);
+int editor_key(struct editor *e, char key);
+int editor_has_selection(struct editor *e);
+void editor_press(struct editor *e, int mx, int my);
+void editor_drag(struct editor *e, int mx, int my);
+void editor_release(struct editor *e);
+void editor_wheel(struct editor *e, int wheel);
+
+/* ---------- clipboard (shared by every app) ---------- */
+
+void clipboard_set(const char *text, int length);
+const char *clipboard_get(void);               /* "" when empty */
 
 /* ---------- strings ---------- */
 
@@ -122,6 +153,7 @@ void window_open(int app);
 void launch_item(int item);         /* built-in APP_*, or 100 + installed app */
 void window_close(int app);
 void window_minimize(int app);
+void desktop_render_now(void);
 int window_is_focused(int app);
 
 /* Each app draws inside its window and handles events given to it. */

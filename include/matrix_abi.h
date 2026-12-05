@@ -67,13 +67,61 @@ enum
     SYS_FILE_WRITE,     /* (path, data, size) -> 0, -1           */
     SYS_FILE_INFO,      /* (path) -> size, -1 missing, -2 folder */
     SYS_FILE_LIST,      /* (folder, n, name[64]) -> 1 file, 2 folder, 0 end */
+
+    /* Added in MatrixOS 4.5 */
+    SYS_NET_FETCH,      /* (url) -> id; EVENT_APP_NET when finished */
+    SYS_NET_RESULT,     /* (id, struct app_fetch_info *, buffer, size) -> bytes */
+    SYS_NET_INFO,       /* (struct app_net_info *)               */
+    SYS_CLIPBOARD_SET,  /* (text, length)                        */
+    SYS_CLIPBOARD_GET,  /* (buffer, size) -> length              */
+};
+
+/* Fetching a web page (http:// only for now). */
+enum { FETCH_LOADING, FETCH_DONE, FETCH_FAILED };
+
+struct app_fetch_info
+{
+    int state;              /* FETCH_* */
+    int status;             /* HTTP status, e.g. 200 or 404 */
+    int length;             /* bytes (so far, while loading) */
+    char url[256];          /* where it ended up (after redirects) */
+    char error[96];         /* why it failed */
+    char type[64];          /* Content-Type */
+    char location[256];     /* where a redirect pointed (e.g. an https:// page) */
+};
+
+struct app_net_info
+{
+    int card;               /* a network card was found */
+    int connected;          /* got an address */
+    unsigned int ip, gateway, dns, netmask;     /* 10.0.2.15 = 0x0A00020F */
+    unsigned char mac[8];
+    char device[40];
 };
 
 /* Keys that aren't characters. */
-#define KEY_UP    0x11
-#define KEY_DOWN  0x12
-#define KEY_LEFT  0x13
-#define KEY_RIGHT 0x14
+#define KEY_UP          0x11
+#define KEY_DOWN        0x12
+#define KEY_LEFT        0x13
+#define KEY_RIGHT       0x14
+#define KEY_HOME        0x02
+#define KEY_END         0x05
+#define KEY_PAGE_UP     0x0E
+#define KEY_PAGE_DOWN   0x0F
+#define KEY_DELETE      0x7F
+/* With Shift held: extend the selection. */
+#define KEY_SEL_LEFT    0x1C
+#define KEY_SEL_RIGHT   0x1D
+#define KEY_SEL_UP      0x1E
+#define KEY_SEL_DOWN    0x1F
+#define KEY_SEL_HOME    0x19
+#define KEY_SEL_END     0x1A
+/* Ctrl + A / C / V / X. */
+#define KEY_SELECT_ALL  0x01
+#define KEY_COPY        0x03
+#define KEY_PASTE       0x16
+#define KEY_CUT         0x18
+#define KEY_SAVE        0x10        /* Ctrl + S */
 
 /* One note for SYS_SOUND_PLAY: a frequency (0 = rest) and how long. */
 struct app_note
@@ -103,6 +151,7 @@ enum
     EVENT_APP_KEY,
     EVENT_APP_WHEEL,
     EVENT_APP_TIMER,        /* from SYS_TIMER */
+    EVENT_APP_NET,          /* a fetch finished: key = its id */
 };
 
 struct app_event

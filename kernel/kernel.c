@@ -1,5 +1,5 @@
 // MatrixOS Kernel
-// Version 4.4 - Sound, resolutions, more apps (Clock, Photos, Music, Web)
+// Version 4.5 - Internet (e1000, TCP/IP, HTTP) and real text editing
 //
 // kernel_main() sets up the hardware and services in order, then runs
 // the boot splash, the login screen and the desktop. The pieces live in:
@@ -73,6 +73,7 @@ void kernel_main(void)
     theme_apply();          /* colours from the Appearance settings */
     apps_init();            /* find the apps on the disk */
     sound_init();           /* Sound Blaster 16 or the PC speaker */
+    net_init();             /* network card; gets an address by itself */
     webpages_install();     /* the pages the Web app opens with */
 
     __asm__ volatile ("sti");

@@ -21,4 +21,4 @@ SECTIONS
 }
 
 __image_size = __image_end - 0x40000000;
-ASSERT(__image_size <= 32768, "App too large for its disk slot (32KB)")
+ASSERT(__image_size <= 65536, "App too large for its disk slot (64KB)")
