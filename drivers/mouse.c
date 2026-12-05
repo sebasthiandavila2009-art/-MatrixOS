@@ -1,5 +1,5 @@
 // MatrixOS PS/2 Mouse Driver
-// Version 0.5 - Non-Blocking Mouse
+// Version 0.6 - Reliable ACKs, 9-bit movement
 
 #define MOUSE_DATA_PORT    0x60
 #define MOUSE_STATUS_PORT  0x64
@@ -66,21 +66,25 @@ static void mouse_command(unsigned char command)
     outb(MOUSE_DATA_PORT, command);
 }
 
+/*
+ * Wait for the mouse's reply to a command (normally 0xFA = ACK)
+ * and throw it away. The reply can take a moment to arrive, so we
+ * WAIT for it instead of only checking once - otherwise a late ACK
+ * would be mistaken for the first byte of a movement packet.
+ */
 static void discard_mouse_response(void)
 {
-    unsigned int timeout = 10000;
+    unsigned int timeout = 100000;
 
     while (timeout--)
     {
         unsigned char status = inb(MOUSE_STATUS_PORT);
 
         if ((status & 1) == 0)
-            return;
+            continue;
 
-        if (status & 0x20)
-            (void)inb(MOUSE_DATA_PORT);
-        else
-            return;
+        (void)inb(MOUSE_DATA_PORT);
+        return;
     }
 }
 
@@ -170,8 +174,12 @@ int mouse_get_packet(
 
     *buttons = packet[0] & 0x07;
 
-    *dx = (int)(signed char)packet[1];
-    *dy = (int)(signed char)packet[2];
+    /*
+     * Movement is a 9-bit signed value: the low 8 bits are in
+     * bytes 1/2, the sign bits are byte 0 bits 4 (X) and 5 (Y).
+     */
+    *dx = (int)packet[1] - ((packet[0] & 0x10) ? 256 : 0);
+    *dy = (int)packet[2] - ((packet[0] & 0x20) ? 256 : 0);
 
     if (packet[0] & 0xC0)
     {

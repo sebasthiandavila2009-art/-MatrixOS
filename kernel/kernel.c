@@ -1,5 +1,5 @@
 // MatrixOS Kernel
-// Version 2.8 - Proper Mouse Cursor
+// Version 2.9 - Boot + input fixes
 
 #define SCREEN_WIDTH 320
 #define SCREEN_HEIGHT 200
@@ -142,6 +142,17 @@ static const unsigned char digits[10][7] = {
     {14,17,17,15,1,2,12}
 };
 
+/* Extra punctuation glyphs (5x7, same format as font[]). */
+static const struct { char c; unsigned char rows[7]; } symbols[] = {
+    { '<', { 2, 4, 8, 16, 8, 4, 2 } },
+    { '$', { 4, 15, 20, 14, 5, 30, 4 } },
+    { '/', { 1, 1, 2, 4, 8, 16, 16 } },
+    { '!', { 4, 4, 4, 4, 4, 0, 4 } },
+    { '?', { 14, 17, 1, 2, 4, 0, 4 } },
+    { '=', { 0, 0, 31, 0, 31, 0, 0 } },
+    { '+', { 0, 4, 4, 31, 4, 4, 0 } },
+};
+
 static void draw_char(
     int x,
     int y,
@@ -158,6 +169,14 @@ static void draw_char(
         g = font[c - 'A'];
     else if (c >= '0' && c <= '9')
         g = digits[c - '0'];
+    else
+    {
+        for (unsigned i = 0; i < sizeof(symbols) / sizeof(symbols[0]); i++)
+        {
+            if (symbols[i].c == c)
+                g = symbols[i].rows;
+        }
+    }
 
     if (g)
     {
@@ -283,6 +302,13 @@ static int string_equal(
 
 #define FILES_WIDTH 230
 #define FILES_HEIGHT 170
+
+/* Entry list layout - shared by drawing AND click handling. */
+#define FILES_LIST_TOP 43
+#define FILES_ROW_HEIGHT 20
+
+/* Max characters that fit on the terminal prompt line. */
+#define TERMINAL_MAX_INPUT 28
 
 static int files_open = 0;
 static int files_x = 45;
@@ -420,23 +446,31 @@ static void draw_cursor(void)
     save_cursor_background();
 
     /*
-     * Arrow cursor.
+     * Arrow cursor: white with a black outline so it stays
+     * visible on white icons and windows.
+     *
+     * 'X' = outline, 'o' = fill. Fits in the 9x9 backing store.
      */
-    for (int i = 0; i < 9; i++)
-    {
-        graphics_put_pixel(
-            mouse_x,
-            mouse_y + i,
-            WHITE
-        );
+    static const char *arrow[CURSOR_HEIGHT] = {
+        "X        ",
+        "XX       ",
+        "XoX      ",
+        "XooX     ",
+        "XoooX    ",
+        "XooooX   ",
+        "XoooXXX  ",
+        "XoXoX    ",
+        "XX XX    ",
+    };
 
-        if (i < 6)
+    for (int y = 0; y < CURSOR_HEIGHT; y++)
+    {
+        for (int x = 0; x < CURSOR_WIDTH; x++)
         {
-            graphics_put_pixel(
-                mouse_x + i,
-                mouse_y + i,
-                WHITE
-            );
+            if (arrow[y][x] == 'X')
+                graphics_put_pixel(mouse_x + x, mouse_y + y, BLACK);
+            else if (arrow[y][x] == 'o')
+                graphics_put_pixel(mouse_x + x, mouse_y + y, WHITE);
         }
     }
 
@@ -491,7 +525,7 @@ static void terminal_command(void)
 
         copy_text(
             output_line_2,
-            "HELP ABOUT CLEAR EXIT"
+            "HELP ABOUT LS CLEAR EXIT"
         );
     }
     else if (string_equal(
@@ -500,13 +534,54 @@ static void terminal_command(void)
     {
         copy_text(
             output_line_1,
-            "MATRIXOS VERSION 2.8"
+            "MATRIXOS VERSION 2.9"
         );
 
         copy_text(
             output_line_2,
             "MATRIXBOOK DESKTOP"
         );
+    }
+    else if (string_equal(
+                 terminal_input,
+                 "ls"))
+    {
+        int entries[16];
+        int count = matrixfs_list("/", entries, 16);
+        char *lines[3] = { output_line_1, output_line_2, output_line_3 };
+        int line = 0;
+        int column = 0;
+
+        for (int i = 0; i < count && line < 3; i++)
+        {
+            const char *name = matrixfs_name(entries[i]);
+            int length = 0;
+
+            while (name[length])
+                length++;
+
+            if (column > 0 && column + 1 + length > 42)
+            {
+                lines[line][column] = 0;
+                line++;
+                column = 0;
+
+                if (line >= 3)
+                    break;
+            }
+
+            if (column > 0)
+                lines[line][column++] = ' ';
+
+            for (int k = 0; k < length && column < 42; k++)
+                lines[line][column++] = name[k];
+        }
+
+        if (line < 3)
+            lines[line][column] = 0;
+
+        if (count == 0)
+            copy_text(output_line_1, "EMPTY");
     }
     else if (string_equal(
                  terminal_input,
@@ -661,8 +736,7 @@ static void draw_files_window(void)
     for (int i = 0; i < files_entry_count; i++)
     {
         int entry = files_entries[i];
-                        files_selected_entry = entry;
-        int row_y = y + 43 + (i * 20);
+        int row_y = y + FILES_LIST_TOP + (i * FILES_ROW_HEIGHT);
 
         if (row_y + 12 >= y + FILES_HEIGHT - 28)
             break;
@@ -1276,6 +1350,7 @@ static void handle_mouse(void)
                     files_current_dir = "/";
                     files_viewing_file = 0;
                     files_viewed_entry = -1;
+                    files_selected_entry = -1;
 
                     redraw_all();
                 }
@@ -1286,8 +1361,8 @@ static void handle_mouse(void)
                 else if (files_viewing_file &&
                          mouse_x >= files_x &&
                          mouse_x < files_x + 100 &&
-                         mouse_y >= files_y + 95 &&
-                         mouse_y < files_y + FILES_HEIGHT)
+                         mouse_y >= files_y + 72 &&
+                         mouse_y < files_y + 92)
                 {
                     files_click_armed = 0;
                     files_viewing_file = 0;
@@ -1353,7 +1428,9 @@ static void handle_mouse(void)
                     {
                         matrixfs_rename(
                             files_selected_entry,
-                            "RENAMED.TXT"
+                            matrixfs_is_directory(files_selected_entry)
+                                ? "RENAMED"
+                                : "RENAMED.TXT"
                         );
                     }
 
@@ -1385,15 +1462,19 @@ static void handle_mouse(void)
                     {
                         int entry = files_entries[i];
 
-                        int row_y =
-                            files_y + 31 + (i * 25);
+                        int row_y = files_y + FILES_LIST_TOP +
+                                    (i * FILES_ROW_HEIGHT);
 
-                        if (mouse_x < files_x + 8 ||
-                            mouse_x >= files_x + FILES_WIDTH - 8)
+                        /* Same cut-off as draw_files_window(). */
+                        if (row_y + 12 >= files_y + FILES_HEIGHT - 28)
+                            break;
+
+                        if (mouse_x < files_x + 7 ||
+                            mouse_x >= files_x + FILES_WIDTH - 7)
                             continue;
 
                         if (mouse_y < row_y - 3 ||
-                            mouse_y >= row_y + 21)
+                            mouse_y >= row_y + FILES_ROW_HEIGHT - 3)
                             continue;
 
                         /*
@@ -1401,13 +1482,23 @@ static void handle_mouse(void)
                          */
                         files_click_armed = 0;
 
-                        if (matrixfs_is_directory(entry))
+                        /*
+                         * First click selects (so RENAME / DEL
+                         * know what to act on). Clicking the
+                         * selected entry again opens it.
+                         */
+                        if (entry != files_selected_entry)
+                        {
+                            files_selected_entry = entry;
+                        }
+                        else if (matrixfs_is_directory(entry))
                         {
                             files_current_dir =
                                 matrixfs_name(entry);
 
                             files_viewing_file = 0;
                             files_viewed_entry = -1;
+                            files_selected_entry = -1;
                         }
                         else
                         {
@@ -1595,14 +1686,20 @@ void kernel_main(void)
 
     while (1)
     {
+        char c;
+
         handle_mouse();
+
+        /*
+         * Always read the keyboard, even when the terminal is
+         * closed. The PS/2 controller has ONE output buffer shared
+         * by keyboard and mouse: an unread key press blocks every
+         * mouse packet behind it and freezes the cursor.
+         */
+        c = keyboard_get_char();
 
         if (terminal_open)
         {
-            char c;
-
-            c = keyboard_get_char();
-
             if (c)
             {
                 /*
@@ -1640,7 +1737,7 @@ void kernel_main(void)
                 /*
                  * Normal character.
                  */
-                else if (terminal_length < 63)
+                else if (terminal_length < TERMINAL_MAX_INPUT)
                 {
                     terminal_input[
                         terminal_length

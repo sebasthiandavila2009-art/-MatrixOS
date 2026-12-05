@@ -292,6 +292,23 @@ int matrixfs_delete(int index)
     if (index <= 2)
         return 0;
 
+    /*
+     * Refuse to delete a folder that still has things in it,
+     * otherwise its files would be left with no parent.
+     */
+    if (matrixfs_entries[index].directory)
+    {
+        for (int i = 0; i < MATRIXFS_MAX_FILES; i++)
+        {
+            if (matrixfs_entries[i].used &&
+                fs_equal(matrixfs_entries[i].parent,
+                         matrixfs_entries[index].name))
+            {
+                return 0;
+            }
+        }
+    }
+
     matrixfs_entries[index].used = 0;
     matrixfs_entries[index].directory = 0;
     matrixfs_entries[index].size = 0;

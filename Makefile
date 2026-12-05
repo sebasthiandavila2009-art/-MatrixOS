@@ -1,80 +1,64 @@
 # MatrixOS Build System
-# Version 0.7 - Graphics
+# Version 0.8
 
 ASM = nasm
 CC = clang
-# Use ld.lld from PATH (Linux, or macOS with lld on PATH); fall back to Homebrew.
+# Use ld.lld from PATH (Linux/WSL, or macOS with lld on PATH); fall back to Homebrew.
 # (LD is a built-in make variable, so test its origin instead of using ?=.)
 ifeq ($(origin LD),default)
 LD = $(shell command -v ld.lld || echo "$$(brew --prefix lld)/bin/ld.lld")
 endif
 
+QEMU ?= qemu-system-i386
+
+CFLAGS = -target i386-unknown-none -m32 -std=gnu11 \
+         -ffreestanding -fno-builtin -nostdlib \
+         -fno-stack-protector -fno-pic -fno-pie \
+         -mno-sse -mno-sse2 -mno-mmx -mno-80387 \
+         -O2 -Wall -Wextra -Wno-unused-function
+
 BUILD = build
 IMAGE = $(BUILD)/matrixos.img
+
+C_SOURCES = kernel/kernel.c kernel/matrixfs.c kernel/lib.c \
+            drivers/keyboard.c drivers/mouse.c drivers/graphics.c
+C_OBJECTS = $(patsubst %.c,$(BUILD)/%.o,$(C_SOURCES))
 
 .PHONY: all run clean
 
 all: $(IMAGE)
 
-$(BUILD):
-	mkdir -p $(BUILD)
-
 # The bootloader is told how many sectors to load from the real size of
-# kernel.bin, so it can never fall out of sync with the kernel again.
-$(BUILD)/boot.bin: boot/boot.asm $(BUILD)/kernel.bin | $(BUILD)
+# kernel.bin, so it can never fall out of sync with the kernel.
+$(BUILD)/boot.bin: boot/boot.asm $(BUILD)/kernel.bin
+	@mkdir -p $(dir $@)
 	$(ASM) -f bin -DKERNEL_SECTORS=$$(( ( $$(wc -c < $(BUILD)/kernel.bin) + 511 ) / 512 )) \
-		boot/boot.asm -o $(BUILD)/boot.bin
+		boot/boot.asm -o $@
 
-$(BUILD)/entry.o: kernel/entry.asm | $(BUILD)
-	nasm -f elf32 kernel/entry.asm -o $(BUILD)/entry.o
+$(BUILD)/kernel/entry.o: kernel/entry.asm
+	@mkdir -p $(dir $@)
+	$(ASM) -f elf32 $< -o $@
 
-$(BUILD)/kernel.o: kernel/kernel.c | $(BUILD)
-	$(CC) -target i386-unknown-none -ffreestanding \
-		-fno-stack-protector -fno-pic -fno-pie \
-		-m32 -c kernel/kernel.c -o $(BUILD)/kernel.o
+$(BUILD)/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c $< -o $@
 
-$(BUILD)/keyboard.o: drivers/keyboard.c | $(BUILD)
-	$(CC) -target i386-unknown-none -ffreestanding \
-		-fno-stack-protector -fno-pic -fno-pie \
-		-m32 -c drivers/keyboard.c -o $(BUILD)/keyboard.o
+$(BUILD)/kernel.elf: $(BUILD)/kernel/entry.o $(C_OBJECTS) linker.ld
+	$(LD) -flavor gnu -m elf_i386 -T linker.ld -nostdlib \
+		-o $@ $(BUILD)/kernel/entry.o $(C_OBJECTS)
 
-$(BUILD)/mouse.o: drivers/mouse.c | $(BUILD)
-	$(CC) -target i386-unknown-none -ffreestanding \
-		-fno-stack-protector -fno-pic -fno-pie \
-		-m32 -c drivers/mouse.c -o $(BUILD)/mouse.o
-
-$(BUILD)/graphics.o: drivers/graphics.c | $(BUILD)
-	$(CC) -target i386-unknown-none -ffreestanding \
-		-fno-stack-protector -fno-pic -fno-pie \
-		-m32 -c drivers/graphics.c -o $(BUILD)/graphics.o
-
-$(BUILD)/matrixfs.o: kernel/matrixfs.c | $(BUILD)
-	$(CC) -target i386-unknown-none -ffreestanding \
-		-fno-stack-protector -fno-pic -fno-pie \
-		-m32 -c kernel/matrixfs.c -o $(BUILD)/matrixfs.o
-
-$(BUILD)/kernel.bin: $(BUILD)/entry.o $(BUILD)/kernel.o $(BUILD)/matrixfs.o $(BUILD)/keyboard.o $(BUILD)/mouse.o $(BUILD)/graphics.o
-	$(LD) -flavor gnu \
-		-N \
-		-e _start \
-		-Ttext 0x1000 \
-		--image-base 0x0 \
-		--oformat binary \
-		-o $(BUILD)/kernel.bin \
-		$(BUILD)/entry.o \
-		$(BUILD)/kernel.o \
-		$(BUILD)/matrixfs.o \
-		$(BUILD)/keyboard.o \
-		$(BUILD)/mouse.o \
-		$(BUILD)/graphics.o
+$(BUILD)/kernel.bin: $(BUILD)/kernel.elf
+	$(LD) -flavor gnu -m elf_i386 -T linker.ld -nostdlib --oformat binary \
+		-o $@ $(BUILD)/kernel/entry.o $(C_OBJECTS)
 
 $(IMAGE): $(BUILD)/boot.bin $(BUILD)/kernel.bin
-	dd if=/dev/zero of=$(IMAGE) bs=512 count=2880
-	dd if=$(BUILD)/boot.bin of=$(IMAGE) conv=notrunc
-	dd if=$(BUILD)/kernel.bin of=$(IMAGE) bs=512 seek=1 conv=notrunc
+	dd if=/dev/zero of=$(IMAGE) bs=512 count=2880 status=none
+	dd if=$(BUILD)/boot.bin of=$(IMAGE) conv=notrunc status=none
+	dd if=$(BUILD)/kernel.bin of=$(IMAGE) bs=512 seek=1 conv=notrunc status=none
+	@echo "Built $(IMAGE)"
 
 run: $(IMAGE)
-	qemu-system-x86_64 -drive file=$(IMAGE),format=raw,if=floppy
+	$(QEMU) -drive file=$(IMAGE),format=raw,if=floppy -boot a
 
 clean:
 	rm -rf $(BUILD)
