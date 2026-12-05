@@ -1,100 +1,14 @@
 // MatrixOS Kernel
-// Version 2.9 - Boot + input fixes
+// Version 3.0 - Boot splash, login screen, interrupts, live clock
 
-#define SCREEN_WIDTH 320
-#define SCREEN_HEIGHT 200
-
-#define BLUE 1
-#define WHITE 15
-#define BLACK 0
-#define LIGHT_BLUE 9
-#define GREEN 10
-#define RED 4
-#define GRAY 8
+#include "../include/matrixos.h"
+#include "../include/logo.h"
 
 #define CURSOR_WIDTH 9
 #define CURSOR_HEIGHT 9
 
-/*
- * VGA Mode 13h framebuffer.
- *
- * We use this directly for the cursor backing buffer.
- */
-volatile unsigned char *framebuffer =
-    (unsigned char *)0xA0000;
-
-extern void graphics_put_pixel(
-    int x,
-    int y,
-    unsigned char color
-);
-
-extern void graphics_clear(
-    unsigned char color
-);
-
-extern void graphics_rectangle(
-    int x,
-    int y,
-    int width,
-    int height,
-    unsigned char color
-);
-
-extern char keyboard_get_char(void);
-
-extern void mouse_init(void);
-
-extern int mouse_get_packet(
-    int *dx,
-    int *dy,
-    unsigned char *buttons
-);
-
-extern void matrixfs_init(void);
-
-extern int matrixfs_list(
-    const char *parent,
-    int *results,
-    int max_results
-);
-
-extern int matrixfs_is_directory(int index);
-
-extern const char *matrixfs_name(int index);
-
-extern const char *matrixfs_read(int index);
-
-extern int matrixfs_find(
-    const char *parent,
-    const char *name
-);
-
-extern int matrixfs_create_file(
-    const char *parent,
-    const char *name,
-    const char *data
-);
-
-extern int matrixfs_create_directory(
-    const char *parent,
-    const char *name
-);
-
-extern int matrixfs_delete(int index);
-
-extern int matrixfs_rename(
-    int index,
-    const char *new_name
-);
-
-extern int matrixfs_write(
-    int index,
-    const char *data
-);
-
-extern int matrixfs_size(int index);
-
+/* Splash screen length: 2.5 seconds. */
+#define SPLASH_TICKS (TIMER_HZ * 5 / 2)
 
 /* =========================
    FONT
@@ -142,16 +56,87 @@ static const unsigned char digits[10][7] = {
     {14,17,17,15,1,2,12}
 };
 
-/* Extra punctuation glyphs (5x7, same format as font[]). */
+/* Punctuation glyphs (5x7, same format as font[]). */
 static const struct { char c; unsigned char rows[7]; } symbols[] = {
     { '<', { 2, 4, 8, 16, 8, 4, 2 } },
+    { '>', { 8, 4, 2, 1, 2, 4, 8 } },
     { '$', { 4, 15, 20, 14, 5, 30, 4 } },
     { '/', { 1, 1, 2, 4, 8, 16, 16 } },
+    { '\\', { 16, 16, 8, 4, 2, 1, 1 } },
     { '!', { 4, 4, 4, 4, 4, 0, 4 } },
     { '?', { 14, 17, 1, 2, 4, 0, 4 } },
     { '=', { 0, 0, 31, 0, 31, 0, 0 } },
     { '+', { 0, 4, 4, 31, 4, 4, 0 } },
+    { '-', { 0, 0, 0, 31, 0, 0, 0 } },
+    { '_', { 0, 0, 0, 0, 0, 0, 31 } },
+    { ':', { 0, 12, 12, 0, 12, 12, 0 } },
+    { '.', { 0, 0, 0, 0, 0, 12, 12 } },
+    { ',', { 0, 0, 0, 0, 12, 4, 8 } },
+    { ';', { 0, 12, 12, 0, 12, 4, 8 } },
+    { '\'', { 4, 4, 8, 0, 0, 0, 0 } },
+    { '"', { 10, 10, 0, 0, 0, 0, 0 } },
+    { '(', { 2, 4, 8, 8, 8, 4, 2 } },
+    { ')', { 8, 4, 2, 2, 2, 4, 8 } },
+    { '[', { 14, 8, 8, 8, 8, 8, 14 } },
+    { ']', { 14, 2, 2, 2, 2, 2, 14 } },
+    { '*', { 0, 4, 21, 14, 21, 4, 0 } },
+    { '#', { 10, 10, 31, 10, 31, 10, 10 } },
+    { '@', { 14, 17, 23, 21, 23, 16, 14 } },
+    { '%', { 24, 25, 2, 4, 8, 19, 3 } },
+    { '&', { 12, 18, 20, 8, 21, 18, 13 } },
 };
+
+static const unsigned char *glyph_for(char c)
+{
+    if (c >= 'a' && c <= 'z')
+        c = (char)(c - 'a' + 'A');
+
+    if (c >= 'A' && c <= 'Z')
+        return font[c - 'A'];
+
+    if (c >= '0' && c <= '9')
+        return digits[c - '0'];
+
+    for (unsigned i = 0; i < sizeof(symbols) / sizeof(symbols[0]); i++)
+    {
+        if (symbols[i].c == c)
+            return symbols[i].rows;
+    }
+
+    return 0;
+}
+
+/* Draw one character; scale 1 = 5x7 pixels, 2 = 10x14, ... */
+static void draw_char_scaled(
+    int x,
+    int y,
+    char c,
+    unsigned char color,
+    int scale
+)
+{
+    const unsigned char *g = glyph_for(c);
+
+    if (!g)
+        return;
+
+    for (int row = 0; row < 7; row++)
+    {
+        for (int col = 0; col < 5; col++)
+        {
+            if (g[row] & (1 << (4 - col)))
+            {
+                graphics_rectangle(
+                    x + col * scale,
+                    y + row * scale,
+                    scale,
+                    scale,
+                    color
+                );
+            }
+        }
+    }
+}
 
 static void draw_char(
     int x,
@@ -160,97 +145,50 @@ static void draw_char(
     unsigned char color
 )
 {
-    const unsigned char *g = 0;
+    draw_char_scaled(x, y, c, color, 1);
+}
 
-    if (c >= 'a' && c <= 'z')
-        c = (char)(c - 'a' + 'A');
+static void draw_text_scaled(
+    int x,
+    int y,
+    const char *text,
+    unsigned char color,
+    int scale
+)
+{
+    while (*text)
+    {
+        draw_char_scaled(x, y, *text, color, scale);
+        x += 6 * scale;
+        text++;
+    }
+}
 
-    if (c >= 'A' && c <= 'Z')
-        g = font[c - 'A'];
-    else if (c >= '0' && c <= '9')
-        g = digits[c - '0'];
-    else
-    {
-        for (unsigned i = 0; i < sizeof(symbols) / sizeof(symbols[0]); i++)
-        {
-            if (symbols[i].c == c)
-                g = symbols[i].rows;
-        }
-    }
+static int text_width(const char *text, int scale)
+{
+    int n = 0;
 
-    if (g)
-    {
-        for (int row = 0; row < 7; row++)
-        {
-            for (int col = 0; col < 5; col++)
-            {
-                if (g[row] & (1 << (4 - col)))
-                {
-                    graphics_put_pixel(
-                        x + col,
-                        y + row,
-                        color
-                    );
-                }
-            }
-        }
-    }
-    else if (c == '-')
-    {
-        graphics_rectangle(
-            x,
-            y + 3,
-            5,
-            1,
-            color
-        );
-    }
-    else if (c == '_')
-    {
-        graphics_rectangle(
-            x,
-            y + 6,
-            5,
-            1,
-            color
-        );
-    }
-    else if (c == '>')
-    {
-        graphics_put_pixel(x, y + 3, color);
-        graphics_put_pixel(x + 1, y + 2, color);
-        graphics_put_pixel(x + 2, y + 1, color);
-        graphics_put_pixel(x + 1, y + 4, color);
-        graphics_put_pixel(x + 2, y + 5, color);
-    }
-    else if (c == ':')
-    {
-        graphics_rectangle(
-            x + 2,
-            y + 2,
-            2,
-            2,
-            color
-        );
+    while (text[n])
+        n++;
 
-        graphics_rectangle(
-            x + 2,
-            y + 5,
-            2,
-            2,
-            color
-        );
-    }
-    else if (c == '.')
-    {
-        graphics_rectangle(
-            x + 2,
-            y + 6,
-            2,
-            1,
-            color
-        );
-    }
+    return n > 0 ? (n * 6 - 1) * scale : 0;
+}
+
+/* Draw text horizontally centred on the screen. */
+static void draw_text_centered(
+    int y,
+    const char *text,
+    unsigned char color,
+    int scale
+)
+{
+    draw_text_scaled(
+        (SCREEN_WIDTH - text_width(text, scale)) / 2,
+        y,
+        text,
+        color,
+        scale
+    );
 }
 
 static void draw_text(
@@ -272,6 +210,29 @@ static void draw_text(
         x += 6;
         text++;
     }
+}
+
+static char to_lower(char c)
+{
+    return (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
+}
+
+/* Case-insensitive compare, so "HELP" and "help" both work. */
+static int command_equal(
+    const char *a,
+    const char *b
+)
+{
+    while (*a && *b)
+    {
+        if (to_lower(*a) != to_lower(*b))
+            return 0;
+
+        a++;
+        b++;
+    }
+
+    return (*a == 0 && *b == 0);
 }
 
 static int string_equal(
@@ -357,124 +318,73 @@ static unsigned char previous_mouse_buttons = 0;
 
 
 /*
- * Cursor backing store.
- *
- * Before drawing the cursor, we save the
- * pixels underneath it.
- *
- * Before moving it, we restore those pixels.
+ * Set when the screen needs a full redraw. The main loop does the
+ * redraw once, after it has handled every pending mouse/key event.
  */
-static unsigned char cursor_background[
-    CURSOR_WIDTH * CURSOR_HEIGHT
-];
+static int needs_redraw = 0;
 
-static int cursor_visible = 0;
-
-
-/* =========================
-   CURSOR BACKGROUND
-   ========================= */
-
-static void save_cursor_background(void)
-{
-    for (int y = 0; y < CURSOR_HEIGHT; y++)
-    {
-        for (int x = 0; x < CURSOR_WIDTH; x++)
-        {
-            int px = mouse_x + x;
-            int py = mouse_y + y;
-
-            if (px >= 0 &&
-                px < SCREEN_WIDTH &&
-                py >= 0 &&
-                py < SCREEN_HEIGHT)
-            {
-                cursor_background[
-                    y * CURSOR_WIDTH + x
-                ] =
-                    framebuffer[
-                        py * SCREEN_WIDTH + px
-                    ];
-            }
-            else
-            {
-                cursor_background[
-                    y * CURSOR_WIDTH + x
-                ] = BLACK;
-            }
-        }
-    }
-}
-
-static void restore_cursor_background(void)
-{
-    if (!cursor_visible)
-        return;
-
-    for (int y = 0; y < CURSOR_HEIGHT; y++)
-    {
-        for (int x = 0; x < CURSOR_WIDTH; x++)
-        {
-            int px = mouse_x + x;
-            int py = mouse_y + y;
-
-            if (px >= 0 &&
-                px < SCREEN_WIDTH &&
-                py >= 0 &&
-                py < SCREEN_HEIGHT)
-            {
-                framebuffer[
-                    py * SCREEN_WIDTH + px
-                ] =
-                    cursor_background[
-                        y * CURSOR_WIDTH + x
-                    ];
-            }
-        }
-    }
-
-    cursor_visible = 0;
-}
+/* Clock shown in the top bar / login screen ("HH:MM"). */
+static char clock_text[6] = "00:00";
+static int clock_minute = -1;
+static unsigned int clock_checked_at = 0;
 
 
 /* =========================
    CURSOR
-   ========================= */
+   =========================
+ *
+ * The cursor lives on the VGA screen only (see graphics.c), so
+ * hiding it just copies the pixels back from the back buffer.
+ */
+
+static void restore_cursor_background(void)
+{
+    cursor_hide();
+}
 
 static void draw_cursor(void)
 {
-    save_cursor_background();
+    cursor_show(mouse_x, mouse_y);
+}
 
-    /*
-     * Arrow cursor: white with a black outline so it stays
-     * visible on white icons and windows.
-     *
-     * 'X' = outline, 'o' = fill. Fits in the 9x9 backing store.
-     */
-    static const char *arrow[CURSOR_HEIGHT] = {
-        "X        ",
-        "XX       ",
-        "XoX      ",
-        "XooX     ",
-        "XoooX    ",
-        "XooooX   ",
-        "XoooXXX  ",
-        "XoXoX    ",
-        "XX XX    ",
-    };
 
-    for (int y = 0; y < CURSOR_HEIGHT; y++)
+/* =========================
+   CLOCK
+   ========================= */
+
+static void format_two_digits(char *out, int value)
+{
+    out[0] = (char)('0' + (value / 10) % 10);
+    out[1] = (char)('0' + value % 10);
+}
+
+/*
+ * Re-read the CMOS clock about once a second. Returns 1 when the
+ * displayed minute changed, so the caller knows to redraw.
+ */
+static int update_clock(void)
+{
+    if (clock_minute >= 0 &&
+        timer_ticks() - clock_checked_at < TIMER_HZ)
     {
-        for (int x = 0; x < CURSOR_WIDTH; x++)
-        {
-            if (arrow[y][x] == 'X')
-                graphics_put_pixel(mouse_x + x, mouse_y + y, BLACK);
-            else if (arrow[y][x] == 'o')
-                graphics_put_pixel(mouse_x + x, mouse_y + y, WHITE);
-        }
+        return 0;
     }
 
-    cursor_visible = 1;
+    int hour, minute, second;
+
+    clock_checked_at = timer_ticks();
+    rtc_read(&hour, &minute, &second);
+
+    if (minute == clock_minute)
+        return 0;
+
+    clock_minute = minute;
+    format_two_digits(clock_text, hour);
+    clock_text[2] = ':';
+    format_two_digits(clock_text + 3, minute);
+    clock_text[5] = 0;
+
+    return 1;
 }
 
 
@@ -514,7 +424,7 @@ static void terminal_command(void)
 {
     clear_output();
 
-    if (string_equal(
+    if (command_equal(
             terminal_input,
             "help"))
     {
@@ -525,16 +435,16 @@ static void terminal_command(void)
 
         copy_text(
             output_line_2,
-            "HELP ABOUT LS CLEAR EXIT"
+            "HELP ABOUT LS TIME UPTIME CLEAR EXIT"
         );
     }
-    else if (string_equal(
+    else if (command_equal(
                  terminal_input,
                  "about"))
     {
         copy_text(
             output_line_1,
-            "MATRIXOS VERSION 2.9"
+            "MATRIXOS VERSION 3.0"
         );
 
         copy_text(
@@ -542,7 +452,7 @@ static void terminal_command(void)
             "MATRIXBOOK DESKTOP"
         );
     }
-    else if (string_equal(
+    else if (command_equal(
                  terminal_input,
                  "ls"))
     {
@@ -583,13 +493,45 @@ static void terminal_command(void)
         if (count == 0)
             copy_text(output_line_1, "EMPTY");
     }
-    else if (string_equal(
+    else if (command_equal(
+                 terminal_input,
+                 "time"))
+    {
+        clock_minute = -1;
+        update_clock();
+        copy_text(output_line_1, "TIME:");
+        copy_text(output_line_2, clock_text);
+    }
+    else if (command_equal(
+                 terminal_input,
+                 "uptime"))
+    {
+        unsigned int seconds = timer_ticks() / TIMER_HZ;
+        char text[32];
+        char digits_buf[12];
+        int n = 0;
+        int k = 0;
+
+        do
+        {
+            digits_buf[n++] = (char)('0' + seconds % 10);
+            seconds /= 10;
+        } while (seconds && n < 11);
+
+        while (n)
+            text[k++] = digits_buf[--n];
+
+        copy_text(text + k, " SECONDS");
+        copy_text(output_line_1, "UPTIME:");
+        copy_text(output_line_2, text);
+    }
+    else if (command_equal(
                  terminal_input,
                  "clear"))
     {
         clear_output();
     }
-    else if (string_equal(
+    else if (command_equal(
                  terminal_input,
                  "exit"))
     {
@@ -1056,17 +998,25 @@ static void draw_desktop(void)
         BLACK
     );
 
+    graphics_image(
+        6,
+        (18 - LOGO_SMALL_HEIGHT) / 2,
+        LOGO_SMALL_WIDTH,
+        LOGO_SMALL_HEIGHT,
+        logo_small
+    );
+
     draw_text(
-        8,
+        32,
         5,
         "MATRIXBOOK",
         WHITE
     );
 
     draw_text(
-        250,
+        SCREEN_WIDTH - 8 - text_width(clock_text, 1),
         5,
-        "MATRIXOS",
+        clock_text,
         WHITE
     );
 
@@ -1131,20 +1081,16 @@ static void draw_desktop(void)
 
 static void redraw_all(void)
 {
-    /*
-     * Remove the old cursor first.
-     */
-    restore_cursor_background();
+    needs_redraw = 1;
+}
 
-    /*
-     * Redraw everything underneath it.
-     */
+/* Draw the whole desktop into the back buffer and show it. */
+static void render_desktop(void)
+{
     draw_desktop();
-
-    /*
-     * Put cursor back on top.
-     */
+    graphics_present();
     draw_cursor();
+    needs_redraw = 0;
 }
 
 
@@ -1202,14 +1148,15 @@ static void move_cursor(
    MOUSE HANDLER
    ========================= */
 
-static void handle_mouse(void)
+/* Handle one mouse packet. Returns 0 when there are none left. */
+static int handle_mouse(void)
 {
     int dx;
     int dy;
     unsigned char buttons;
 
     if (!mouse_get_packet(&dx, &dy, &buttons))
-        return;
+        return 0;
 
     /*
      * A click is ONLY a 0 -> 1 transition.
@@ -1279,8 +1226,7 @@ static void handle_mouse(void)
             if (files_y > SCREEN_HEIGHT - FILES_HEIGHT)
                 files_y = SCREEN_HEIGHT - FILES_HEIGHT;
 
-            draw_desktop();
-            draw_cursor();
+            redraw_all();
         }
 
         /*
@@ -1574,8 +1520,7 @@ static void handle_mouse(void)
             if (terminal_y > SCREEN_HEIGHT - 140)
                 terminal_y = SCREEN_HEIGHT - 140;
 
-            draw_desktop();
-            draw_cursor();
+            redraw_all();
         }
 
         /*
@@ -1646,7 +1591,236 @@ static void handle_mouse(void)
      */
     previous_mouse_buttons = buttons;
     mouse_buttons = buttons;
+
+    return 1;
 }
+
+/* =========================
+   KERNEL
+   ========================= */
+
+/* =========================
+   PANIC SCREEN
+   ========================= */
+
+static void format_hex(char *out, unsigned int value)
+{
+    static const char hex[] = "0123456789ABCDEF";
+
+    out[0] = '0';
+    out[1] = 'X';
+
+    for (int i = 0; i < 8; i++)
+        out[2 + i] = hex[(value >> (28 - i * 4)) & 0xF];
+
+    out[10] = 0;
+}
+
+/*
+ * Something went badly wrong (a CPU exception). Show what happened
+ * instead of silently rebooting or freezing.
+ */
+void kernel_panic(const char *message, unsigned int code)
+{
+    char address[11];
+
+    __asm__ volatile ("cli");
+
+    format_hex(address, code);
+
+    graphics_clear(RED);
+    draw_text_centered(60, "MATRIXOS STOPPED", WHITE, 2);
+    draw_text_centered(95, message, WHITE, 1);
+    draw_text_centered(110, "AT", WHITE, 1);
+    draw_text_centered(122, address, WHITE, 1);
+    draw_text_centered(160, "RESTART YOUR COMPUTER", WHITE, 1);
+
+    cursor_hide();
+    graphics_present();
+
+    for (;;)
+        __asm__ volatile ("cli; hlt");
+}
+
+
+/* =========================
+   BOOT SPLASH
+   ========================= */
+
+static void draw_logo_centered(int y)
+{
+    graphics_image(
+        (SCREEN_WIDTH - LOGO_LARGE_WIDTH) / 2,
+        y,
+        LOGO_LARGE_WIDTH,
+        LOGO_LARGE_HEIGHT,
+        logo_large
+    );
+}
+
+/* Throw away any keys or clicks made while we weren't listening. */
+static void discard_input(void)
+{
+    int dx, dy;
+    unsigned char buttons;
+
+    while (keyboard_get_char())
+        ;
+
+    while (mouse_get_packet(&dx, &dy, &buttons))
+        mouse_buttons = buttons;
+}
+
+/*
+ * Black screen, the MatrixOS logo fading in, and a loading bar.
+ */
+static void boot_splash(void)
+{
+    unsigned int start = timer_ticks();
+    int last_fill = -1;
+
+    graphics_logo_brightness(0);
+
+    graphics_clear(BLACK);
+    draw_logo_centered(42);
+    draw_text_centered(124, "MATRIXOS", WHITE, 1);
+    graphics_rectangle(109, 145, 102, 6, GRAY);
+    graphics_rectangle(110, 146, 100, 4, BLACK);
+    graphics_present();
+
+    for (;;)
+    {
+        unsigned int elapsed = timer_ticks() - start;
+
+        if (elapsed > SPLASH_TICKS)
+            elapsed = SPLASH_TICKS;
+
+        /* Logo fades in over the first 40% of the splash. */
+        int fade = (int)(elapsed * 100 / (SPLASH_TICKS * 2 / 5));
+        graphics_logo_brightness(fade > 100 ? 100 : fade);
+
+        int fill = (int)(elapsed * 100 / SPLASH_TICKS);
+
+        if (fill != last_fill)
+        {
+            graphics_rectangle(110, 146, fill, 4, WHITE);
+            graphics_present();
+            last_fill = fill;
+        }
+
+        if (elapsed >= SPLASH_TICKS)
+            break;
+
+        cpu_idle();
+    }
+
+    timer_sleep(TIMER_HZ / 4);
+    discard_input();
+}
+
+
+/* =========================
+   LOGIN SCREEN
+   ========================= */
+
+#define LOGIN_BUTTON_X 120
+#define LOGIN_BUTTON_Y 136
+#define LOGIN_BUTTON_W 80
+#define LOGIN_BUTTON_H 16
+
+static void draw_login_screen(int button_hover)
+{
+    /* Night-sky gradient, dark at the top. */
+    for (int y = 0; y < SCREEN_HEIGHT; y++)
+    {
+        graphics_rectangle(
+            0, y, SCREEN_WIDTH, 1,
+            (unsigned char)(NIGHT_BASE + y * 16 / SCREEN_HEIGHT)
+        );
+    }
+
+    draw_text_centered(10, clock_text, WHITE, 2);
+    draw_logo_centered(36);
+    draw_text_centered(116, "MATRIXBOOK", WHITE, 1);
+
+    graphics_rectangle(
+        LOGIN_BUTTON_X, LOGIN_BUTTON_Y,
+        LOGIN_BUTTON_W, LOGIN_BUTTON_H,
+        button_hover ? LIGHT_GRAY : WHITE
+    );
+
+    draw_text_centered(LOGIN_BUTTON_Y + 5, "LOG IN", BLACK, 1);
+    draw_text_centered(172, "PRESS ENTER OR CLICK LOG IN", LIGHT_GRAY, 1);
+}
+
+static int mouse_over_login_button(void)
+{
+    return mouse_x >= LOGIN_BUTTON_X &&
+           mouse_x < LOGIN_BUTTON_X + LOGIN_BUTTON_W &&
+           mouse_y >= LOGIN_BUTTON_Y &&
+           mouse_y < LOGIN_BUTTON_Y + LOGIN_BUTTON_H;
+}
+
+/* Wait on the login screen until the user logs in. */
+static void login_screen(void)
+{
+    int hover = mouse_over_login_button();
+
+    update_clock();
+    draw_login_screen(hover);
+    graphics_present();
+    draw_cursor();
+
+    for (;;)
+    {
+        int dx, dy;
+        unsigned char buttons;
+        int redraw = 0;
+        int logged_in = 0;
+        char c;
+
+        while (mouse_get_packet(&dx, &dy, &buttons))
+        {
+            if (dx || dy)
+                move_cursor(dx, dy);
+
+            int pressed = (buttons & 1) && !(mouse_buttons & 1);
+            mouse_buttons = buttons;
+
+            if (pressed && mouse_over_login_button())
+                logged_in = 1;
+        }
+
+        while ((c = keyboard_get_char()))
+        {
+            if (c == '\n')
+                logged_in = 1;
+        }
+
+        if (logged_in)
+            return;
+
+        if (mouse_over_login_button() != hover)
+        {
+            hover = !hover;
+            redraw = 1;
+        }
+
+        if (update_clock())
+            redraw = 1;
+
+        if (redraw)
+        {
+            draw_login_screen(hover);
+            graphics_present();
+        }
+        else
+        {
+            cpu_idle();
+        }
+    }
+}
+
 
 /* =========================
    KERNEL
@@ -1654,8 +1828,23 @@ static void handle_mouse(void)
 
 void kernel_main(void)
 {
-    matrixfs_init();
+    graphics_init();
+
+    /*
+     * Interrupts stay off until every handler is installed. The mouse
+     * is set up first because it talks to the PS/2 controller by
+     * polling.
+     */
+    interrupts_init();
+    timer_init();
+    keyboard_init();
     mouse_init();
+    matrixfs_init();
+
+    __asm__ volatile ("sti");
+
+    boot_splash();
+    login_screen();
 
     terminal_open = 0;
 
@@ -1670,7 +1859,6 @@ void kernel_main(void)
     files_click_armed = 0;
     files_selected_entry = -1;
     previous_mouse_buttons = 0;
-    mouse_buttons = 0;
 
     terminal_x = 25;
     terminal_y = 25;
@@ -1682,76 +1870,53 @@ void kernel_main(void)
 
     clear_output();
 
-    redraw_all();
+    render_desktop();
 
     while (1)
     {
         char c;
 
-        handle_mouse();
+        /* Handle every mouse packet that arrived. */
+        while (handle_mouse())
+            ;
 
-        /*
-         * Always read the keyboard, even when the terminal is
-         * closed. The PS/2 controller has ONE output buffer shared
-         * by keyboard and mouse: an unread key press blocks every
-         * mouse packet behind it and freezes the cursor.
-         */
-        c = keyboard_get_char();
-
-        if (terminal_open)
+        /* ...and every key press. */
+        while ((c = keyboard_get_char()))
         {
-            if (c)
+            if (!terminal_open)
+                continue;
+
+            if (c == '\b')
             {
-                /*
-                 * Remove cursor before changing
-                 * terminal contents.
-                 */
-                restore_cursor_background();
-
-                /*
-                 * Backspace.
-                 */
-                if (c == '\b')
+                if (terminal_length > 0)
                 {
-                    if (terminal_length > 0)
-                    {
-                        terminal_length--;
-
-                        terminal_input[
-                            terminal_length
-                        ] = 0;
-                    }
+                    terminal_length--;
+                    terminal_input[terminal_length] = 0;
                 }
-
-                /*
-                 * Enter.
-                 */
-                else if (c == '\n')
-                {
-                    terminal_command();
-
-                    terminal_length = 0;
-                    terminal_input[0] = 0;
-                }
-
-                /*
-                 * Normal character.
-                 */
-                else if (terminal_length < TERMINAL_MAX_INPUT)
-                {
-                    terminal_input[
-                        terminal_length
-                    ] = c;
-
-                    terminal_length++;
-
-                    terminal_input[
-                        terminal_length
-                    ] = 0;
-                }
-
-                redraw_all();
             }
+            else if (c == '\n')
+            {
+                terminal_command();
+
+                terminal_length = 0;
+                terminal_input[0] = 0;
+            }
+            else if (c >= ' ' && terminal_length < TERMINAL_MAX_INPUT)
+            {
+                terminal_input[terminal_length] = c;
+                terminal_length++;
+                terminal_input[terminal_length] = 0;
+            }
+
+            redraw_all();
         }
+
+        if (update_clock())
+            redraw_all();
+
+        if (needs_redraw)
+            render_desktop();
+        else
+            cpu_idle();     /* nothing to do: sleep until an interrupt */
     }
 }
