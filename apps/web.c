@@ -1,9 +1,10 @@
 /*
  * MatrixOS Web
  *
- * A small web browser. It opens pages from the internet (http:// - the
- * network driver fetches them in the background) and from the disk, lays
- * them out and lets you follow links. Secure (https://) sites can be
+ * A small web browser. It opens pages from the internet (http:// and
+ * https:// - the kernel fetches them in the background, encrypting with
+ * TLS 1.3) and from the disk, lays them out and lets you follow links.
+ * Typing words searches Google. Sites MatrixOS can't open directly can be
  * opened in a simplified form through FrogFind, a service that turns
  * modern pages into simple HTML for old computers.
  *
@@ -27,7 +28,7 @@ APP("Web", APP_ICON_WEB);
 #define MAX_LINKS 2000
 #define POOL_SIZE 400000
 #define URL_MAX   256
-#define SEARCH    "http://frogfind.com/?q="
+#define SEARCH    "https://www.google.com/search?q="
 #define SIMPLIFY  "http://frogfind.com/read.php?a="
 #define HOME      "/System/Web/home.html"
 
@@ -734,7 +735,7 @@ static void resolve_link(const char *href, const char *from, char *out, int max)
         str_copy(out, href, max);
     else if (href[0] == '/' && href[1] == '/')
     {
-        str_copy(out, "http:", max);
+        str_copy(out, starts_with(from, "https:") ? "https:" : "http:", max);
         str_append(out, href, max);
     }
     else if (href[0] == '/')
@@ -822,7 +823,7 @@ static void from_address_bar(const char *typed, char *out, int max)
         return;
     }
 
-    str_copy(out, "http://", max);
+    str_copy(out, "https://", max);
     str_append(out, typed, max);
 }
 
@@ -878,7 +879,7 @@ static void error_page(const char *heading, const char *message, const char *url
     add_escaped(pg, message, MAX_PAGE);
     str_append(pg, "</p>", MAX_PAGE);
 
-    if (url && starts_with(url, "https://"))
+    if (url && is_web(url) && !starts_with(url, SIMPLIFY))
     {
         str_append(pg, "<p>MatrixOS can open a <b>simplified version</b> of it through FrogFind: <a href=\"",
                    MAX_PAGE);
@@ -887,8 +888,8 @@ static void error_page(const char *heading, const char *message, const char *url
         str_append(pg, "\">open the simple version</a>.</p>", MAX_PAGE);
     }
 
-    str_append(pg, "<hr><p>Try <a href=\"http://frogfind.com/\">FrogFind search</a>, "
-                   "<a href=\"http://info.cern.ch/\">the first website ever</a>, or the "
+    str_append(pg, "<hr><p>Try <a href=\"https://www.google.com/\">Google</a>, "
+                   "<a href=\"https://en.wikipedia.org/\">Wikipedia</a>, or the "
                    "<a href=\"/System/Web/home.html\">start page</a>.</p>", MAX_PAGE);
 }
 
@@ -902,15 +903,6 @@ static void load(const char *where, int keep)
 
     if (is_web(target))
     {
-        if (starts_with(target, "https://"))
-        {
-            /* Go straight to the simplified version. */
-            char simple[URL_MAX];
-            str_copy(simple, SIMPLIFY, sizeof(simple));
-            str_append(simple, target, sizeof(simple));
-            str_copy(target, simple, sizeof(target));
-        }
-
         loading_id = net_fetch(target);
         loading = 1;
         loading_remember = keep;
@@ -1129,11 +1121,29 @@ static void draw(void)
         /* Page title, then the path in grey. */
         int x = ax + 18;
 
+        /* Encrypted pages: a small label (the site's certificate isn't checked yet). */
+        int label_w = 0;
+
+        if (starts_with(path, "https://"))
+        {
+            const char *label = "Encrypted";
+            label_w = text_width(label, FONT_SMALL) + 20;
+            int lx = ax + aw - label_w - 10;
+            round_rect(lx, ay + 7, label_w, ah - 14, (ah - 14) / 2, 0x2FB463, theme.light ? 50 : 60);
+            text(lx + 10, ay + (ah - font_height(FONT_SMALL)) / 2, label, 0x2FB463, FONT_SMALL);
+        }
+
         if (title[0])
         {
             x = text(x, ty, title, theme.text, FONT_UI_BOLD) + 12;
         }
-        text(x, ty, path, theme.text_dim, FONT_UI);
+
+        /* Keep a long address inside the bar. */
+        const char *shown_path = path;
+        while (shown_path[1] && x + text_width(shown_path, FONT_UI) > ax + aw - label_w - 24)
+            shown_path++;
+        if (x < ax + aw - label_w - 60)
+            text(x, ty, shown_path, theme.text_dim, FONT_UI);
     }
 
     present();

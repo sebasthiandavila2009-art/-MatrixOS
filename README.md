@@ -8,7 +8,7 @@ MatrixOS is being built to provide a modern, independent software platform desig
 
 ## Development Status
 
-**Version:** 1.5 (kernel 4.5)
+**Version:** 1.6 (kernel 4.6)
 **Status:** Early Development — boots to a full-colour 1280x720 desktop
 
 What works today:
@@ -34,9 +34,11 @@ What works today:
   links, headings, lists, back/forward; no internet yet)
 - **Internet:** a driver for the Intel PRO/1000 (e1000) network card and MatrixOS's own
   internet stack: Ethernet, ARP, IPv4, ICMP, UDP, DHCP (gets an address by itself), DNS,
-  TCP and HTTP. The Web app opens `http://` sites, searches the web (type words in the
-  address bar) and opens `https://` sites in a simplified form through FrogFind (MatrixOS
-  can't do the encryption itself yet). Terminal: `net`, `ping HOST`
+  TCP, HTTP and **TLS 1.3** (HTTPS) with its own cryptography: X25519, ChaCha20-Poly1305,
+  AES-128-GCM, HKDF. The Web app opens `https://` and `http://` sites (Google, Wikipedia,
+  news...) and searches Google when you type words. Pages show as text and links (no
+  pictures, styles or JavaScript yet), and site certificates aren't checked yet.
+  Terminal: `net`, `ping HOST`
 - **Text editing:** a real cursor (arrows, Home/End, Page Up/Down, click to place it),
   selecting with Shift or by dragging, double-click selects a word, Ctrl+A/C/X/V with a
   clipboard shared by every app, Ctrl+S saves. Text boxes and the Terminal have a cursor
@@ -181,6 +183,8 @@ MatrixOS/
 ├── kernel/matrixfs.c    MatrixFS 2 filesystem, saved to disk
 ├── kernel/pci.c         Finding PCI devices (graphics and network cards)
 ├── kernel/net.c         Internet stack: ARP, IP, ICMP, UDP, DHCP, DNS, TCP, HTTP
+├── kernel/tls.c         TLS 1.3 client (HTTPS)
+├── kernel/crypto.c      X25519, ChaCha20-Poly1305, AES-128-GCM, HMAC, HKDF
 ├── kernel/editor.c      Multi-line text editor (cursor, selection, clipboard)
 ├── drivers/e1000.c      Intel PRO/1000 network card
 ├── kernel/webpages.c    The Web app's built-in pages (/System/Web)

@@ -21,15 +21,17 @@ static const char home[] =
 "</ul>\n"
 "<h2>On the internet</h2>\n"
 "<ul>\n"
-"<li><a href=\"http://frogfind.com/\">FrogFind</a> - search the web (type words in the address bar to search)</li>\n"
+"<li><a href=\"https://www.google.com/\">Google</a> - or just type words in the address bar to search</li>\n"
+"<li><a href=\"https://en.wikipedia.org/wiki/Special:Random\">Wikipedia</a> - a random article</li>\n"
+"<li><a href=\"https://text.npr.org/\">NPR text</a> and <a href=\"https://lite.cnn.com/\">CNN lite</a> - news, made simple</li>\n"
 "<li><a href=\"http://info.cern.ch/hypertext/WWW/TheProject.html\">The first website ever</a> (1991)</li>\n"
-"<li><a href=\"http://68k.news/\">68k.news</a> - today's headlines, made simple</li>\n"
-"<li><a href=\"http://example.com/\">example.com</a></li>\n"
+"<li><a href=\"http://frogfind.com/\">FrogFind</a> - opens any site as a simple page</li>\n"
 "</ul>\n"
 "<hr>\n"
-"<p>Type an address (like <code>example.com</code>), a page on this computer (like "
-"<code>/Documents/page.html</code>), or some words to search. Secure <code>https://</code> sites "
-"open as a simplified version through FrogFind.</p>\n";
+"<p>Type an address (like <code>wikipedia.org</code>), a page on this computer (like "
+"<code>/Documents/page.html</code>), or some words to search Google.</p>\n"
+"<p><i>Secure sites are encrypted, but MatrixOS can't check their certificates yet, and pages "
+"show without pictures, styles or JavaScript.</i></p>\n";
 
 static const char apps[] =
 "<title>Your apps</title>\n"
@@ -41,7 +43,7 @@ static const char apps[] =
 "<h3>Clock</h3><p>The time and date, a stopwatch with laps, and a timer that rings when it's done.</p>\n"
 "<h3>Photos</h3><p>Look through your pictures and set any of them as your wallpaper.</p>\n"
 "<h3>Music</h3><p>Play classic tunes through the speakers.</p>\n"
-"<h3>Web</h3><p>This app! Open websites, search the web, and open HTML pages from the disk.</p>\n"
+"<h3>Web</h3><p>This app! Open websites (including secure https ones), search Google, and open HTML pages from the disk.</p>\n"
 "<p><a href=\"home.html\">Back to the start page</a></p>\n";
 
 static const char terminal[] =
@@ -91,6 +93,7 @@ static const char about[] =
 "<ul>\n"
 "<li>Boots from its own bootloader on a PC (or QEMU)</li>\n"
 "<li>Its own graphics driver, window manager, fonts and icons</li>\n"
+"<li>Its own internet stack: network card driver, TCP/IP, DNS, HTTP and TLS 1.3 encryption</li>\n"
 "<li>Sound through a Sound Blaster 16 or the PC speaker</li>\n"
 "<li>MatrixFS 2: folders inside folders, files up to 4MB</li>\n"
 "<li>Apps run as separate, protected programs</li>\n"
