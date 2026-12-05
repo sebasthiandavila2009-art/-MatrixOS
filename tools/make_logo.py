@@ -19,6 +19,7 @@ TRANSPARENT = 0xFF
 
 SIZES = [
     ('logo_large', 120),   # boot splash + login screen
+    ('logo_medium', 56),   # account setup screen
     ('logo_small', 20),    # top bar
 ]
 

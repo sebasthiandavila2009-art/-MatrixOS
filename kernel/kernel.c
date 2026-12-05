@@ -1,5 +1,5 @@
 // MatrixOS Kernel
-// Version 3.1 - Memory manager, files saved to disk
+// Version 3.2 - User accounts: setup, password login, logout
 
 #include "../include/matrixos.h"
 #include "../include/logo.h"
@@ -270,7 +270,6 @@ static int string_equal(
 
 /* Longest command line, and how many characters fit on screen. */
 #define TERMINAL_MAX_INPUT 63
-#define TERMINAL_VISIBLE_INPUT 28
 
 static int files_open = 0;
 static int files_x = 45;
@@ -424,6 +423,9 @@ static void copy_text(
 /* Folder the terminal is working in ("/" = top level). */
 static const char *terminal_dir = "/";
 
+/* Set by the LOGOUT command; ends the desktop session. */
+static int logout_requested = 0;
+
 static void number_to_text(char *out, unsigned int value)
 {
     char reversed[12];
@@ -563,12 +565,12 @@ static void terminal_command(void)
     if (command_equal(command, "help"))
     {
         copy_text(output_line_1, "HELP ABOUT TIME UPTIME MEM DISK CLEAR");
-        copy_text(output_line_2, "LS CD CAT TOUCH MKDIR RM EXIT");
+        copy_text(output_line_2, "LS CD CAT TOUCH MKDIR RM WHOAMI LOGOUT");
         copy_text(output_line_3, "WRITE NAME TEXT  - SAVE TEXT TO A FILE");
     }
     else if (command_equal(command, "about"))
     {
-        copy_text(output_line_1, "MATRIXOS VERSION 3.1");
+        copy_text(output_line_1, "MATRIXOS VERSION 3.2");
         copy_text(output_line_2, "MATRIXBOOK DESKTOP");
     }
     else if (command_equal(command, "ls"))
@@ -755,6 +757,15 @@ static void terminal_command(void)
     else if (command_equal(command, "exit"))
     {
         terminal_open = 0;
+    }
+    else if (command_equal(command, "logout"))
+    {
+        terminal_open = 0;
+        logout_requested = 1;
+    }
+    else if (command_equal(command, "whoami"))
+    {
+        copy_text(output_line_1, account_username());
     }
     else
     {
@@ -1170,21 +1181,24 @@ static void draw_terminal_window(void)
         );
     }
 
-    /* Prompt. */
-    draw_text(
-        x + 12,
-        y + 102,
-        "MATRIXBOOK $",
-        GREEN
-    );
+    /* Prompt: "USERNAME $" then whatever is being typed. */
+    char prompt[ACCOUNT_NAME_MAX + 3];
+
+    copy_text(prompt, account_username());
+    append_text(prompt, " $", sizeof(prompt));
+
+    int input_x = x + 12 + text_width(prompt, 1) + 6;
+    int visible = (x + 258 - input_x) / 6 - 1;
+
+    draw_text(x + 12, y + 102, prompt, GREEN);
 
     /* Long lines scroll: show only the last characters typed. */
-    int first_visible = terminal_length > TERMINAL_VISIBLE_INPUT
-                            ? terminal_length - TERMINAL_VISIBLE_INPUT
+    int first_visible = terminal_length > visible
+                            ? terminal_length - visible
                             : 0;
 
     draw_text(
-        x + 90,
+        input_x,
         y + 102,
         terminal_input + first_visible,
         WHITE
@@ -1192,7 +1206,7 @@ static void draw_terminal_window(void)
 
     /* Text cursor. */
     graphics_rectangle(
-        x + 90 + (terminal_length - first_visible) * 6,
+        input_x + (terminal_length - first_visible) * 6,
         y + 101,
         5,
         8,
@@ -1229,7 +1243,7 @@ static void draw_desktop(void)
     draw_text(
         32,
         5,
-        "MATRIXBOOK",
+        account_username(),
         WHITE
     );
 
@@ -1816,8 +1830,395 @@ static int handle_mouse(void)
 }
 
 /* =========================
-   KERNEL
+   ACCOUNT SETUP + PASSWORD LOGIN
    ========================= */
+
+/* Defined further down with the splash and guest screens. */
+static void draw_logo_centered(int y);
+static void discard_input(void);
+static void guest_login_screen(void);
+
+#define FIELD_X 90
+#define FIELD_W 140
+#define FIELD_H 14
+#define FIELD_VISIBLE ((FIELD_W - 8) / 6)
+
+struct text_field
+{
+    const char *label;
+    char text[ACCOUNT_PASSWORD_MAX + 1];
+    int max;
+    int masked;
+    int y;
+};
+
+struct button
+{
+    const char *label;
+    int x, y, w, h;
+};
+
+static int text_length(const char *s)
+{
+    int n = 0;
+
+    while (s[n])
+        n++;
+
+    return n;
+}
+
+static void draw_night_background(void)
+{
+    for (int y = 0; y < SCREEN_HEIGHT; y++)
+    {
+        graphics_rectangle(
+            0, y, SCREEN_WIDTH, 1,
+            (unsigned char)(NIGHT_BASE + y * 16 / SCREEN_HEIGHT)
+        );
+    }
+}
+
+static void draw_field(const struct text_field *f, int focused)
+{
+    int length = text_length(f->text);
+    int first = length > FIELD_VISIBLE ? length - FIELD_VISIBLE : 0;
+
+    if (f->label)
+        draw_text(FIELD_X, f->y - 10, f->label, LIGHT_GRAY);
+
+    graphics_rectangle(FIELD_X - 2, f->y - 2, FIELD_W + 4, FIELD_H + 4,
+                       focused ? LIGHT_BLUE : GRAY);
+    graphics_rectangle(FIELD_X, f->y, FIELD_W, FIELD_H, WHITE);
+
+    for (int i = first; i < length; i++)
+    {
+        draw_char(FIELD_X + 4 + (i - first) * 6, f->y + 4,
+                  f->masked ? '*' : f->text[i], BLACK);
+    }
+
+    if (focused)
+    {
+        graphics_rectangle(FIELD_X + 4 + (length - first) * 6, f->y + 3,
+                           5, 8, BLACK);
+    }
+}
+
+static void draw_button(const struct button *b)
+{
+    int over = mouse_x >= b->x && mouse_x < b->x + b->w &&
+               mouse_y >= b->y && mouse_y < b->y + b->h;
+
+    graphics_rectangle(b->x, b->y, b->w, b->h, over ? LIGHT_GRAY : WHITE);
+    draw_text(b->x + (b->w - text_width(b->label, 1)) / 2,
+              b->y + (b->h - 7) / 2, b->label, BLACK);
+}
+
+static int point_in(int x, int y, int w, int h)
+{
+    return mouse_x >= x && mouse_x < x + w &&
+           mouse_y >= y && mouse_y < y + h;
+}
+
+/*
+ * Feed one typed character to the form.
+ * Returns 1 when the user pressed Enter on the last field.
+ */
+static int form_key(struct text_field *fields, int count, int *focus, char c)
+{
+    struct text_field *f = &fields[*focus];
+    int length = text_length(f->text);
+
+    account_add_entropy(timer_ticks() * 31 + (unsigned char)c);
+
+    if (c == '\n')
+    {
+        if (*focus == count - 1)
+            return 1;
+
+        (*focus)++;
+    }
+    else if (c == '\t')
+    {
+        *focus = (*focus + 1) % count;
+    }
+    else if (c == '\b')
+    {
+        if (length > 0)
+            f->text[length - 1] = 0;
+    }
+    else if (c >= ' ' && c != 27 && length < f->max)
+    {
+        f->text[length] = c;
+        f->text[length + 1] = 0;
+    }
+
+    return 0;
+}
+
+/*
+ * Handle mouse input for a form. Moves the cursor, focuses a field
+ * when clicked, and returns 1 if the button was clicked.
+ */
+static int form_mouse(struct text_field *fields, int count, int *focus,
+                      const struct button *b, int *changed)
+{
+    int dx, dy;
+    unsigned char buttons;
+    int clicked = 0;
+
+    while (mouse_get_packet(&dx, &dy, &buttons))
+    {
+        account_add_entropy((unsigned int)(dx * 7 + dy * 13) ^ timer_ticks());
+
+        if (dx || dy)
+        {
+            int was_over = point_in(b->x, b->y, b->w, b->h);
+            move_cursor(dx, dy);
+
+            if (point_in(b->x, b->y, b->w, b->h) != was_over)
+                *changed = 1;
+        }
+
+        int pressed = (buttons & 1) && !(mouse_buttons & 1);
+        mouse_buttons = buttons;
+
+        if (!pressed)
+            continue;
+
+        if (point_in(b->x, b->y, b->w, b->h))
+            clicked = 1;
+
+        for (int i = 0; i < count; i++)
+        {
+            if (point_in(FIELD_X - 2, fields[i].y - 2, FIELD_W + 4, FIELD_H + 4))
+            {
+                *focus = i;
+                *changed = 1;
+            }
+        }
+    }
+
+    return clicked;
+}
+
+static void clear_text(char *text, int size)
+{
+    for (int i = 0; i < size; i++)
+        text[i] = 0;
+}
+
+static int valid_username(const char *name)
+{
+    if (!name[0])
+        return 0;
+
+    for (int i = 0; name[i]; i++)
+    {
+        char c = name[i];
+
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '_' || c == '-'))
+            return 0;
+    }
+
+    return 1;
+}
+
+/* ---------- first boot: create an account ---------- */
+
+static void draw_setup_screen(struct text_field *fields, int focus,
+                              const struct button *b, const char *message)
+{
+    draw_night_background();
+
+    graphics_image((SCREEN_WIDTH - LOGO_MEDIUM_WIDTH) / 2, 6,
+                   LOGO_MEDIUM_WIDTH, LOGO_MEDIUM_HEIGHT, logo_medium);
+
+    draw_text_centered(44, "WELCOME TO MATRIXOS", WHITE, 1);
+    draw_text_centered(54, "CREATE YOUR ACCOUNT", LIGHT_GRAY, 1);
+
+    for (int i = 0; i < 3; i++)
+        draw_field(&fields[i], i == focus);
+
+    draw_button(b);
+
+    if (message)
+        draw_text_centered(190, message, LIGHT_RED, 1);
+}
+
+static void setup_screen(void)
+{
+    struct text_field fields[3] = {
+        { "USERNAME", "", ACCOUNT_NAME_MAX, 0, 76 },
+        { "PASSWORD", "", ACCOUNT_PASSWORD_MAX, 1, 104 },
+        { "CONFIRM PASSWORD", "", ACCOUNT_PASSWORD_MAX, 1, 132 },
+    };
+    struct button create = { "CREATE ACCOUNT", 105, 160, 110, 16 };
+    const char *message = 0;
+    int focus = 0;
+    int redraw = 1;
+
+    for (;;)
+    {
+        int submit = 0;
+        char c;
+
+        if (form_mouse(fields, 3, &focus, &create, &redraw))
+            submit = 1;
+
+        while ((c = keyboard_get_char()))
+        {
+            if (form_key(fields, 3, &focus, c))
+                submit = 1;
+            redraw = 1;
+        }
+
+        if (submit)
+        {
+            redraw = 1;
+
+            if (!valid_username(fields[0].text))
+            {
+                message = "USERNAME: LETTERS AND NUMBERS ONLY";
+                focus = 0;
+            }
+            else if (text_length(fields[1].text) < 4)
+            {
+                message = "PASSWORD NEEDS 4 OR MORE CHARACTERS";
+                focus = 1;
+            }
+            else if (!string_equal(fields[1].text, fields[2].text))
+            {
+                message = "PASSWORDS DON'T MATCH";
+                clear_text(fields[2].text, sizeof(fields[2].text));
+                focus = 2;
+            }
+            else
+            {
+                draw_setup_screen(fields, -1, &create, 0);
+                draw_text_centered(190, "CREATING ACCOUNT...", WHITE, 1);
+                graphics_present();
+
+                if (account_create(fields[0].text, fields[1].text))
+                {
+                    clear_text(fields[1].text, sizeof(fields[1].text));
+                    clear_text(fields[2].text, sizeof(fields[2].text));
+                    return;
+                }
+
+                message = "COULDN'T SAVE THE ACCOUNT TO DISK";
+            }
+        }
+
+        if (update_clock())
+            redraw = 1;
+
+        if (redraw)
+        {
+            draw_setup_screen(fields, focus, &create, message);
+            graphics_present();
+            redraw = 0;
+        }
+        else
+        {
+            cpu_idle();
+        }
+    }
+}
+
+/* ---------- every boot after that: password ---------- */
+
+static void draw_password_screen(struct text_field *field,
+                                 const struct button *b, const char *message)
+{
+    draw_night_background();
+    draw_text_centered(6, clock_text, WHITE, 2);
+    draw_logo_centered(26);
+    draw_text_centered(100, account_username(), WHITE, 1);
+
+    draw_field(field, 1);
+    draw_button(b);
+
+    if (message)
+        draw_text_centered(158, message, LIGHT_RED, 1);
+
+    draw_text_centered(182, "TYPE YOUR PASSWORD AND PRESS ENTER", LIGHT_GRAY, 1);
+}
+
+static void password_login_screen(void)
+{
+    struct text_field field = { 0, "", ACCOUNT_PASSWORD_MAX, 1, 114 };
+    struct button login = { "LOG IN", 120, 136, 80, 16 };
+    const char *message = 0;
+    int focus = 0;
+    int redraw = 1;
+
+    update_clock();
+
+    for (;;)
+    {
+        int submit = 0;
+        char c;
+
+        if (form_mouse(&field, 1, &focus, &login, &redraw))
+            submit = 1;
+
+        while ((c = keyboard_get_char()))
+        {
+            if (form_key(&field, 1, &focus, c))
+                submit = 1;
+            redraw = 1;
+        }
+
+        if (submit)
+        {
+            draw_password_screen(&field, &login, 0);
+            draw_text_centered(158, "CHECKING...", WHITE, 1);
+            graphics_present();
+
+            int ok = account_check_password(field.text);
+            clear_text(field.text, sizeof(field.text));
+
+            if (ok)
+                return;
+
+            message = "WRONG PASSWORD - TRY AGAIN";
+            timer_sleep(TIMER_HZ / 2);      /* slow down guessing */
+            discard_input();
+            redraw = 1;
+        }
+
+        if (update_clock())
+            redraw = 1;
+
+        if (redraw)
+        {
+            draw_password_screen(&field, &login, message);
+            graphics_present();
+            redraw = 0;
+        }
+        else
+        {
+            cpu_idle();
+        }
+    }
+}
+
+static void login(void)
+{
+    mouse_x = SCREEN_WIDTH / 2;
+    mouse_y = SCREEN_HEIGHT / 2;
+    cursor_show(mouse_x, mouse_y);
+
+    if (!account_persistent())
+        guest_login_screen();
+    else if (!account_exists())
+        setup_screen();
+    else
+        password_login_screen();
+}
+
 
 /* =========================
    PANIC SCREEN
@@ -1961,7 +2362,7 @@ static void draw_login_screen(int button_hover)
 
     draw_text_centered(10, clock_text, WHITE, 2);
     draw_logo_centered(36);
-    draw_text_centered(116, "MATRIXBOOK", WHITE, 1);
+    draw_text_centered(116, "GUEST", WHITE, 1);
 
     graphics_rectangle(
         LOGIN_BUTTON_X, LOGIN_BUTTON_Y,
@@ -1970,7 +2371,8 @@ static void draw_login_screen(int button_hover)
     );
 
     draw_text_centered(LOGIN_BUTTON_Y + 5, "LOG IN", BLACK, 1);
-    draw_text_centered(172, "PRESS ENTER OR CLICK LOG IN", LIGHT_GRAY, 1);
+    draw_text_centered(166, "NO DISK FOUND: GUEST MODE", LIGHT_GRAY, 1);
+    draw_text_centered(178, "FILES WON'T BE SAVED", LIGHT_GRAY, 1);
 }
 
 static int mouse_over_login_button(void)
@@ -1981,8 +2383,8 @@ static int mouse_over_login_button(void)
            mouse_y < LOGIN_BUTTON_Y + LOGIN_BUTTON_H;
 }
 
-/* Wait on the login screen until the user logs in. */
-static void login_screen(void)
+/* No disk: nowhere to keep an account, so log in as a guest. */
+static void guest_login_screen(void)
 {
     int hover = mouse_over_login_button();
 
@@ -2046,6 +2448,8 @@ static void login_screen(void)
    KERNEL
    ========================= */
 
+static void run_desktop(void);
+
 void kernel_main(void)
 {
     graphics_init();
@@ -2062,12 +2466,21 @@ void kernel_main(void)
     memory_init();          /* before anything calls kmalloc */
     ata_init();
     matrixfs_init();        /* loads saved files from disk */
+    account_load();
 
     __asm__ volatile ("sti");
 
     boot_splash();
-    login_screen();
 
+    for (;;)
+    {
+        login();
+        run_desktop();      /* returns when the user logs out */
+    }
+}
+
+static void run_desktop(void)
+{
     terminal_open = 0;
 
     files_open = 0;
@@ -2092,9 +2505,13 @@ void kernel_main(void)
 
     clear_output();
 
+    terminal_dir = "/";
+    logout_requested = 0;
+    mouse_buttons = 0;
+
     render_desktop();
 
-    while (1)
+    while (!logout_requested)
     {
         char c;
 
