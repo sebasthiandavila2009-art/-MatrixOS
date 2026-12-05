@@ -1,5 +1,5 @@
 // MatrixOS Kernel
-// Version 3.0 - Boot splash, login screen, interrupts, live clock
+// Version 3.1 - Memory manager, files saved to disk
 
 #include "../include/matrixos.h"
 #include "../include/logo.h"
@@ -268,8 +268,9 @@ static int string_equal(
 #define FILES_LIST_TOP 43
 #define FILES_ROW_HEIGHT 20
 
-/* Max characters that fit on the terminal prompt line. */
-#define TERMINAL_MAX_INPUT 28
+/* Longest command line, and how many characters fit on screen. */
+#define TERMINAL_MAX_INPUT 63
+#define TERMINAL_VISIBLE_INPUT 28
 
 static int files_open = 0;
 static int files_x = 45;
@@ -420,134 +421,345 @@ static void copy_text(
    TERMINAL COMMANDS
    ========================= */
 
-static void terminal_command(void)
+/* Folder the terminal is working in ("/" = top level). */
+static const char *terminal_dir = "/";
+
+static void number_to_text(char *out, unsigned int value)
 {
-    clear_output();
+    char reversed[12];
+    int n = 0;
 
-    if (command_equal(
-            terminal_input,
-            "help"))
+    do
     {
-        copy_text(
-            output_line_1,
-            "COMMANDS:"
-        );
+        reversed[n++] = (char)('0' + value % 10);
+        value /= 10;
+    } while (value && n < 11);
 
-        copy_text(
-            output_line_2,
-            "HELP ABOUT LS TIME UPTIME CLEAR EXIT"
-        );
+    while (n)
+        *out++ = reversed[--n];
+
+    *out = 0;
+}
+
+/* Append text to a buffer that already holds a string. */
+static void append_text(char *destination, const char *source, int max)
+{
+    int i = 0;
+
+    while (destination[i])
+        i++;
+
+    while (*source && i < max - 1)
+        destination[i++] = *source++;
+
+    destination[i] = 0;
+}
+
+/* Copy one word of the input, upper-cased (MatrixFS names are). */
+static const char *read_word(const char *input, char *word, int max)
+{
+    int n = 0;
+
+    while (*input == ' ')
+        input++;
+
+    while (*input && *input != ' ')
+    {
+        char c = *input++;
+
+        if (c >= 'a' && c <= 'z')
+            c = (char)(c - 'a' + 'A');
+
+        if (n < max - 1)
+            word[n++] = c;
     }
-    else if (command_equal(
-                 terminal_input,
-                 "about"))
-    {
-        copy_text(
-            output_line_1,
-            "MATRIXOS VERSION 3.0"
-        );
 
-        copy_text(
-            output_line_2,
-            "MATRIXBOOK DESKTOP"
-        );
+    word[n] = 0;
+
+    while (*input == ' ')
+        input++;
+
+    return input;     /* the rest of the line */
+}
+
+/* Show long text across the three output lines. */
+static void show_wrapped(const char *text)
+{
+    char *lines[3] = { output_line_1, output_line_2, output_line_3 };
+
+    for (int line = 0; line < 3; line++)
+    {
+        int n = 0;
+
+        while (*text && n < 42)
+            lines[line][n++] = *text++;
+
+        lines[line][n] = 0;
     }
-    else if (command_equal(
-                 terminal_input,
-                 "ls"))
-    {
-        int entries[16];
-        int count = matrixfs_list("/", entries, 16);
-        char *lines[3] = { output_line_1, output_line_2, output_line_3 };
-        int line = 0;
-        int column = 0;
+}
 
-        for (int i = 0; i < count && line < 3; i++)
+static void show_listing(const char *dir)
+{
+    int entries[16];
+    int count = matrixfs_list(dir, entries, 16);
+    char *lines[3] = { output_line_1, output_line_2, output_line_3 };
+    int line = 0;
+    int column = 0;
+
+    for (int i = 0; i < count && line < 3; i++)
+    {
+        const char *name = matrixfs_name(entries[i]);
+        int length = 0;
+
+        while (name[length])
+            length++;
+
+        /* Folders get a trailing "/" so they stand out. */
+        int is_dir = matrixfs_is_directory(entries[i]);
+        int total = length + is_dir;
+
+        if (column > 0 && column + 1 + total > 42)
         {
-            const char *name = matrixfs_name(entries[i]);
-            int length = 0;
+            lines[line][column] = 0;
+            line++;
+            column = 0;
 
-            while (name[length])
-                length++;
-
-            if (column > 0 && column + 1 + length > 42)
-            {
-                lines[line][column] = 0;
-                line++;
-                column = 0;
-
-                if (line >= 3)
-                    break;
-            }
-
-            if (column > 0)
-                lines[line][column++] = ' ';
-
-            for (int k = 0; k < length && column < 42; k++)
-                lines[line][column++] = name[k];
+            if (line >= 3)
+                break;
         }
 
-        if (line < 3)
-            lines[line][column] = 0;
+        if (column > 0)
+            lines[line][column++] = ' ';
 
-        if (count == 0)
-            copy_text(output_line_1, "EMPTY");
+        for (int k = 0; k < length && column < 42; k++)
+            lines[line][column++] = name[k];
+
+        if (is_dir && column < 42)
+            lines[line][column++] = '/';
     }
-    else if (command_equal(
-                 terminal_input,
-                 "time"))
+
+    if (line < 3)
+        lines[line][column] = 0;
+
+    if (count == 0)
+        copy_text(output_line_1, "EMPTY FOLDER");
+}
+
+static void terminal_command(void)
+{
+    char command[16];
+    char name[32];
+    const char *rest;
+    char line[43];
+
+    clear_output();
+
+    rest = read_word(terminal_input, command, sizeof(command));
+    rest = read_word(rest, name, sizeof(name));
+
+    if (command[0] == 0)
+        return;
+
+    if (command_equal(command, "help"))
+    {
+        copy_text(output_line_1, "HELP ABOUT TIME UPTIME MEM DISK CLEAR");
+        copy_text(output_line_2, "LS CD CAT TOUCH MKDIR RM EXIT");
+        copy_text(output_line_3, "WRITE NAME TEXT  - SAVE TEXT TO A FILE");
+    }
+    else if (command_equal(command, "about"))
+    {
+        copy_text(output_line_1, "MATRIXOS VERSION 3.1");
+        copy_text(output_line_2, "MATRIXBOOK DESKTOP");
+    }
+    else if (command_equal(command, "ls"))
+    {
+        show_listing(terminal_dir);
+    }
+    else if (command_equal(command, "cd"))
+    {
+        if (name[0] == 0 || string_equal(name, "/"))
+        {
+            terminal_dir = "/";
+        }
+        else if (string_equal(name, ".."))
+        {
+            /*
+             * terminal_dir points at the current folder's own name
+             * inside MatrixFS, so find that entry and use its parent.
+             */
+            const char *current = terminal_dir;
+
+            terminal_dir = "/";
+
+            for (int i = 0; i < 64; i++)
+            {
+                if (matrixfs_is_directory(i) && matrixfs_name(i) == current)
+                {
+                    terminal_dir = matrixfs_parent(i);
+                    break;
+                }
+            }
+        }
+        else
+        {
+            int index = matrixfs_find(terminal_dir, name);
+
+            if (index >= 0 && matrixfs_is_directory(index))
+                terminal_dir = matrixfs_name(index);
+            else
+                copy_text(output_line_1, "NO SUCH FOLDER");
+        }
+    }
+    else if (command_equal(command, "cat"))
+    {
+        int index = matrixfs_find(terminal_dir, name);
+
+        if (index < 0 || matrixfs_is_directory(index))
+            copy_text(output_line_1, "NO SUCH FILE");
+        else if (matrixfs_size(index) == 0)
+            copy_text(output_line_1, "(EMPTY FILE)");
+        else
+            show_wrapped(matrixfs_read(index));
+    }
+    else if (command_equal(command, "touch") || command_equal(command, "mkdir"))
+    {
+        int directory = command_equal(command, "mkdir");
+
+        if (name[0] == 0)
+            copy_text(output_line_1, directory ? "USAGE: MKDIR NAME" : "USAGE: TOUCH NAME");
+        else if (matrixfs_find(terminal_dir, name) >= 0)
+            copy_text(output_line_1, "ALREADY EXISTS");
+        else if ((directory
+                      ? matrixfs_create_directory(terminal_dir, name)
+                      : matrixfs_create_file(terminal_dir, name, "")) < 0)
+            copy_text(output_line_1, "DISK FULL");
+        else
+        {
+            copy_text(line, directory ? "CREATED FOLDER " : "CREATED ");
+            append_text(line, name, sizeof(line));
+            copy_text(output_line_1, line);
+        }
+    }
+    else if (command_equal(command, "rm"))
+    {
+        int index = matrixfs_find(terminal_dir, name);
+
+        if (index < 0)
+            copy_text(output_line_1, "NO SUCH FILE");
+        else if (!matrixfs_delete(index))
+            copy_text(output_line_1, matrixfs_is_directory(index)
+                                         ? "FOLDER NOT EMPTY OR PROTECTED"
+                                         : "CAN'T DELETE THAT");
+        else
+        {
+            copy_text(line, "DELETED ");
+            append_text(line, name, sizeof(line));
+            copy_text(output_line_1, line);
+        }
+    }
+    else if (command_equal(command, "write"))
+    {
+        int index;
+
+        if (name[0] == 0)
+        {
+            copy_text(output_line_1, "USAGE: WRITE NAME TEXT");
+        }
+        else
+        {
+            index = matrixfs_find(terminal_dir, name);
+
+            if (index < 0)
+                index = matrixfs_create_file(terminal_dir, name, "");
+
+            if (index < 0 || matrixfs_is_directory(index))
+                copy_text(output_line_1, "CAN'T WRITE THAT");
+            else
+            {
+                matrixfs_write(index, rest);
+                copy_text(line, "SAVED ");
+                append_text(line, name, sizeof(line));
+                copy_text(output_line_1, line);
+            }
+        }
+    }
+    else if (command_equal(command, "mem"))
+    {
+        unsigned int used, free_bytes;
+        char number[12];
+
+        memory_heap_stats(&used, &free_bytes);
+
+        copy_text(line, "RAM: ");
+        number_to_text(number, memory_total_kb() / 1024);
+        append_text(line, number, sizeof(line));
+        append_text(line, " MB", sizeof(line));
+        copy_text(output_line_1, line);
+
+        copy_text(line, "HEAP USED: ");
+        number_to_text(number, used / 1024);
+        append_text(line, number, sizeof(line));
+        append_text(line, " KB  FREE: ", sizeof(line));
+        number_to_text(number, free_bytes / 1024);
+        append_text(line, number, sizeof(line));
+        append_text(line, " KB", sizeof(line));
+        copy_text(output_line_2, line);
+
+        if (!memory_a20_enabled())
+            copy_text(output_line_3, "A20 OFF - USING LOW MEMORY ONLY");
+    }
+    else if (command_equal(command, "disk"))
+    {
+        int status = matrixfs_disk_status();
+        char number[12];
+
+        if (ata_present())
+        {
+            copy_text(line, "DISK: ");
+            number_to_text(number, ata_sector_count() / 2048);
+            append_text(line, number, sizeof(line));
+            append_text(line, " MB ATA", sizeof(line));
+            copy_text(output_line_1, line);
+        }
+        else
+        {
+            copy_text(output_line_1, "DISK: NONE FOUND");
+        }
+
+        copy_text(output_line_2,
+                  status == 1  ? "FILES ARE SAVED TO DISK" :
+                  status == -1 ? "DISK ERROR - SAVING FAILED" :
+                                 "FILES ARE IN MEMORY ONLY");
+    }
+    else if (command_equal(command, "time"))
     {
         clock_minute = -1;
         update_clock();
         copy_text(output_line_1, "TIME:");
         copy_text(output_line_2, clock_text);
     }
-    else if (command_equal(
-                 terminal_input,
-                 "uptime"))
+    else if (command_equal(command, "uptime"))
     {
-        unsigned int seconds = timer_ticks() / TIMER_HZ;
-        char text[32];
-        char digits_buf[12];
-        int n = 0;
-        int k = 0;
+        char number[12];
 
-        do
-        {
-            digits_buf[n++] = (char)('0' + seconds % 10);
-            seconds /= 10;
-        } while (seconds && n < 11);
-
-        while (n)
-            text[k++] = digits_buf[--n];
-
-        copy_text(text + k, " SECONDS");
+        number_to_text(number, timer_ticks() / TIMER_HZ);
+        copy_text(line, number);
+        append_text(line, " SECONDS", sizeof(line));
         copy_text(output_line_1, "UPTIME:");
-        copy_text(output_line_2, text);
+        copy_text(output_line_2, line);
     }
-    else if (command_equal(
-                 terminal_input,
-                 "clear"))
+    else if (command_equal(command, "clear"))
     {
         clear_output();
     }
-    else if (command_equal(
-                 terminal_input,
-                 "exit"))
+    else if (command_equal(command, "exit"))
     {
         terminal_open = 0;
     }
-    else if (terminal_length > 0)
+    else
     {
-        copy_text(
-            output_line_1,
-            "UNKNOWN COMMAND"
-        );
-
-        copy_text(
-            output_line_2,
-            "TYPE HELP"
-        );
+        copy_text(output_line_1, "UNKNOWN COMMAND");
+        copy_text(output_line_2, "TYPE HELP");
     }
 }
 
@@ -918,12 +1130,15 @@ static void draw_terminal_window(void)
         GREEN
     );
 
-    draw_text(
-        x + 12,
-        y + 39,
-        "TYPE HELP FOR COMMANDS",
-        WHITE
-    );
+    if (string_equal(terminal_dir, "/"))
+    {
+        draw_text(x + 12, y + 39, "TYPE HELP FOR COMMANDS", WHITE);
+    }
+    else
+    {
+        draw_text(x + 12, y + 39, "FOLDER:", WHITE);
+        draw_text(x + 60, y + 39, terminal_dir, LIGHT_BLUE);
+    }
 
     if (output_line_1[0])
     {
@@ -963,16 +1178,21 @@ static void draw_terminal_window(void)
         GREEN
     );
 
+    /* Long lines scroll: show only the last characters typed. */
+    int first_visible = terminal_length > TERMINAL_VISIBLE_INPUT
+                            ? terminal_length - TERMINAL_VISIBLE_INPUT
+                            : 0;
+
     draw_text(
         x + 90,
         y + 102,
-        terminal_input,
+        terminal_input + first_visible,
         WHITE
     );
 
     /* Text cursor. */
     graphics_rectangle(
-        x + 90 + terminal_length * 6,
+        x + 90 + (terminal_length - first_visible) * 6,
         y + 101,
         5,
         8,
@@ -1839,7 +2059,9 @@ void kernel_main(void)
     timer_init();
     keyboard_init();
     mouse_init();
-    matrixfs_init();
+    memory_init();          /* before anything calls kmalloc */
+    ata_init();
+    matrixfs_init();        /* loads saved files from disk */
 
     __asm__ volatile ("sti");
 

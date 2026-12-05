@@ -9,7 +9,9 @@
 ;   3. Loads the kernel to physical 0x10000, one sector at a time,
 ;      moving ES forward each sector so it never wraps a 64K segment
 ;      and never overwrites this boot sector at 0x7C00.
-;   4. Switches to VGA mode 13h, enters 32-bit protected mode and
+;   4. Turns on the A20 line (so memory above 1MB works) and asks the
+;      BIOS for the memory map, which it leaves at BOOT_INFO.
+;   5. Switches to VGA mode 13h, enters 32-bit protected mode and
 ;      jumps to the kernel.
 
 BITS 16
@@ -18,6 +20,8 @@ ORG 0x7C00
 KERNEL_SEGMENT  equ 0x1000              ; 0x1000:0000 = physical 0x10000
 KERNEL_ADDRESS  equ 0x10000
 STACK_TOP       equ 0x90000
+BOOT_INFO       equ 0x8000                ; memory map for the kernel (see memory.c)
+E820_MAX        equ 32
 
 %ifndef KERNEL_SECTORS
     %error "KERNEL_SECTORS not defined - build with the Makefile"
@@ -99,6 +103,52 @@ start:
     xor ax, ax
     mov ds, ax                          ; ah=08h may change ES (and DS on
     mov es, ax                          ; some buggy BIOSes) - restore them
+
+    ; ========================================
+    ; Enable A20 so memory above 1MB is usable
+    ; (BIOS call first, then the "fast A20" port)
+    ; ========================================
+
+    mov ax, 0x2401
+    int 0x15
+
+    in al, 0x92
+    test al, 2
+    jnz .a20_done
+    or al, 2
+    and al, 0xFE                        ; bit 0 would reset the PC
+    out 0x92, al
+.a20_done:
+
+    ; ========================================
+    ; BIOS memory map (INT 15h, E820)
+    ;   BOOT_INFO + 0 : number of entries (word)
+    ;   BOOT_INFO + 4 : entries, 24 bytes each
+    ;                   (base qword, length qword, type dword, attr dword)
+    ; ========================================
+
+    xor ax, ax
+    mov es, ax
+    mov [BOOT_INFO], ax
+    mov di, BOOT_INFO + 4
+    xor ebx, ebx
+
+.e820_next:
+    mov eax, 0xE820
+    mov edx, 0x534D4150                 ; 'SMAP'
+    mov ecx, 24
+    mov dword [di + 20], 1              ; default attr if BIOS returns 20 bytes
+    int 0x15
+    jc .e820_done
+    cmp eax, 0x534D4150
+    jne .e820_done
+    add di, 24
+    inc word [BOOT_INFO]
+    cmp word [BOOT_INFO], E820_MAX
+    jae .e820_done
+    test ebx, ebx
+    jnz .e820_next
+.e820_done:
 
     ; ========================================
     ; Load the kernel
