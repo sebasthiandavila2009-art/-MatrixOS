@@ -1,5 +1,5 @@
 // MatrixOS Kernel
-// Version 4.5 - Internet (e1000, TCP/IP, HTTP) and real text editing
+// Version 4.6 - HTTPS (TLS 1.3), internet, real text editing
 //
 // kernel_main() sets up the hardware and services in order, then runs
 // the boot splash, the login screen and the desktop. The pieces live in:

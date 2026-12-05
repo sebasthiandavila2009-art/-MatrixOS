@@ -12,12 +12,13 @@
  *   DNS        turning "example.com" into an IP address
  *   TCP        reliable connections (client side): sequence numbers,
  *              acknowledgements, resending what's lost
- *   HTTP       fetching web pages (http:// only - https needs encryption)
+ *   TLS 1.3    encryption for https:// (tls.c, crypto.c)
+ *   HTTP       fetching web pages, plain or secure
  *
  * Everything runs from net_poll(), called whenever MatrixOS waits for
  * something, so the system never stops while waiting for the network.
  */
-#include "../include/matrixos.h"
+#include "../include/tls.h"
 
 /* ---------- byte order and checksums ---------- */
 
@@ -100,6 +101,42 @@ static int ready = 0;
 static const unsigned char broadcast_mac[6] = { 255, 255, 255, 255, 255, 255 };
 
 static unsigned int now(void) { return timer_ticks(); }
+
+/* Random bytes for encryption keys: SHA-256 over a counter, the CPU's
+   cycle counter, the time, and whatever came before. */
+void tls_random(unsigned char *out, int length)
+{
+    static unsigned char pool[32];
+    static unsigned int counter = 0;
+
+    while (length > 0)
+    {
+        struct sha256_context ctx;
+        unsigned int lo, hi, mix[4];
+
+        __asm__ volatile ("rdtsc" : "=a"(lo), "=d"(hi));
+        mix[0] = lo;
+        mix[1] = hi;
+        mix[2] = timer_ticks();
+        mix[3] = ++counter;
+
+        sha256_init(&ctx);
+        sha256_update(&ctx, pool, 32);
+        sha256_update(&ctx, mix, sizeof(mix));
+        sha256_final(&ctx, pool);
+
+        sha256_init(&ctx);
+        sha256_update(&ctx, pool, 32);
+        sha256_update(&ctx, "out", 3);
+        unsigned char block[32];
+        sha256_final(&ctx, block);
+
+        int n = length < 32 ? length : 32;
+        copy(out, block, n);
+        out += n;
+        length -= n;
+    }
+}
 
 static unsigned int random_state = 0x1234567;
 static unsigned int net_random(void)
@@ -757,7 +794,7 @@ struct tcp
     unsigned int remote_ip;
     unsigned short local_port, remote_port;
     unsigned int iss, snd_una, snd_nxt, rcv_nxt;
-    const char *out;                /* what we send (the request) */
+    unsigned char out[8192];        /* what we send (request, TLS handshake) */
     int out_length;
     unsigned char *in;              /* what we receive */
     int in_length, in_capacity, in_limit;
@@ -810,6 +847,7 @@ static void tcp_segment(struct tcp *c, int flags, unsigned int seq, const void *
 }
 
 /* Send what hasn't been acknowledged yet (the whole request). */
+/* Send what hasn't been acknowledged yet (everything from snd_una). */
 static void tcp_send_data(struct tcp *c)
 {
     int sent = (int)(c->snd_una - (c->iss + 1));
@@ -829,7 +867,33 @@ static void tcp_send_data(struct tcp *c)
         c->snd_nxt = end;
 }
 
-static int tcp_connect(unsigned int ip, unsigned short port, const char *out, int out_length, int limit)
+/* Queue more to send; it goes out now if we're connected. */
+static void tcp_write(struct tcp *c, const void *data, int length)
+{
+    int from = c->out_length;
+
+    if (from + length > (int)sizeof(c->out))
+        length = (int)sizeof(c->out) - from;
+
+    copy(c->out + from, data, length);
+    c->out_length += length;
+
+    if (c->state != TCP_ESTABLISHED)
+        return;                         /* sent when the connection opens */
+
+    for (int sent = from; sent < c->out_length;)
+    {
+        int n = c->out_length - sent;
+        if (n > 1400)
+            n = 1400;
+        tcp_segment(c, TCP_ACK | TCP_PSH, c->iss + 1 + sent, c->out + sent, n);
+        sent += n;
+    }
+
+    c->snd_nxt = c->iss + 1 + c->out_length;
+}
+
+static int tcp_connect(unsigned int ip, unsigned short port, int limit)
 {
     struct tcp *c = &conn;
 
@@ -849,8 +913,7 @@ static int tcp_connect(unsigned int ip, unsigned short port, const char *out, in
     c->snd_una = c->iss;
     c->snd_nxt = c->iss + 1;
     c->rcv_nxt = 0;
-    c->out = out;
-    c->out_length = out_length;
+    c->out_length = 0;
     c->in_length = 0;
     c->in_limit = limit;
     c->retries = 0;
@@ -1007,7 +1070,8 @@ static struct
     char path[200];
     int port;
     unsigned int ip;
-    char request[512];
+    char request[768];
+    int secure;                         /* https:// */
     int redirects;
     unsigned int started;
     /* results */
@@ -1021,6 +1085,47 @@ static struct
 } fetch;
 
 static int fetch_counter = 0;
+
+/* https: the encryption layer between TCP and HTTP. */
+static struct tls tls;
+static unsigned char *tls_rec, *tls_hs;
+static unsigned char *plain;            /* decrypted response */
+static int plain_length, plain_capacity, tls_consumed, request_sent;
+
+static void tls_send_cb(void *ctx, const unsigned char *data, int length)
+{
+    (void)ctx;
+    tcp_write(&conn, data, length);
+}
+
+static void tls_deliver_cb(void *ctx, const unsigned char *data, int length)
+{
+    (void)ctx;
+
+    if (plain_length + length > plain_capacity && plain_capacity < FETCH_LIMIT)
+    {
+        int cap = plain_capacity ? plain_capacity * 2 : 64 * 1024;
+        while (cap < plain_length + length)
+            cap *= 2;
+        if (cap > FETCH_LIMIT)
+            cap = FETCH_LIMIT;
+
+        unsigned char *bigger = kmalloc(cap);
+        if (bigger)
+        {
+            copy(bigger, plain, plain_length);
+            kfree(plain);
+            plain = bigger;
+            plain_capacity = cap;
+        }
+    }
+
+    if (plain_length + length > plain_capacity)
+        length = plain_capacity - plain_length;
+
+    copy(plain + plain_length, data, length);
+    plain_length += length;
+}
 
 static void fetch_fail(const char *why)
 {
@@ -1043,13 +1148,14 @@ static int parse_url(const char *url)
 {
     const char *p = url;
 
+    fetch.secure = 0;
+
     if (starts_nocase(p, "https://"))
     {
-        fetch_fail("This site needs a secure connection (https), which MatrixOS can't do yet.");
-        return 0;
+        fetch.secure = 1;
+        p += 8;
     }
-
-    if (starts_nocase(p, "http://"))
+    else if (starts_nocase(p, "http://"))
         p += 7;
 
     int n = 0;
@@ -1057,7 +1163,7 @@ static int parse_url(const char *url)
         fetch.host[n++] = *p++;
     fetch.host[n] = 0;
 
-    fetch.port = 80;
+    fetch.port = fetch.secure ? 443 : 80;
     if (*p == ':')
     {
         p++;
@@ -1087,10 +1193,12 @@ static void fetch_connect(void)
     char *r = fetch.request;
 
     r[0] = 0;
+    /* "Lynx" tells sites we're a text browser, so they send simple pages
+       (Google, for one, then sends its basic HTML version). */
     const char *parts[] = {
-        "GET ", fetch.path, " HTTP/1.0\r\nHost: ", fetch.host,
-        "\r\nUser-Agent: MatrixOS/1.5 (Web)\r\nAccept: text/html, text/plain, */*\r\n"
-        "Accept-Encoding: identity\r\nConnection: close\r\n\r\n",
+        "GET ", fetch.path, " HTTP/1.1\r\nHost: ", fetch.host,
+        "\r\nUser-Agent: Lynx/2.9.0 MatrixOS/1.6\r\nAccept: text/html, text/plain, */*\r\n"
+        "Accept-Language: en\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
     };
 
     for (unsigned int i = 0; i < sizeof(parts) / sizeof(parts[0]); i++)
@@ -1099,11 +1207,37 @@ static void fetch_connect(void)
         scopy(r + n, parts[i], (int)sizeof(fetch.request) - n);
     }
 
-    if (!tcp_connect(fetch.ip, (unsigned short)fetch.port, r, slen(r), FETCH_LIMIT))
+    if (!tcp_connect(fetch.ip, (unsigned short)fetch.port, FETCH_LIMIT))
     {
         fetch_fail("Not enough memory.");
         return;
     }
+
+    plain_length = 0;
+    tls_consumed = 0;
+    request_sent = 0;
+
+    if (fetch.secure)
+    {
+        if (!tls_rec)
+        {
+            tls_rec = kmalloc(TLS_RECORD_BUF);
+            tls_hs = kmalloc(TLS_HS_BUF);
+        }
+
+        if (!tls_rec || !tls_hs)
+        {
+            fetch_fail("Not enough memory.");
+            return;
+        }
+
+        tls.send = tls_send_cb;
+        tls.deliver = tls_deliver_cb;
+        tls.ctx = 0;
+        tls_start(&tls, fetch.host, tls_rec, tls_hs);       /* queues the ClientHello */
+    }
+    else
+        tcp_write(&conn, r, slen(r));
 
     fetch.state = F_CONNECTING;
 }
@@ -1196,8 +1330,11 @@ static int unchunk(unsigned char *b, int length)
 static void fetch_finish(void)
 {
     struct tcp *c = &conn;
-    unsigned char *r = c->in;
-    int length = c->in_length;
+    unsigned char *r = fetch.secure ? plain : c->in;
+    int length = fetch.secure ? plain_length : c->in_length;
+
+    if (!r)
+        length = 0;
     int head_end = -1;
 
     for (int i = 0; i + 3 < length; i++)
@@ -1234,9 +1371,10 @@ static void fetch_finish(void)
 
         if (fetch.location[0] == '/')
         {
-            scopy(next, "http://", sizeof(next));
-            scopy(next + 7, fetch.host, (int)sizeof(next) - 7);
+            scopy(next, fetch.secure ? "https://" : "http://", sizeof(next));
             int n = slen(next);
+            scopy(next + n, fetch.host, (int)sizeof(next) - n);
+            n = slen(next);
             scopy(next + n, fetch.location, (int)sizeof(next) - n);
         }
         else
@@ -1315,7 +1453,45 @@ static void fetch_step(void)
         break;
 
     case F_CONNECTING:
-        if (conn.state == TCP_DONE)
+        if (fetch.secure)
+        {
+            /* Feed what arrived to TLS; send the request once it's ready. */
+            if (conn.in_length > tls_consumed)
+            {
+                tls_receive(&tls, conn.in + tls_consumed, conn.in_length - tls_consumed);
+                tls_consumed = conn.in_length;
+            }
+
+            if (tls.state == TLS_CONNECTED && !request_sent)
+            {
+                tls_write(&tls, (const unsigned char *)fetch.request, slen(fetch.request));
+                request_sent = 1;
+            }
+
+            if (tls.state == TLS_FAILED)
+            {
+                fetch_fail(tls.error);
+                conn.state = TCP_CLOSED;
+                break;
+            }
+
+            if ((tls.state == TLS_CLOSED || conn.state == TCP_DONE) && request_sent)
+            {
+                fetch_finish();
+                break;
+            }
+
+            if (conn.state == TCP_DONE)
+            {
+                fetch_fail("The site closed the secure connection.");
+                break;
+            }
+        }
+
+        if (fetch.state != F_CONNECTING)
+            break;
+
+        if (!fetch.secure && conn.state == TCP_DONE)
             fetch_finish();
         else if (conn.state == TCP_FAILED)
             fetch_fail(conn.rcv_nxt ? "The connection broke." : "The site refused the connection.");
@@ -1373,7 +1549,7 @@ int net_fetch_result(int id, struct app_fetch_info *info, char *buf, int max)
 
     info->state = fetch.state == F_DONE ? FETCH_DONE : fetch.state == F_ERROR ? FETCH_FAILED : FETCH_LOADING;
     info->status = fetch.status;
-    info->length = fetch.state == F_DONE ? fetch.body_length : conn.in_length;
+    info->length = fetch.state == F_DONE ? fetch.body_length : fetch.secure ? plain_length : conn.in_length;
     scopy(info->url, fetch.url, sizeof(info->url));
     scopy(info->error, fetch.error, sizeof(info->error));
     scopy(info->type, fetch.type, sizeof(info->type));
