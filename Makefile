@@ -21,11 +21,11 @@ BUILD = build
 IMAGE = $(BUILD)/matrixos.img
 
 C_SOURCES = kernel/kernel.c kernel/matrixfs.c kernel/lib.c \
-            kernel/idt.c kernel/timer.c kernel/rtc.c \
-            drivers/keyboard.c drivers/mouse.c drivers/graphics.c
+            kernel/idt.c kernel/timer.c kernel/rtc.c kernel/memory.c \
+            drivers/keyboard.c drivers/mouse.c drivers/graphics.c drivers/ata.c
 C_OBJECTS = $(patsubst %.c,$(BUILD)/%.o,$(C_SOURCES))
 
-.PHONY: all run clean
+.PHONY: all run clean reset-disk
 
 all: $(IMAGE)
 
@@ -62,14 +62,27 @@ $(BUILD)/kernel.bin: $(BUILD)/kernel.elf
 # C files depend on the shared headers.
 $(C_OBJECTS): include/matrixos.h include/logo.h
 
+# The image is an 8MB hard disk:
+#   sector 0        boot sector
+#   sectors 1-1000  kernel
+#   sector 1024+    MatrixFS (your saved files)
+#
+# Rebuilding only rewrites the boot sector and kernel, so files you
+# saved in MatrixOS survive a rebuild. "make reset-disk" wipes them.
+DISK_SECTORS = 16384
+
 $(IMAGE): $(BUILD)/boot.bin $(BUILD)/kernel.bin
-	dd if=/dev/zero of=$(IMAGE) bs=512 count=2880 status=none
+	@test -f $(IMAGE) || dd if=/dev/zero of=$(IMAGE) bs=512 count=$(DISK_SECTORS) status=none
 	dd if=$(BUILD)/boot.bin of=$(IMAGE) conv=notrunc status=none
 	dd if=$(BUILD)/kernel.bin of=$(IMAGE) bs=512 seek=1 conv=notrunc status=none
 	@echo "Built $(IMAGE)"
 
 run: $(IMAGE)
-	$(QEMU) -drive file=$(IMAGE),format=raw,if=floppy -boot a -rtc base=localtime
+	$(QEMU) -drive file=$(IMAGE),format=raw -rtc base=localtime
+
+reset-disk:
+	rm -f $(IMAGE)
+	$(MAKE) $(IMAGE)
 
 clean:
 	rm -rf $(BUILD)

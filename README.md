@@ -20,7 +20,7 @@ The initial development focuses on building the core operating system:
 
 ## Development Status
 
-**Version:** 0.9 (kernel 3.0)
+**Version:** 0.10 (kernel 3.1)
 **Status:** Early Development — boots through splash and login to the MatrixBook desktop
 
 What works today:
@@ -31,19 +31,32 @@ What works today:
 - Interrupts: IDT, remapped PIC, 100 Hz timer, crash screen for CPU exceptions
 - Live clock from the CMOS real-time clock
 - PS/2 mouse and keyboard (interrupt driven, Shift / Caps Lock)
-- Desktop with Terminal (`help`, `about`, `ls`, `time`, `uptime`, `clear`, `exit`) and Files app
-- MatrixFS in-memory filesystem: new file, new folder, rename, delete, open
+- Memory manager: reads the BIOS memory map, enables A20, `kmalloc`/`kfree` heap from 1MB
+- ATA hard-disk driver (PIO); MatrixFS is saved to disk, so files survive a restart
+- Desktop with Terminal and Files app
+
+Terminal commands: `help`, `about`, `ls`, `cd NAME` / `cd ..`, `cat NAME`,
+`touch NAME`, `mkdir NAME`, `rm NAME`, `write NAME TEXT`, `mem`, `disk`,
+`time`, `uptime`, `clear`, `exit`
 
 ## Building
 
 You need `nasm`, `clang`, `ld.lld` and `make` (on Windows, use WSL):
 
 ```sh
-make          # builds build/matrixos.img
-make run      # boots it in QEMU (qemu-system-i386)
+make            # builds build/matrixos.img (an 8MB hard-disk image)
+make run        # boots it in QEMU (qemu-system-i386)
+make reset-disk # wipes your saved MatrixOS files and rebuilds the image
 ```
 
-To boot without make: `qemu-system-i386 -drive file=build/matrixos.img,format=raw,if=floppy -rtc base=localtime`
+Rebuilding keeps the files you saved inside MatrixOS; `make clean` deletes
+the whole `build/` folder, image included.
+
+To boot without make (in PowerShell keep the quotes):
+
+```
+qemu-system-i386 -drive "file=build/matrixos.img,format=raw" -rtc base=localtime
+```
 
 (`-rtc base=localtime` makes the clock show your local time instead of UTC.)
 
@@ -56,10 +69,22 @@ Replace `assets/logo.png` (transparent background works best), then run
 
 | Address   | What                                   |
 |-----------|----------------------------------------|
+| `0x8000`  | BIOS memory map from the bootloader    |
 | `0x7C00`  | Boot sector                            |
 | `0x10000` | Kernel (`kernel.bin`, linked by `linker.ld`) |
 | `0x90000` | Top of kernel stack                    |
 | `0xA0000` | VGA framebuffer                        |
+| `0x100000`| Kernel heap (`kmalloc`) up to end of RAM |
+
+## Disk layout
+
+| Sector    | What                                   |
+|-----------|----------------------------------------|
+| 0         | Boot sector                            |
+| 1 - 1000  | Kernel                                 |
+| 1024      | MatrixFS superblock ("MXFS")           |
+| 1025-1040 | File table (64 entries)                |
+| 1041+     | File contents, 4KB slot per entry      |
 
 ## Project Structure
 
@@ -74,10 +99,11 @@ MatrixOS/
 ├── kernel/idt.c         IDT, PIC, interrupt dispatch
 ├── kernel/timer.c       PIT timer (100 Hz)
 ├── kernel/rtc.c         CMOS real-time clock
+├── kernel/memory.c      Memory map, A20, kmalloc/kfree heap
 ├── kernel/kernel.c      Splash, login, desktop, windows, terminal
-├── kernel/matrixfs.c    In-memory filesystem
+├── kernel/matrixfs.c    Filesystem, saved to disk
 ├── kernel/lib.c         memset/memcpy for the compiler
-├── drivers/             Graphics (double buffer, cursor), keyboard, mouse
+├── drivers/             Graphics, keyboard, mouse, ATA disk
 ├── tools/make_logo.py   Converts the logo for the 256-colour screen
 ├── linker.ld            Kernel memory layout
 └── Makefile

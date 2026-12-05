@@ -76,6 +76,24 @@ void timer_sleep(unsigned int ticks);
 
 void rtc_read(int *hour, int *minute, int *second);
 
+/* ---------- memory (memory.c) ---------- */
+
+void memory_init(void);
+void *kmalloc(unsigned int size);
+void *kzalloc(unsigned int size);
+void kfree(void *pointer);
+unsigned int memory_total_kb(void);
+void memory_heap_stats(unsigned int *used, unsigned int *free_bytes);
+int memory_a20_enabled(void);
+
+/* ---------- disk (drivers/ata.c) ---------- */
+
+int ata_init(void);
+int ata_present(void);
+unsigned int ata_sector_count(void);
+int ata_read(unsigned int lba, unsigned int count, void *buffer);
+int ata_write(unsigned int lba, unsigned int count, const void *buffer);
+
 /* ---------- graphics (drivers/graphics.c) ---------- */
 
 void graphics_init(void);
@@ -103,6 +121,7 @@ void matrixfs_init(void);
 int matrixfs_list(const char *parent, int *results, int max_results);
 int matrixfs_is_directory(int index);
 const char *matrixfs_name(int index);
+const char *matrixfs_parent(int index);
 const char *matrixfs_read(int index);
 int matrixfs_find(const char *parent, const char *name);
 int matrixfs_create_file(const char *parent, const char *name, const char *data);
@@ -111,6 +130,7 @@ int matrixfs_delete(int index);
 int matrixfs_rename(int index, const char *new_name);
 int matrixfs_write(int index, const char *data);
 int matrixfs_size(int index);
+int matrixfs_disk_status(void);
 
 /* ---------- kernel.c ---------- */
 
