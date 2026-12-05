@@ -14,6 +14,9 @@
  * Apps (and the system) hand over a list of notes per voice; the timer
  * steps through them 100 times a second, so playback keeps going while
  * the app waits for events.
+ *
+ * The Sound Blaster only runs while something is playing: it's started
+ * when a sound begins and paused again after a second of silence.
  */
 #include "../include/matrixos.h"
 
@@ -38,6 +41,22 @@ static unsigned char dma_buffer[HALF * 2] __attribute__((aligned(4096)));
 static int next_half = 0;
 
 static int sb16 = 0;
+
+/* Turn interrupts off, and later back to how they were. */
+static unsigned int irq_off(void)
+{
+    unsigned int flags;
+    __asm__ volatile ("pushfl; popl %0; cli" : "=r"(flags) : : "memory");
+    return flags;
+}
+
+static void irq_restore(unsigned int flags)
+{
+    if (flags & 0x200)
+        __asm__ volatile ("sti" : : : "memory");
+}
+static volatile int sb_running = 0;     /* DMA + interrupts going */
+static volatile int quiet_ticks = 0;
 
 /* ---------- PC speaker (PIT channel 2) ---------- */
 
@@ -141,15 +160,31 @@ static void render(unsigned char *out, int count)
     }
 }
 
+static int dsp_write(unsigned char value);
+
 static void sb_irq(void)
 {
     inb(SB_STATUS);                                     /* acknowledge */
+
+    if (!sb_running)
+        return;
+
+    /* A second of silence: pause the card until the next sound. */
+    if (quiet_ticks > TIMER_HZ)
+    {
+        dsp_write(0xD0);                                /* pause 8-bit DMA */
+        dsp_write(0xDA);                                /* and leave auto mode */
+        sb_running = 0;
+        return;
+    }
+
     render(dma_buffer + next_half * HALF, HALF);
     next_half ^= 1;
 }
 
 static int dsp_write(unsigned char value)
 {
+    /* The card says when it's ready for the next byte (bit 7 clear). */
     for (int i = 0; i < 100000; i++)
     {
         if (!(inb(SB_WRITE) & 0x80))
@@ -176,20 +211,20 @@ static int sb_detect(void)
     return 0;
 }
 
+/* Start the card playing (called when a sound begins, never from an interrupt). */
 static void sb_start(void)
 {
     unsigned int address = (unsigned int)dma_buffer;
     unsigned int length = HALF * 2;
 
-    for (int i = 0; i < HALF * 2; i++)
-        dma_buffer[i] = 128;
+    if (sb_running)
+        return;
 
-    /* IRQ 5 (QEMU's default too). */
-    outb(SB_MIXER_ADDR, 0x80);
-    outb(SB_MIXER_DATA, 0x02);
+    unsigned int flags = irq_off();
 
-    irq_install_handler(SB_IRQ, sb_irq);
-    irq_unmask(SB_IRQ);
+    quiet_ticks = 0;
+    next_half = 0;
+    render(dma_buffer, HALF * 2);                       /* the first sound, both halves */
 
     /* DMA channel 1: auto-repeat, memory -> card. */
     outb(0x0A, 0x04 | SB_DMA);                          /* mask */
@@ -210,6 +245,9 @@ static void sb_start(void)
     dsp_write(0x00);                                    /* mono, unsigned */
     dsp_write((HALF - 1) & 0xFF);                       /* IRQ every half */
     dsp_write(((HALF - 1) >> 8) & 0xFF);
+
+    sb_running = 1;
+    irq_restore(flags);
 }
 
 
@@ -230,7 +268,13 @@ void sound_init(void)
     sb16 = sb_detect();
 
     if (sb16)
-        sb_start();
+    {
+        /* IRQ 5 (QEMU's default too). The card stays quiet until a sound plays. */
+        outb(SB_MIXER_ADDR, 0x80);
+        outb(SB_MIXER_DATA, 0x02);
+        irq_install_handler(SB_IRQ, sb_irq);
+        irq_unmask(SB_IRQ);
+    }
 }
 
 const char *sound_device(void)
@@ -248,7 +292,7 @@ int sound_play(int voice, const struct app_note *notes, int count, int owner)
 
     struct voice *s = &voices[voice];
 
-    __asm__ volatile ("cli");
+    unsigned int flags = irq_off();
     for (int i = 0; i < count; i++)
         s->notes[i] = notes[i];
     s->count = count;
@@ -257,10 +301,13 @@ int sound_play(int voice, const struct app_note *notes, int count, int owner)
     s->owner = owner;
     s->gate = 0;
     s->hz = 0;
-    __asm__ volatile ("sti");
+    irq_restore(flags);
 
     if (!count && !sb16)
         speaker(0);
+
+    if (count && sb16)
+        sb_start();
 
     return 1;
 }
@@ -328,6 +375,13 @@ void sound_tick(void)
         if (s->gate && s->hz > loudest)
             loudest = s->hz;
     }
+
+    /* Count silence, so the Sound Blaster can pause. */
+    int busy = 0;
+    for (int v = 0; v < SOUND_VOICES; v++)
+        if (voices[v].count || voices[v].level > 0)
+            busy = 1;
+    quiet_ticks = busy ? 0 : quiet_ticks + 1;
 
     /* The PC speaker can only play one note: the highest (the melody). */
     if (!sb16)
