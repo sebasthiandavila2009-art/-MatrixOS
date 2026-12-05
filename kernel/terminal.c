@@ -371,6 +371,7 @@ static void run_command(void)
         print("Files:    ls [FOLDER]   cd FOLDER | ..   cat FILE   touch FILE", C_TEXT);
         print("          mkdir FOLDER   rm NAME   write FILE TEXT", C_TEXT);
         print("System:   mem   disk   date   uptime   whoami   wallpaper [NAME]", C_TEXT);
+        print("Apps:     apps   run NAME", C_TEXT);
         print("Other:    about   clear   logout   exit", C_TEXT);
     }
     else if (str_eq_nocase(command, "about"))
@@ -453,6 +454,33 @@ static void run_command(void)
     }
     else if (str_eq_nocase(command, "whoami")) print(account_username(), C_TEXT);
     else if (str_eq_nocase(command, "wallpaper")) cmd_wallpaper(name);
+    else if (str_eq_nocase(command, "apps"))
+    {
+        if (app_count() == 0)
+            print("No apps installed.", C_DIM);
+
+        for (int i = 0; i < app_count(); i++)
+            say(proc_for_app(i) >= 0 ? "* " : "  ", app_name(i),
+                proc_for_app(i) >= 0 ? C_OK : C_TEXT);
+
+        print("Use: run NAME   (* = running)", C_DIM);
+    }
+    else if (str_eq_nocase(command, "run"))
+    {
+        int found = -1;
+
+        for (int i = 0; i < app_count(); i++)
+            if (str_eq_nocase(app_name(i), name))
+                found = i;
+
+        if (found < 0)
+            say("run: no app called ", name, C_ERR);
+        else
+        {
+            launch_item(100 + found);
+            say("Starting ", app_name(found), C_OK);
+        }
+    }
     else if (str_eq_nocase(command, "clear")) line_count = 0;
     else if (str_eq_nocase(command, "logout")) desktop_logout();
     else if (str_eq_nocase(command, "exit")) window_close(APP_TERMINAL);

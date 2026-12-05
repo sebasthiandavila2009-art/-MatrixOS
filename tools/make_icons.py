@@ -156,6 +156,29 @@ def icon_settings(size):
     return finish(base, size)
 
 
+def calculator_shape(S):
+    """Calculator: light body, dark display, keys with an orange column."""
+    img = Image.new('RGBA', (S, S), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    x0, y0, x1, y1 = S * 0.18, S * 0.06, S * 0.82, S * 0.94
+    body = vertical_gradient((S, S), (246, 248, 252, 255), (200, 208, 222, 255))
+    m = Image.new('L', (S, S), 0)
+    ImageDraw.Draw(m).rounded_rectangle((x0, y0, x1, y1), S * 0.10, fill=255)
+    img.paste(body, (0, 0), m)
+    d = ImageDraw.Draw(img)
+    d.rounded_rectangle((x0 + S * 0.07, y0 + S * 0.07, x1 - S * 0.07, y0 + S * 0.26),
+                        S * 0.04, fill=(28, 36, 52, 255))
+    d.rectangle((x1 - S * 0.30, y0 + S * 0.15, x1 - S * 0.11, y0 + S * 0.19), fill=(120, 230, 160, 255))
+    kw = (x1 - x0 - S * 0.14 - 2 * S * 0.04) / 3
+    for r in range(3):
+        for c in range(3):
+            kx = x0 + S * 0.07 + c * (kw + S * 0.04)
+            ky = y0 + S * 0.34 + r * (S * 0.15)
+            col = (255, 149, 0, 255) if c == 2 else (96, 106, 126, 255)
+            d.rounded_rectangle((kx, ky, kx + kw, ky + S * 0.11), S * 0.03, fill=col)
+    return img
+
+
 def plain(shape_fn, size):
     return finish(shape_fn(size * SS), size)
 
@@ -263,10 +286,12 @@ def main():
     for name, width in LOGO_SIZES:
         lines += emit_rgba(name, logo_gray_alpha(width))
 
-    lines += emit_rgba('icon_hub', icon_hub(52))
-    lines += emit_rgba('icon_files', icon_files(52))
-    lines += emit_rgba('icon_terminal', icon_terminal(52))
-    lines += emit_rgba('icon_settings', icon_settings(52))
+    # App tiles are drawn by the kernel (the tile changes with the
+    # Blue / Dark / Light mode); these are the pictures that go on top.
+    lines += emit_rgba('art_folder', plain(folder_shape, 38))
+    lines += emit_rgba('art_calculator', plain(calculator_shape, 38))
+    lines += emit_rgba('art_calculator_small', plain(calculator_shape, 22))
+    lines += emit_rgba('logo_tile', logo_gray_alpha(32))
     lines += emit_rgba('icon_folder', plain(folder_shape, 56))
     lines += emit_rgba('icon_folder_small', plain(folder_shape, 22))
     lines += emit_rgba('icon_file_small', plain(file_shape, 22))
@@ -275,7 +300,8 @@ def main():
                            ('glyph_terminal', g_terminal, 22), ('glyph_gear', g_gear, 22),
                            ('glyph_power', g_power, 22), ('glyph_search', g_search, 16),
                            ('glyph_left', g_chevron_left, 14), ('glyph_right', g_chevron_right, 14),
-                           ('glyph_close', g_close, 10), ('glyph_check', g_check, 14)]:
+                           ('glyph_close', g_close, 10), ('glyph_check', g_check, 14),
+                           ('glyph_gear_big', g_gear, 34)]:
         lines += emit_alpha(name, glyph(fn, size))
 
     open('kernel/icons.c', 'w').write('\n'.join(lines) + '\n')
@@ -283,7 +309,7 @@ def main():
     # preview sheet for checking by eye
     prev = Image.new('RGBA', (560, 90), (10, 16, 34, 255))
     x = 10
-    for img in (icon_hub(52), icon_files(52), icon_terminal(52), icon_settings(52),
+    for img in (icon_hub(52), icon_files(52), plain(calculator_shape, 52), icon_settings(52),
                 plain(folder_shape, 56), logo_gray_alpha(60)):
         prev.alpha_composite(img, (x, 15))
         x += 75

@@ -1,0 +1,627 @@
+/*
+ * MatrixOS apps (processes) and system calls
+ *
+ * Apps are separate programs stored on the disk in "app slots". Each
+ * one runs in ring 3 (the CPU's user mode) inside its own 4MB of
+ * memory, mapped at APP_BASE only while that app runs (see cpu.c), so
+ * it can't read or damage the kernel or other apps.
+ *
+ * Apps are event driven: an app runs until it asks for its next event
+ * (SYS_WAIT_EVENT). Then the kernel saves where it was and goes back to
+ * the desktop; when something happens in the app's window, the kernel
+ * hands the app the event and lets it run again.
+ *
+ * If an app crashes (CPU exception) or runs for too long without
+ * waiting, only that app is closed and a message says why.
+ */
+#include "../include/matrixos.h"
+
+#define APP_SLOT_SECTOR  1600       /* app slots on the disk          */
+#define APP_SLOT_SECTORS 64         /* 32KB per app                   */
+#define APP_SLOTS        6
+#define QUEUE_SIZE       32
+#define MAX_RUN_TICKS    (TIMER_HZ * 3)      /* "not responding" limit */
+#define MAX_WINDOW_W     1000
+#define MAX_WINDOW_H     640
+
+enum { PROC_FREE, PROC_READY, PROC_WAITING, PROC_RUNNING };
+
+struct app_entry
+{
+    char name[24];
+    int slot;
+    int icon;
+};
+
+struct proc
+{
+    int state;
+    int app;
+    char name[24];
+    void *memory_raw;               /* what kmalloc returned           */
+    unsigned int memory;            /* 4MB-aligned physical address    */
+    struct interrupt_frame frame;   /* registers while not running     */
+    unsigned int wait_ptr;          /* where to put the next event     */
+
+    struct app_event queue[QUEUE_SIZE];
+    int queue_head, queue_tail;
+
+    int window_w, window_h;
+    char title[32];
+    unsigned int *surface;          /* window contents (kernel memory) */
+    int dirty;
+};
+
+static struct app_entry apps[MAX_APPS];
+static int installed = 0;
+
+static struct proc procs[MAX_PROCS];
+static int current = -1;                    /* pid running right now */
+static struct kernel_context kernel_ctx;
+static unsigned int run_started;
+static int any_dirty = 0;
+static char crash_message[80];
+static int crash_pending = 0;
+
+extern int app_enter(struct interrupt_frame *f, struct kernel_context *k);
+extern void app_leave(struct kernel_context *k, int value) __attribute__((noreturn));
+
+enum { LEAVE_WAITING = 1, LEAVE_EXITED, LEAVE_CRASHED, LEAVE_TIMEOUT };
+
+
+/* ========================================
+   Finding apps on the disk
+   ======================================== */
+
+void apps_init(void)
+{
+    static unsigned char sector[512];
+
+    installed = 0;
+
+    if (!ata_present())
+        return;
+
+    for (int slot = 0; slot < APP_SLOTS && installed < MAX_APPS; slot++)
+    {
+        struct app_header *h = (struct app_header *)sector;
+
+        if (!ata_read(APP_SLOT_SECTOR + slot * APP_SLOT_SECTORS, 1, sector))
+            continue;
+
+        if (h->magic != APP_MAGIC || h->version != APP_ABI_VERSION ||
+            h->image_size == 0 || h->image_size > APP_SLOT_SECTORS * 512 ||
+            h->memory_end > APP_BASE + APP_SIZE - 0x10000)
+            continue;
+
+        for (int i = 0; i < 23; i++)
+            apps[installed].name[i] = h->name[i];
+        apps[installed].name[23] = 0;
+        apps[installed].slot = slot;
+        apps[installed].icon = (int)h->icon;
+        installed++;
+    }
+}
+
+int app_count(void) { return installed; }
+
+const char *app_name(int index)
+{
+    return (index >= 0 && index < installed) ? apps[index].name : "";
+}
+
+int app_icon(int index)
+{
+    return (index >= 0 && index < installed) ? apps[index].icon : APP_ICON_GENERIC;
+}
+
+
+/* ========================================
+   Starting and stopping
+   ======================================== */
+
+static void copy_name(char *dst, const char *src, int max)
+{
+    int i = 0;
+
+    while (src[i] && i < max - 1)
+    {
+        dst[i] = src[i];
+        i++;
+    }
+
+    dst[i] = 0;
+}
+
+int proc_for_app(int app_index)
+{
+    for (int i = 0; i < MAX_PROCS; i++)
+        if (procs[i].state != PROC_FREE && procs[i].app == app_index)
+            return i;
+
+    return -1;
+}
+
+int proc_alive(int pid)
+{
+    return pid >= 0 && pid < MAX_PROCS && procs[pid].state != PROC_FREE;
+}
+
+static void release(struct proc *p)
+{
+    kfree(p->surface);
+    kfree(p->memory_raw);
+    p->surface = 0;
+    p->memory_raw = 0;
+    p->state = PROC_FREE;
+}
+
+void proc_kill(int pid)
+{
+    if (!proc_alive(pid) || pid == current)
+        return;
+
+    release(&procs[pid]);
+}
+
+int proc_launch(int app_index)
+{
+    if (app_index < 0 || app_index >= installed)
+        return -1;
+
+    int pid = -1;
+
+    for (int i = 0; i < MAX_PROCS; i++)
+        if (procs[i].state == PROC_FREE)
+            pid = i;
+
+    if (pid < 0)
+        return -1;
+
+    struct proc *p = &procs[pid];
+    unsigned char *mem = kmalloc_aligned(APP_SIZE, APP_SIZE, &p->memory_raw);
+
+    if (!mem)
+        return -1;
+
+    for (unsigned int i = 0; i < APP_SIZE; i++)
+        mem[i] = 0;
+
+    unsigned int sectors = APP_SLOT_SECTORS;
+
+    if (!ata_read(APP_SLOT_SECTOR + apps[app_index].slot * APP_SLOT_SECTORS, sectors, mem))
+    {
+        kfree(p->memory_raw);
+        return -1;
+    }
+
+    struct app_header *h = (struct app_header *)mem;
+
+    /* Clear anything past the image (the slot may hold leftovers). */
+    for (unsigned int i = h->image_size; i < sectors * 512; i++)
+        mem[i] = 0;
+
+    p->state = PROC_READY;
+    p->app = app_index;
+    copy_name(p->name, apps[app_index].name, sizeof(p->name));
+    copy_name(p->title, p->name, sizeof(p->title));
+    p->memory = (unsigned int)mem;
+    p->queue_head = p->queue_tail = 0;
+    p->surface = 0;
+    p->window_w = p->window_h = 0;
+    p->dirty = 0;
+    p->wait_ptr = 0;
+
+    unsigned char *f = (unsigned char *)&p->frame;
+    for (unsigned int i = 0; i < sizeof(p->frame); i++)
+        f[i] = 0;
+
+    p->frame.eip = h->entry;
+    p->frame.user_esp = APP_BASE + APP_SIZE - 16;
+    p->frame.eflags = 0x202;                    /* interrupts on */
+
+    return pid;
+}
+
+
+/* ========================================
+   Events
+   ======================================== */
+
+void proc_send_event(int pid, const struct app_event *e)
+{
+    if (!proc_alive(pid))
+        return;
+
+    struct proc *p = &procs[pid];
+    int next = (p->queue_tail + 1) % QUEUE_SIZE;
+
+    /* Merge mouse moves so a slow app doesn't fall behind. */
+    if (e->type == EVENT_APP_MOUSE_MOVE && p->queue_tail != p->queue_head)
+    {
+        int last = (p->queue_tail + QUEUE_SIZE - 1) % QUEUE_SIZE;
+
+        if (p->queue[last].type == EVENT_APP_MOUSE_MOVE)
+        {
+            p->queue[last] = *e;
+            return;
+        }
+    }
+
+    if (next == p->queue_head)
+        return;                                 /* full: drop it */
+
+    p->queue[p->queue_tail] = *e;
+    p->queue_tail = next;
+}
+
+void proc_broadcast_redraw(void)
+{
+    struct app_event e = { EVENT_APP_REDRAW, 0, 0, 0, 0 };
+
+    for (int i = 0; i < MAX_PROCS; i++)
+        if (procs[i].state != PROC_FREE)
+            proc_send_event(i, &e);
+}
+
+static int pop_event(struct proc *p, struct app_event *out)
+{
+    if (p->queue_head == p->queue_tail)
+        return 0;
+
+    *out = p->queue[p->queue_head];
+    p->queue_head = (p->queue_head + 1) % QUEUE_SIZE;
+    return 1;
+}
+
+
+/* ========================================
+   Running
+   ======================================== */
+
+static void set_crash(const char *name, const char *why)
+{
+    copy_name(crash_message, name, sizeof(crash_message));
+
+    int n = 0;
+    while (crash_message[n])
+        n++;
+
+    copy_name(crash_message + n, why, (int)sizeof(crash_message) - n);
+    crash_pending = 1;
+}
+
+const char *proc_last_crash(void)
+{
+    if (!crash_pending)
+        return 0;
+
+    crash_pending = 0;
+    return crash_message;
+}
+
+/* Run one app until it waits, exits or misbehaves. */
+static void run(int pid)
+{
+    struct proc *p = &procs[pid];
+
+    current = pid;
+    p->state = PROC_RUNNING;
+    run_started = timer_ticks();
+
+    paging_map_app(p->memory);
+
+    /* app_enter "returns" here through app_leave(). */
+    __asm__ volatile ("cli");
+    int reason = app_enter(&p->frame, &kernel_ctx);
+
+    paging_map_app(0);
+    current = -1;
+    __asm__ volatile ("sti");
+
+    if (reason == LEAVE_EXITED)
+        release(p);
+    else if (reason == LEAVE_CRASHED)
+    {
+        set_crash(p->name, " stopped working and was closed.");
+        release(p);
+    }
+    else if (reason == LEAVE_TIMEOUT)
+    {
+        set_crash(p->name, " stopped responding and was closed.");
+        release(p);
+    }
+}
+
+void proc_run_ready(void)
+{
+    for (int pid = 0; pid < MAX_PROCS; pid++)
+    {
+        struct proc *p = &procs[pid];
+
+        if (p->state == PROC_READY)
+        {
+            run(pid);
+        }
+        else if (p->state == PROC_WAITING && p->queue_head != p->queue_tail)
+        {
+            /* Hand over the event it's waiting for, then let it run. */
+            struct app_event e;
+
+            pop_event(p, &e);
+            paging_map_app(p->memory);
+            *(struct app_event *)p->wait_ptr = e;
+            paging_map_app(0);
+
+            p->frame.eax = 1;
+            p->state = PROC_READY;
+            run(pid);
+        }
+    }
+}
+
+int proc_window(int pid, int *w, int *h, const char **title, const unsigned int **pixels)
+{
+    if (!proc_alive(pid) || !procs[pid].surface)
+        return 0;
+
+    *w = procs[pid].window_w;
+    *h = procs[pid].window_h;
+    *title = procs[pid].title;
+    *pixels = procs[pid].surface;
+    return 1;
+}
+
+int proc_take_dirty(void)
+{
+    int d = any_dirty;
+
+    any_dirty = 0;
+    return d;
+}
+
+
+/* ========================================
+   Faults and timeouts
+   ======================================== */
+
+void proc_fault(struct interrupt_frame *f)
+{
+    (void)f;
+
+    if (current < 0)
+        kernel_panic("APP FAULT WITH NO APP RUNNING", f->eip);
+
+    app_leave(&kernel_ctx, LEAVE_CRASHED);
+}
+
+void proc_timer(struct interrupt_frame *f)
+{
+    (void)f;
+
+    if (current >= 0 && timer_ticks() - run_started > MAX_RUN_TICKS)
+        app_leave(&kernel_ctx, LEAVE_TIMEOUT);
+}
+
+
+/* ========================================
+   System calls
+   ======================================== */
+
+/* Is [addr, addr+size) inside the app's memory? */
+static int user_range(unsigned int addr, unsigned int size)
+{
+    return addr >= APP_BASE && size <= APP_SIZE && addr - APP_BASE <= APP_SIZE - size;
+}
+
+/* Copy a string from the app (at most max-1 characters). */
+static int user_string(unsigned int addr, char *out, int max)
+{
+    for (int i = 0; i < max - 1; i++)
+    {
+        if (!user_range(addr + i, 1))
+            return 0;
+
+        out[i] = *(const char *)(addr + i);
+
+        if (!out[i])
+            return 1;
+    }
+
+    out[max - 1] = 0;
+    return 1;
+}
+
+static const struct font *font_by_id(unsigned int id)
+{
+    switch (id)
+    {
+    case FONT_UI_BOLD: return &font_ui_bold;
+    case FONT_SMALL:   return &font_small;
+    case FONT_TITLE:   return &font_title;
+    case FONT_DISPLAY: return &font_display;
+    case FONT_MONO:    return &font_mono;
+    default:           return &font_ui;
+    }
+}
+
+static int alpha_of(unsigned int argb)
+{
+    return (int)(argb >> 24);
+}
+
+/* Draw into the app's window surface instead of the screen. */
+static int begin_draw(struct proc *p)
+{
+    if (!p->surface)
+        return 0;
+
+    gfx_target(p->surface, p->window_w, p->window_h);
+    return 1;
+}
+
+static void end_draw(void)
+{
+    gfx_target_screen();
+}
+
+void syscall_dispatch(struct interrupt_frame *f)
+{
+    if (current < 0 || (f->cs & 3) != 3)
+    {
+        f->eax = (unsigned int)-1;
+        return;
+    }
+
+    struct proc *p = &procs[current];
+    unsigned int a = f->ebx, b = f->ecx, c = f->edx, d = f->esi, e = f->edi;
+    int result = 0;
+    char text[256];
+
+    switch (f->eax)
+    {
+    case SYS_EXIT:
+        app_leave(&kernel_ctx, LEAVE_EXITED);
+
+    case SYS_WINDOW:
+        if (a < 120 || b < 80 || a > MAX_WINDOW_W || b > MAX_WINDOW_H)
+        {
+            result = -1;
+            break;
+        }
+
+        kfree(p->surface);
+        p->surface = kmalloc(a * b * 4);
+
+        if (!p->surface)
+        {
+            result = -1;
+            break;
+        }
+
+        p->window_w = (int)a;
+        p->window_h = (int)b;
+
+        if (user_string(c, text, sizeof(p->title)))
+            copy_name(p->title, text, sizeof(p->title));
+
+        for (unsigned int i = 0; i < a * b; i++)
+            p->surface[i] = theme.window;
+
+        break;
+
+    case SYS_WAIT_EVENT:
+    {
+        struct app_event ev;
+
+        if (!user_range(a, sizeof(struct app_event)))
+        {
+            result = -1;
+            break;
+        }
+
+        if (pop_event(p, &ev))
+        {
+            *(struct app_event *)a = ev;
+            result = 1;
+            break;
+        }
+
+        /* Nothing yet: remember where it was and go back to the desktop. */
+        p->frame = *f;
+        p->wait_ptr = a;
+        p->state = PROC_WAITING;
+        app_leave(&kernel_ctx, LEAVE_WAITING);
+    }
+
+    case SYS_FILL:
+        if (begin_draw(p))
+        {
+            gfx_blend((int)a, (int)b, (int)c, (int)d, e & 0xFFFFFF, alpha_of(e));
+            end_draw();
+        }
+        break;
+
+    case SYS_ROUND_RECT:
+        if (begin_draw(p))
+        {
+            gfx_round_rect((short)(a & 0xFFFF), (short)(a >> 16),
+                           (short)(b & 0xFFFF), (short)(b >> 16),
+                           (int)c, d & 0xFFFFFF, alpha_of(d));
+            end_draw();
+        }
+        break;
+
+    case SYS_TEXT:
+        if (user_string(b, text, sizeof(text)) && begin_draw(p))
+        {
+            result = gfx_text_spaced(font_by_id(d), (short)(a & 0xFFFF), (short)(a >> 16),
+                                     text, c & 0xFFFFFF, 0);
+            end_draw();
+        }
+        break;
+
+    case SYS_TEXT_WIDTH:
+        if (user_string(a, text, sizeof(text)))
+            result = gfx_text_width(font_by_id(b), text);
+        break;
+
+    case SYS_CIRCLE:
+        if (begin_draw(p))
+        {
+            gfx_circle((short)(a & 0xFFFF), (short)(a >> 16), (int)b, c & 0xFFFFFF, alpha_of(c));
+            end_draw();
+        }
+        break;
+
+    case SYS_PRESENT:
+        p->dirty = 1;
+        any_dirty = 1;
+        break;
+
+    case SYS_THEME:
+        if (user_range(a, sizeof(struct app_theme)))
+        {
+            struct app_theme *t = (struct app_theme *)a;
+
+            t->window = theme.window;
+            t->text = theme.text;
+            t->text_dim = theme.text_dim;
+            t->text_faint = theme.text_faint;
+            t->accent = theme.accent;
+            t->glow = theme.glow;
+            t->hover = theme.hover;
+            t->divider = theme.divider;
+            t->field = theme.field;
+            t->light = theme.light;
+        }
+        else
+            result = -1;
+        break;
+
+    case SYS_TIME:
+        if (user_range(a, sizeof(struct app_time)))
+        {
+            struct app_time *t = (struct app_time *)a;
+
+            rtc_read(&t->hour, &t->minute, &t->second);
+            rtc_read_date(&t->year, &t->month, &t->day);
+        }
+        else
+            result = -1;
+        break;
+
+    case SYS_TICKS:
+        result = (int)timer_ticks();
+        break;
+
+    case SYS_FONT_HEIGHT:
+        result = font_by_id(a)->height;
+        break;
+
+    default:
+        result = -1;
+    }
+
+    f->eax = (unsigned int)result;
+}
