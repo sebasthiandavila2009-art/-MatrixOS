@@ -66,6 +66,30 @@ static inline void outb(unsigned short port, unsigned char value)
     __asm__ volatile ("outb %0, %1" : : "a"(value), "Nd"(port));
 }
 
+static inline unsigned short inw(unsigned short port)
+{
+    unsigned short value;
+    __asm__ volatile ("inw %1, %0" : "=a"(value) : "Nd"(port));
+    return value;
+}
+
+static inline void outw(unsigned short port, unsigned short value)
+{
+    __asm__ volatile ("outw %0, %1" : : "a"(value), "Nd"(port));
+}
+
+static inline unsigned int inl(unsigned short port)
+{
+    unsigned int value;
+    __asm__ volatile ("inl %1, %0" : "=a"(value) : "Nd"(port));
+    return value;
+}
+
+static inline void outl(unsigned short port, unsigned int value)
+{
+    __asm__ volatile ("outl %0, %1" : : "a"(value), "Nd"(port));
+}
+
 static inline void io_wait(void)
 {
     outb(0x80, 0);  /* unused port: gives old hardware time to settle */
@@ -94,6 +118,26 @@ typedef void (*irq_handler_t)(void);
 
 void interrupts_init(void);
 void irq_install_handler(int irq, irq_handler_t handler);
+void irq_unmask(int irq);
+
+/* ---------- PCI (pci.c) ---------- */
+
+unsigned int pci_read(int bus, int dev, int fn, int offset);
+void pci_write(int bus, int dev, int fn, int offset, unsigned int value);
+int pci_find(unsigned short vendor, unsigned short device, int *bus, int *dev, int *fn);
+
+/* ---------- sound (drivers/sound.c) ---------- */
+
+#define SOUND_VOICES 4
+
+void sound_init(void);
+const char *sound_device(void);             /* "Sound Blaster 16", "PC speaker" */
+int sound_play(int voice, const struct app_note *notes, int count, int owner);
+void sound_stop_owner(int owner);           /* an app closed */
+int sound_status(int voice);                /* note index playing, -1 = none */
+void sound_tick(void);                      /* timer: 100 times a second */
+void sound_chime(int which);                /* SOUND_* system sounds */
+enum { SOUND_STARTUP, SOUND_ALARM, SOUND_TEST };
 
 /* ---------- CPU: GDT, TSS, paging (cpu.c) ---------- */
 
@@ -116,7 +160,7 @@ void paging_map_app(unsigned int physical);
 
 /* ---------- apps / processes (proc.c) ---------- */
 
-#define MAX_PROCS 4
+#define MAX_PROCS 6
 #define MAX_APPS  8
 
 struct kernel_context { unsigned int ebx, esi, edi, ebp, esp, eip; };
@@ -138,6 +182,7 @@ const char *proc_last_crash(void);          /* message to show, or 0 */
 void syscall_dispatch(struct interrupt_frame *f);
 void proc_fault(struct interrupt_frame *f);
 void proc_timer(struct interrupt_frame *f);
+int proc_app(int pid);                      /* installed app index of a pid */
 
 /* ---------- timer (timer.c) ---------- */
 
@@ -207,6 +252,19 @@ extern int screen_width;
 extern int screen_height;
 
 int graphics_init(void);
+const char *graphics_driver(void);          /* "Bochs/QEMU display" or "VESA" */
+int graphics_can_change_mode(void);
+int graphics_set_mode(int w, int h);        /* 1 = done; everything resizes */
+int graphics_mode_count(void);              /* resolutions Settings offers */
+void graphics_mode(int index, int *w, int *h);
+void graphics_apply_saved_mode(void);       /* at boot, from SET_RESOLUTION */
+void desktop_screen_changed(void);          /* re-layout after a mode change */
+void wallpaper_resize(void);
+void webpages_install(void);
+int wallpaper_draw(int index, int x, int y, int w, int h, int quick);
+int wallpaper_size(int index, int *w, int *h);
+void gfx_line(int x1, int y1, int x2, int y2, int width, color_t c, int alpha);
+void gfx_scale(int x, int y, int w, int h, const unsigned int *src, int sw, int sh);
 unsigned int *gfx_backbuffer(void);
 void gfx_target(unsigned int *buffer, int w, int h);    /* draw into a surface */
 void gfx_target_screen(void);
@@ -245,16 +303,20 @@ extern const struct font font_ui, font_ui_bold, font_small, font_title,
                          font_display;
 extern const struct image logo_huge, logo_card, logo_medium, logo_small, logo_tiny;
 extern const struct image icon_folder, icon_folder_small, icon_file_small,
-                          art_folder, art_calculator, art_calculator_small, logo_tile;
+                          art_folder, art_calculator, art_calculator_small, logo_tile,
+                          art_clock, art_clock_small, art_photos, art_photos_small,
+                          art_music, art_music_small, art_web, art_web_small;
 extern const struct mask glyph_home, glyph_folder, glyph_terminal, glyph_gear,
                          glyph_power, glyph_search, glyph_left, glyph_right,
                          glyph_close, glyph_check, glyph_gear_big;
 
 /* App icons (kernel/appicons.c): a tile that follows the mode + art. */
-enum { ICON_HUB, ICON_FILES, ICON_TERMINAL, ICON_SETTINGS, ICON_CALCULATOR, ICON_GENERIC };
+enum { ICON_HUB, ICON_FILES, ICON_TERMINAL, ICON_SETTINGS, ICON_CALCULATOR, ICON_GENERIC,
+       ICON_CLOCK, ICON_PHOTOS, ICON_MUSIC, ICON_WEB };
 
 void draw_app_icon(int kind, int x, int y, int size);
 int icon_for_app(int app_index);           /* installed app -> ICON_* */
+const struct image *app_small_art(int app_icon_id);   /* APP_ICON_* -> 22px picture */
 
 /* ---------- wallpapers (kernel/wallpaper.c) ---------- */
 
@@ -282,6 +344,9 @@ enum setting_id
     SET_MOUSE_SPEED,    /* 0 slow, 1 normal, 2 fast              */
     SET_SCROLL_SPEED,   /* 0 slow, 1 normal, 2 fast              */
     SET_AVATAR,         /* 0 = accent colour, 1.. = preset       */
+    SET_RESOLUTION,     /* index into the resolution list        */
+    SET_VOLUME,         /* 0..10                                  */
+    SET_SOUNDS,         /* system sounds (startup chime) on       */
     SET_COUNT
 };
 

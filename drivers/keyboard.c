@@ -79,9 +79,17 @@ char keyboard_get_char(void)
         {
             extended = 0;
 
-            /* Keypad Enter is the only extended key we need for now. */
-            if (key == 0x1C && !released)
-                return '\n';
+            if (released)
+                continue;
+
+            switch (key)
+            {
+            case 0x1C: return '\n';            /* keypad Enter */
+            case 0x48: return KEY_UP;
+            case 0x50: return KEY_DOWN;
+            case 0x4B: return KEY_LEFT;
+            case 0x4D: return KEY_RIGHT;
+            }
             continue;
         }
 

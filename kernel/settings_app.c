@@ -8,15 +8,18 @@
  *   Appearance   Blue / Dark / Light mode, accent colour
  *   Account      avatar colour, username, password
  *   Date & Time  12/24-hour clock, seconds, date in the top bar
+ *   Display      screen resolution (Bochs/QEMU graphics card)
+ *   Sound        volume, startup sound, test sound
  *   Mouse        pointer speed, scroll speed
  *   About        system information and storage
  */
 #include "../include/ui.h"
 
-enum { SEC_WALLPAPER, SEC_APPEARANCE, SEC_ACCOUNT, SEC_TIME, SEC_MOUSE, SEC_ABOUT, SEC_COUNT };
+enum { SEC_WALLPAPER, SEC_APPEARANCE, SEC_DISPLAY, SEC_SOUND, SEC_ACCOUNT, SEC_TIME,
+       SEC_MOUSE, SEC_ABOUT, SEC_COUNT };
 
 static const char *const section_names[SEC_COUNT] = {
-    "Wallpaper", "Appearance", "Account", "Date & Time", "Mouse", "About",
+    "Wallpaper", "Appearance", "Display", "Sound", "Account", "Date & Time", "Mouse", "About",
 };
 
 static int section = SEC_WALLPAPER;
@@ -421,6 +424,158 @@ static void draw_mouse(struct area *a)
 }
 
 
+/* ---------- Display ---------- */
+
+#define RES_W 150
+#define RES_H 44
+
+static void res_pos(struct area *a, int i, int *x, int *y)
+{
+    *x = a->x + (i % 3) * (RES_W + 12);
+    *y = a->y + 82 + (i / 3) * (RES_H + 12);
+}
+
+static void draw_display(struct area *a)
+{
+    char text[32], num[8];
+    int can = graphics_can_change_mode();
+
+    section_title(a, "Display");
+    label(a->x, a->y + 50, "Resolution");
+
+    for (int i = 0; i < graphics_mode_count(); i++)
+    {
+        int x, y, w, h;
+
+        res_pos(a, i, &x, &y);
+        graphics_mode(i, &w, &h);
+
+        int on = w == screen_width && h == screen_height;
+
+        str_number(text, (unsigned int)w);
+        str_append(text, " x ", sizeof(text));
+        str_number(num, (unsigned int)h);
+        str_append(text, num, sizeof(text));
+
+        if (on)
+            gfx_round_rect(x, y, RES_W, RES_H, 10, ACCENT, 255);
+        else
+        {
+            gfx_round_rect(x, y, RES_W, RES_H, 10, theme.field, theme.light ? 255 : 140);
+            gfx_round_outline(x, y, RES_W, RES_H, 10, GLASS_EDGE, 60);
+            if (can && mouse_in(x, y, RES_W, RES_H))
+                ui_hover(x, y, RES_W, RES_H, 10, 30);
+        }
+
+        gfx_text_centered(on ? &font_ui_bold : &font_ui, x + RES_W / 2, y + (RES_H - font_ui.height) / 2,
+                          text, on ? WHITE : (can ? TEXT : TEXT_FAINT), 0);
+    }
+
+    int y = a->y + 82 + 3 * (RES_H + 12) + 14;
+
+    gfx_fill(a->x, y, a->w, 1, theme.divider);
+    label(a->x, y + 18, "Graphics driver");
+    gfx_text(&font_ui, a->x, y + 42, graphics_driver(), TEXT_DIM);
+
+    if (!can)
+        gfx_text(&font_small, a->x, y + 70,
+                 "This graphics card can't change resolution while running (it uses the startup mode).",
+                 TEXT_DIM);
+    else
+        gfx_text(&font_small, a->x, y + 70,
+                 "Changes straight away and is remembered for the next start.", TEXT_DIM);
+}
+
+static void pick_resolution(int i)
+{
+    int w, h;
+
+    graphics_mode(i, &w, &h);
+
+    if (!graphics_set_mode(w, h))
+        return;
+
+    settings_set(SET_RESOLUTION, i);
+    wallpaper_resize();
+    desktop_screen_changed();
+}
+
+
+/* ---------- Sound ---------- */
+
+static void volume_bar(struct area *a, int *x, int *y, int *w)
+{
+    *x = a->x + 44;
+    *y = a->y + 108;
+    *w = a->w - 88 > 360 ? 360 : a->w - 88;
+}
+
+static void draw_sound(struct area *a)
+{
+    int vx, vy, vw;
+    int volume = settings_get(SET_VOLUME);
+    char text[8];
+
+    section_title(a, "Sound");
+
+    label(a->x, a->y + 50, "Volume");
+    gfx_text(&font_small, a->x, a->y + 72, "For music, alarms and system sounds", TEXT_DIM);
+
+    volume_bar(a, &vx, &vy, &vw);
+
+    /* Quieter / louder buttons and the slider between them. */
+    ui_small_button(a->x, vy - 13, 32, 32, CHAR_MINUS, volume > 0);
+    ui_small_button(vx + vw + 12, vy - 13, 32, 32, "+", volume < 10);
+
+    int knob = vx + vw * volume / 10;
+
+    gfx_round_rect(vx, vy, vw, 6, 3, theme.divider, 255);
+    if (volume)
+        gfx_round_rect(vx, vy, knob - vx, 6, 3, ACCENT, 255);
+    gfx_circle(knob, vy + 3, 10, WHITE, 255);
+    gfx_round_outline(knob - 10, vy - 7, 20, 20, 10, 0x000000, 40);
+
+    str_number(text, (unsigned int)volume * 10);
+    str_append(text, "%", sizeof(text));
+    gfx_text(&font_ui_bold, vx + vw + 56, vy - 6, volume ? text : "Off", TEXT);
+
+    int y = a->y + 150;
+
+    gfx_fill(a->x, y, a->w, 1, theme.divider);
+    gfx_text(&font_ui_bold, a->x, y + 16, "Startup sound", TEXT);
+    gfx_text(&font_small, a->x, y + 38, "Play a chime when you log in", TEXT_DIM);
+    ui_toggle(a->x + a->w - 44, y + 20, settings_get(SET_SOUNDS));
+
+    gfx_fill(a->x, y + 70, a->w, 1, theme.divider);
+    label(a->x, y + 88, "Sound device");
+    gfx_text(&font_ui, a->x, y + 112, sound_device(), TEXT_DIM);
+    ui_button(a->x, y + 146, 170, 38, "Play test sound", 0);
+}
+
+static void sound_event(struct area *a)
+{
+    int vx, vy, vw;
+    int volume = settings_get(SET_VOLUME);
+
+    volume_bar(a, &vx, &vy, &vw);
+
+    if (mouse_in(a->x, vy - 13, 32, 32) && volume > 0)
+        settings_set(SET_VOLUME, volume - 1);
+    else if (mouse_in(vx + vw + 12, vy - 13, 32, 32) && volume < 10)
+        settings_set(SET_VOLUME, volume + 1);
+    else if (mouse_in(vx - 10, vy - 14, vw + 20, 34))
+    {
+        int v = ((mouse_x - vx) * 10 + vw / 2) / vw;
+        settings_set(SET_VOLUME, v < 0 ? 0 : v > 10 ? 10 : v);
+        sound_chime(SOUND_TEST);
+    }
+    else if (mouse_in(a->x, a->y + 150, a->w, 64))
+        settings_set(SET_SOUNDS, !settings_get(SET_SOUNDS));
+    else if (mouse_in(a->x, a->y + 296, 170, 38))
+        sound_chime(SOUND_TEST);
+}
+
+
 /* ---------- About ---------- */
 
 static void info_row(int x, int y, int w, const char *name, const char *value)
@@ -448,7 +603,7 @@ static void draw_about(struct area *a)
 
     gfx_image(left, a->y, &logo_medium);
     gfx_text_spaced(&font_brand, left + logo_medium.w + 18, a->y + 6, "MATRIX OS", TEXT, 5);
-    gfx_text(&font_small, left + logo_medium.w + 18, a->y + 32, "Version 4.3 - MatrixBook", TEXT_DIM);
+    gfx_text(&font_small, left + logo_medium.w + 18, a->y + 32, "Version 4.4 - MatrixBook", TEXT_DIM);
 
     int y = a->y + 72;
 
@@ -543,6 +698,8 @@ void settings_draw(struct window *w)
     case SEC_TIME:       draw_time(&a); break;
     case SEC_MOUSE:      draw_mouse(&a); break;
     case SEC_ABOUT:      draw_about(&a); break;
+    case SEC_DISPLAY:    draw_display(&a); break;
+    case SEC_SOUND:      draw_sound(&a); break;
     }
 
     gfx_reset_clip();
@@ -702,6 +859,27 @@ void settings_event(struct window *w, struct event *e)
                 settings_set(id, !settings_get(id));
             }
         }
+        break;
+
+    case SEC_DISPLAY:
+        if (!graphics_can_change_mode())
+            break;
+
+        for (int i = 0; i < graphics_mode_count(); i++)
+        {
+            int x, y;
+            res_pos(&a, i, &x, &y);
+
+            if (mouse_in(x, y, RES_W, RES_H))
+            {
+                pick_resolution(i);
+                return;
+            }
+        }
+        break;
+
+    case SEC_SOUND:
+        sound_event(&a);
         break;
 
     case SEC_MOUSE:

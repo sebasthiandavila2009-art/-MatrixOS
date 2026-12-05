@@ -32,18 +32,6 @@
 static int disk_present = 0;
 static unsigned int disk_sectors = 0;
 
-static inline unsigned short inw(unsigned short port)
-{
-    unsigned short value;
-    __asm__ volatile ("inw %1, %0" : "=a"(value) : "Nd"(port));
-    return value;
-}
-
-static inline void outw(unsigned short port, unsigned short value)
-{
-    __asm__ volatile ("outw %0, %1" : : "a"(value), "Nd"(port));
-}
-
 /* Reading the alternate status 4 times gives the drive ~400ns to update. */
 static void ata_delay(void)
 {

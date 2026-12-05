@@ -188,7 +188,11 @@ static void cmd_ls(const char *arg)
         }
     }
 
-    static int all[2048];
+    static int *all = 0;
+
+    if (!all && !(all = kmalloc(2048 * sizeof(int))))
+        return;
+
     int n = matrixfs_list(dir, all, 2048);
 
     if (n == 0)
@@ -410,7 +414,7 @@ static void run_command(void)
     else if (str_eq_nocase(command, "about"))
     {
         char line[64], num[8];
-        print("MatrixOS 4.3 - MatrixBook desktop", C_ACCENT);
+        print("MatrixOS 4.4 - MatrixBook desktop", C_ACCENT);
         str_copy(line, "Display ", sizeof(line));
         str_number(num, (unsigned int)screen_width);
         str_append(line, num, sizeof(line));

@@ -129,7 +129,10 @@ static void draw_editor(struct window *win, struct layout *l)
     gfx_round_outline(bx, by, bw, bh, 12, GLASS_EDGE, 40);
 
     /* Wrap the text into lines that fit, then show the last ones. */
-    static int line_start[8192];
+    static int *line_start = 0;              /* 8192 entries, from the heap */
+
+    if (!line_start && !(line_start = kmalloc(8192 * sizeof(int))))
+        return;
     int lines = 0;
     int max_w = bw - 32;
     int width = 0;
