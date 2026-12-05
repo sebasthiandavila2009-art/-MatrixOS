@@ -1,76 +1,151 @@
 ; MatrixOS Bootloader
-; Version 5.1 - Complete Floppy Kernel Loader
+; Version 6.0 - Robust kernel loader
+;
+; What it does:
+;   1. Sets up segments and a stack (before touching memory).
+;   2. Asks the BIOS for the boot drive's real geometry, so the same
+;      image boots as a floppy in an emulator AND from a USB stick
+;      (where the BIOS may emulate a hard disk with other geometry).
+;   3. Loads the kernel to physical 0x10000, one sector at a time,
+;      moving ES forward each sector so it never wraps a 64K segment
+;      and never overwrites this boot sector at 0x7C00.
+;   4. Switches to VGA mode 13h, enters 32-bit protected mode and
+;      jumps to the kernel.
 
 BITS 16
 ORG 0x7C00
 
-start:
-    cli
-
-    mov [boot_drive], dl
-
-    xor ax, ax
-    mov ds, ax
-    mov es, ax
-    mov ss, ax
-    mov sp, 0x7C00
-
-    ; Reset disk
-    xor ah, ah
-    mov dl, [boot_drive]
-    int 0x13
-    jc disk_error
-
-    ; ========================================
-    ; Load MatrixOS kernel
-    ;
-    ; KERNEL_SECTORS is passed in by the Makefile
-    ; (nasm -DKERNEL_SECTORS=N) from the real size
-    ; of kernel.bin, so it never needs hand-editing.
-    ;
-    ; The kernel starts at LBA 1 (right after this
-    ; boot sector) and is read one sector at a time,
-    ; converting LBA -> CHS for a 1.44MB floppy
-    ; (18 sectors/track, 2 heads), so it can span
-    ; any number of tracks and cylinders.
-    ;
-    ; Kernel destination = 0000:1000
-    ; ========================================
+KERNEL_SEGMENT  equ 0x1000              ; 0x1000:0000 = physical 0x10000
+KERNEL_ADDRESS  equ 0x10000
+STACK_TOP       equ 0x90000
 
 %ifndef KERNEL_SECTORS
     %error "KERNEL_SECTORS not defined - build with the Makefile"
 %endif
 
-    xor ax, ax
-    mov es, ax
+; Kernel + stack must fit between 0x10000 and the stack at 0x90000.
+%if KERNEL_SECTORS > 1000
+    %error "Kernel too large for the bootloader (max 1000 sectors)"
+%endif
 
-    mov bx, 0x1000              ; load address
-    mov si, 1                   ; current LBA
-    mov di, KERNEL_SECTORS      ; sectors left to read
+; ----------------------------------------
+; BIOS Parameter Block
+;
+; Some BIOSes (especially when booting a USB stick as a floppy)
+; write geometry values into bytes 3..61 of the boot sector. Reserving
+; a proper BPB here stops them from corrupting our code.
+; ----------------------------------------
+
+    jmp short start
+    nop
+
+bpb_oem             db 'MATRIXOS'
+bpb_bytes_per_sec   dw 512
+bpb_sec_per_clus    db 1
+bpb_reserved        dw 1
+bpb_fats            db 2
+bpb_root_entries    dw 224
+bpb_total_sectors   dw 2880
+bpb_media           db 0xF0
+bpb_sec_per_fat     dw 9
+bpb_sec_per_track   dw 18
+bpb_heads           dw 2
+bpb_hidden          dd 0
+bpb_total_big       dd 0
+bpb_drive           db 0
+bpb_reserved2       db 0
+bpb_signature       db 0x29
+bpb_serial          dd 0x4D41_5452
+bpb_label           db 'MATRIXOS   '
+bpb_fs_type         db 'FAT12   '
+
+start:
+    cli
+    jmp 0x0000:.flush_cs                ; normalise CS:IP to 0000:7Cxx
+.flush_cs:
+    xor ax, ax
+    mov ds, ax
+    mov es, ax
+    mov ss, ax
+    mov sp, 0x7C00
+    sti                                 ; BIOS disk calls need interrupts
+
+    mov [boot_drive], dl                ; DS is now known to be 0
+
+    ; Reset disk
+    xor ah, ah
+    int 0x13
+
+    ; ========================================
+    ; Ask the BIOS for the drive geometry
+    ; (falls back to 1.44MB floppy: 18 spt, 2 heads)
+    ; ========================================
+
+    mov ah, 0x08
+    mov dl, [boot_drive]
+    xor di, di                          ; some BIOSes want ES:DI = 0
+    int 0x13
+    jc .geometry_done
+
+    and cx, 0x3F                        ; max sector number = sectors/track
+    jz .geometry_done
+    mov [sectors_per_track], cx
+    mov al, dh                          ; max head index -> head count
+    xor ah, ah                          ; (16-bit, so 256 heads can't wrap to 0)
+    inc ax
+    mov [head_count], ax
+
+.geometry_done:
+    xor ax, ax
+    mov ds, ax                          ; ah=08h may change ES (and DS on
+    mov es, ax                          ; some buggy BIOSes) - restore them
+
+    ; ========================================
+    ; Load the kernel
+    ;
+    ; KERNEL_SECTORS comes from the Makefile (real size of
+    ; kernel.bin). The kernel starts at LBA 1, right after
+    ; this boot sector.
+    ; ========================================
+
+    mov ax, KERNEL_SEGMENT
+    mov es, ax
+    mov si, 1                           ; current LBA
+    mov di, KERNEL_SECTORS              ; sectors left to read
 
 .read_sector:
-    mov ax, si                  ; LBA -> CHS
+    ; LBA -> CHS
+    ;   sector   = (LBA % spt) + 1
+    ;   track    = LBA / spt
+    ;   head     = track % heads
+    ;   cylinder = track / heads
+    mov ax, si
     xor dx, dx
-    mov cx, 18
-    div cx                      ; ax = LBA / 18 (track), dx = LBA % 18
-    inc dl
-    mov cl, dl                  ; sector (1-based)
-    mov dh, al
-    and dh, 1                   ; head = track & 1
-    shr ax, 1
-    mov ch, al                  ; cylinder = track >> 1
-    mov dl, [boot_drive]
+    div word [sectors_per_track]        ; ax = track, dx = sector - 1
+    inc dx
+    mov bx, dx                          ; bl = sector
 
-    mov bp, 3                   ; floppy reads can fail; try 3 times
+    xor dx, dx
+    div word [head_count]               ; ax = cylinder, dx = head
+
+    mov dh, dl                          ; dh = head
+    mov ch, al                          ; ch = cylinder low 8 bits
+    shl ah, 6                           ; cylinder bits 8-9 -> cl bits 6-7
+    mov cl, bl
+    or cl, ah
+    mov dl, [boot_drive]
+    xor bx, bx                          ; ES:BX = ES:0000
+
+    mov bp, 3                           ; reads can fail; try 3 times
 
 .try:
-    mov ax, 0x0201              ; read 1 sector
+    mov ax, 0x0201                      ; read 1 sector
     int 0x13
     jnc .sector_ok
 
     push cx
     push dx
-    xor ah, ah                  ; reset the disk and retry
+    xor ah, ah                          ; reset the disk and retry
     int 0x13
     pop dx
     pop cx
@@ -80,45 +155,36 @@ start:
     jmp disk_error
 
 .sector_ok:
-    add bx, 512
+    mov ax, es
+    add ax, 512 / 16                    ; next 512 bytes
+    mov es, ax
     inc si
     dec di
     jnz .read_sector
 
     ; ========================================
-    ; VGA Mode 13h
+    ; VGA Mode 13h (320x200, 256 colours)
     ; ========================================
 
     mov ax, 0x0013
     int 0x10
 
     ; ========================================
-    ; Load GDT
+    ; Enter protected mode
     ; ========================================
 
     cli
     lgdt [gdt_descriptor]
 
-    ; ========================================
-    ; Enable protected mode
-    ; ========================================
-
     mov eax, cr0
     or eax, 1
     mov cr0, eax
 
-    ; ========================================
-    ; Far jump to protected mode
-    ; ========================================
-
-    db 0x66
-    db 0xEA
-    dd protected_mode
-    dw CODE_SELECTOR
+    jmp dword CODE_SELECTOR:protected_mode
 
 
 ; ========================================
-; Disk Error
+; Disk Error - print a message and halt
 ; ========================================
 
 disk_error:
@@ -130,9 +196,8 @@ disk_error:
     jz .hang
 
     mov ah, 0x0E
-    mov bh, 0
+    xor bh, bh
     int 0x10
-
     jmp .print
 
 .hang:
@@ -148,34 +213,29 @@ disk_error:
 BITS 32
 
 protected_mode:
-
     mov ax, DATA_SELECTOR
-
     mov ds, ax
     mov es, ax
     mov fs, ax
     mov gs, ax
     mov ss, ax
 
-    mov esp, 0x90000
-
+    mov esp, STACK_TOP
     cld
 
-    mov eax, 0x1000
+    mov eax, KERNEL_ADDRESS
     jmp eax
 
 
 ; ========================================
-; GDT
+; GDT - flat 4GB code and data segments
 ; ========================================
 
-BITS 16
-
+align 8
 gdt_start:
+    dq 0                                ; null descriptor
 
-    dq 0
-
-    ; Code
+    ; Code: base 0, limit 4GB, ring 0, 32-bit
     dw 0xFFFF
     dw 0x0000
     db 0x00
@@ -183,24 +243,18 @@ gdt_start:
     db 11001111b
     db 0x00
 
-    ; Data
+    ; Data: base 0, limit 4GB, ring 0, 32-bit
     dw 0xFFFF
     dw 0x0000
     db 0x00
     db 10010010b
     db 11001111b
     db 0x00
-
 gdt_end:
 
 gdt_descriptor:
     dw gdt_end - gdt_start - 1
     dd gdt_start
-
-
-; ========================================
-; Constants
-; ========================================
 
 CODE_SELECTOR equ 0x08
 DATA_SELECTOR equ 0x10
@@ -210,16 +264,11 @@ DATA_SELECTOR equ 0x10
 ; Variables
 ; ========================================
 
-boot_drive:
-    db 0
+boot_drive          db 0
+sectors_per_track   dw 18
+head_count          dw 2
 
-
-; ========================================
-; Messages
-; ========================================
-
-msg_error:
-    db 'X', 0
+msg_error           db 'MatrixOS: disk read error', 0
 
 
 ; ========================================

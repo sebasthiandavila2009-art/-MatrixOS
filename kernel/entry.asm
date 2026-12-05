@@ -1,24 +1,27 @@
 ; MatrixOS Kernel Entry
-; Version 0.5
+; Version 0.6 - Zero BSS before C runs
 
 BITS 32
 
+section .text.entry
+
 global _start
 extern kernel_main
+extern __bss_start
+extern __bss_end
 
 _start:
     mov esp, 0x90000
+    cld
 
-    ; Write directly to VGA memory
-    mov word [0xB8000], 0x074D
-    mov word [0xB8002], 0x0741
-    mov word [0xB8004], 0x0754
-    mov word [0xB8006], 0x0752
-    mov word [0xB8008], 0x0749
-    mov word [0xB800A], 0x0758
-    mov word [0xB800C], 0x004F
-    mov word [0xB800E], 0x0753
-    mov word [0xB8010], 0x004B
+    ; C expects uninitialised globals to be 0. Nothing else clears
+    ; this memory, so do it here before any C code runs.
+    mov edi, __bss_start
+    mov ecx, __bss_end
+    sub ecx, edi
+    shr ecx, 2
+    xor eax, eax
+    rep stosd
 
     call kernel_main
 
