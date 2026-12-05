@@ -30,7 +30,7 @@ static int logout_requested = 0;
 static int dragging = -1;
 static int drag_dx, drag_dy;
 
-static struct text_field search = { 0, "Search MATRIX...", "", 30, 0, 0, 0, 0, 0 };
+static struct text_field search = { 0, "Search MATRIX...", "", 30, 0, 0, 0, 0, 0, 0, 0 };
 static int search_focused = 0;
 
 static int calendar_year, calendar_month;
@@ -46,6 +46,7 @@ static int hub_btn_x, search_x, search_w, apps_x;
 static int icons_x;
 
 static void layout(void);
+static void render(void);
 
 #define SIDEBAR_ITEMS 5
 #define SIDEBAR_STEP  58
@@ -156,6 +157,12 @@ void desktop_screen_changed(void)
     if (mouse_y >= screen_height) mouse_y = screen_height - 1;
 
     needs_redraw = 1;
+}
+
+/* Draw everything right now (for long jobs like ping, between steps). */
+void desktop_render_now(void)
+{
+    render();
 }
 
 void desktop_request_redraw(void)
@@ -901,6 +908,7 @@ static void desktop_press(void)
     if (mouse_in(search.x, search.y, search.w, search.h))
     {
         search_focused = 1;
+        field_click(&search, mouse_x);
         needs_redraw = 1;
         return;
     }
@@ -979,6 +987,10 @@ static void handle_event(struct event *e)
             if (app >= APP_COUNT && dragging < 0 &&
                 mouse_y >= windows[app].y + TITLE_BAR)
                 app_event(app, e);
+
+            /* Built-in apps see moves while the button is held (text selection). */
+            else if (mouse_down && dragging < 0 && top_window() >= 0 && top_window() < APP_COUNT)
+                app_event(top_window(), e);
         }
 
         needs_redraw = 1;     /* hover effects */

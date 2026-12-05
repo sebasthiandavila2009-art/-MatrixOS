@@ -6,6 +6,8 @@
  *
  *   click        select          double-click / Enter   open
  *   wheel        scroll          Backspace (in a list)  go up a folder
+ *
+ * The editor (editor.c) has a real cursor, selection, and copy / paste.
  */
 #include "../include/ui.h"
 
@@ -21,12 +23,10 @@ static int selected = -1;
 static int scroll = 0;
 
 static int viewing = -1;                    /* file open in the editor */
-static char *edit_text = 0;                /* EDIT_MAX + 1, from the heap */
-static int edit_dirty = 0;
-static int edit_readonly = 0;
+static struct editor ed;
 
 static int renaming = 0;
-static struct text_field rename_field = { 0, 0, "", FS_NAME_MAX - 1, 0, 0, 0, 0, 0 };
+static struct text_field rename_field = { 0, 0, "", FS_NAME_MAX - 1, 0, 0, 0, 0, 0, 0, 0 };
 
 static int confirm_delete = 0;
 static unsigned int confirm_since = 0;
@@ -121,91 +121,13 @@ static void draw_editor(struct window *win, struct layout *l)
     gfx_text(&font_ui_bold, l->path_x, l->tool_y + 8, matrixfs_name(viewing), TEXT);
 
     ui_small_button(l->delete_x - 30, l->tool_y + 1, 106, 32,
-                    edit_readonly ? "Read only" : edit_dirty ? "Save" : "Saved", edit_dirty);
+                    ed.readonly ? "Read only" : ed.dirty ? "Save" : "Saved", ed.dirty);
 
-    int bx = l->x, by = l->list_y, bw = l->w, bh = win->y + win->h - 16 - by;
+    if (status)
+        gfx_text(&font_small, l->delete_x - 300, l->tool_y + 10, status, DANGER);
 
-    gfx_round_rect(bx, by, bw, bh, 12, theme.field, theme.light ? 255 : 120);
-    gfx_round_outline(bx, by, bw, bh, 12, GLASS_EDGE, 40);
-
-    /* Wrap the text into lines that fit, then show the last ones. */
-    static int *line_start = 0;              /* 8192 entries, from the heap */
-
-    if (!line_start && !(line_start = kmalloc(8192 * sizeof(int))))
-        return;
-    int lines = 0;
-    int max_w = bw - 32;
-    int width = 0;
-
-    line_start[0] = 0;
-
-    int last_space = -1;
-
-    for (int i = 0; edit_text[i] && lines < 8190; i++)
-    {
-        char ch[2] = { edit_text[i], 0 };
-
-        if (edit_text[i] == '\n')
-        {
-            line_start[++lines] = i + 1;
-            width = 0;
-            last_space = -1;
-            continue;
-        }
-
-        int cw = gfx_text_width(&font_ui, ch);
-
-        if (width + cw > max_w)
-        {
-            /* Break after the last space on this line if there is one. */
-            int brk = last_space >= line_start[lines] ? last_space + 1 : i;
-
-            line_start[++lines] = brk;
-            width = 0;
-
-            for (int k = brk; k < i; k++)
-            {
-                char c2[2] = { edit_text[k], 0 };
-                width += gfx_text_width(&font_ui, c2);
-            }
-
-            last_space = -1;
-        }
-
-        if (edit_text[i] == ' ')
-            last_space = i;
-
-        width += cw;
-    }
-
-    lines++;
-
-    int visible = (bh - 24) / 20;
-    int first = lines > visible ? lines - visible : 0;
-    int caret_x = bx + 16, caret_y = by + 14;
-
-    for (int k = first; k < lines; k++)
-    {
-        char buf[256];
-        int s = line_start[k];
-        int e = k + 1 < lines ? line_start[k + 1] : str_len(edit_text);
-        int n = 0;
-
-        for (int c = s; c < e && n < 255; c++)
-            if (edit_text[c] != '\n')
-                buf[n++] = edit_text[c];
-        buf[n] = 0;
-
-        int y = by + 14 + (k - first) * 20;
-        caret_x = gfx_text(&font_ui, bx + 16, y, buf, TEXT);
-        caret_y = y;
-    }
-
-    if (window_is_focused(APP_FILES))
-        gfx_fill(caret_x + 1, caret_y, 2, font_ui.height, ACCENT_GLOW);
-
-    if (!edit_text[0])
-        gfx_text(&font_ui, bx + 22, by + 14, "Start typing...", TEXT_FAINT);
+    int by = l->list_y;
+    editor_draw(&ed, l->x, by, l->w, win->y + win->h - 16 - by, window_is_focused(APP_FILES));
 }
 
 static void draw_list(struct window *win, struct layout *l)
@@ -331,6 +253,17 @@ void files_draw(struct window *win)
 
 /* ---------- actions ---------- */
 
+static void save_file(void)
+{
+    if (matrixfs_write(viewing, ed.text))
+    {
+        ed.dirty = 0;
+        status = 0;
+    }
+    else
+        status = "Couldn't save: the disk is full";
+}
+
 static void open_entry(int entry)
 {
     if (matrixfs_is_directory(entry))
@@ -341,19 +274,13 @@ static void open_entry(int entry)
     }
     else
     {
-        if (!edit_text)
-            edit_text = kmalloc(EDIT_MAX + 1);
-
-        if (!edit_text)
+        if (!editor_open(&ed, matrixfs_read(entry), EDIT_MAX, matrixfs_size(entry) > EDIT_MAX))
         {
             status = "Not enough memory to open that";
             return;
         }
 
         viewing = entry;
-        str_copy(edit_text, matrixfs_read(entry), EDIT_MAX + 1);
-        edit_readonly = matrixfs_size(entry) > EDIT_MAX;
-        edit_dirty = 0;
     }
 
     renaming = 0;
@@ -365,8 +292,8 @@ static void go_back(void)
 {
     if (viewing >= 0)
     {
-        if (edit_dirty)
-            matrixfs_write(viewing, edit_text);     /* don't lose work */
+        if (ed.dirty)
+            matrixfs_write(viewing, ed.text);       /* don't lose work */
         viewing = -1;
         return;
     }
@@ -408,6 +335,7 @@ static void start_rename(void)
 
     renaming = 1;
     field_set(&rename_field, matrixfs_name(selected));
+    rename_field.all = 1;               /* typing replaces the whole name */
 }
 
 static void finish_rename(void)
@@ -485,40 +413,47 @@ void files_event(struct window *win, struct event *e)
 
     if (viewing >= 0)
     {
-        if (e->type == EVENT_PRESS)
+        int by = l.list_y;
+        int in_text = mouse_in(l.x, by, l.w, win->y + win->h - 16 - by);
+
+        switch (e->type)
         {
+        case EVENT_PRESS:
             if (mouse_in(l.back_x, l.tool_y, 34, 34))
                 go_back();
-            else if (edit_dirty && mouse_in(l.delete_x - 30, l.tool_y, 106, 34))
-            {
-                if (matrixfs_write(viewing, edit_text))
-                    edit_dirty = 0;
-                else
-                    status = "Couldn't save: the disk is full";
-            }
-        }
-        else if (e->type == EVENT_KEY)
-        {
-            int n = str_len(edit_text);
+            else if (ed.dirty && mouse_in(l.delete_x - 30, l.tool_y, 106, 34))
+                save_file();
+            else if (in_text)
+                editor_press(&ed, mouse_x, mouse_y);
+            break;
 
+        case EVENT_MOVE:
+            if (mouse_down)
+                editor_drag(&ed, mouse_x, mouse_y);
+            break;
+
+        case EVENT_RELEASE:
+            editor_release(&ed);
+            break;
+
+        case EVENT_WHEEL:
+            editor_wheel(&ed, e->wheel);
+            break;
+
+        case EVENT_KEY:
             if (e->key == 27)
                 go_back();
-            else if (edit_readonly)
-                ;                       /* too big to edit here */
-            else if (e->key == '\b')
+            else if (e->key == KEY_SAVE)
             {
-                if (n > 0)
-                {
-                    edit_text[n - 1] = 0;
-                    edit_dirty = 1;
-                }
+                if (ed.dirty)
+                    save_file();
             }
-            else if ((e->key == '\n' || (e->key >= ' ' && e->key <= '~')) && n < EDIT_MAX)
+            else
             {
-                edit_text[n] = e->key;
-                edit_text[n + 1] = 0;
-                edit_dirty = 1;
+                status = 0;
+                editor_key(&ed, e->key);
             }
+            break;
         }
         return;
     }

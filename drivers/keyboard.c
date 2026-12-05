@@ -1,5 +1,5 @@
 // MatrixOS Keyboard Driver
-// Version 0.7 - Interrupt driven, Shift / Caps Lock
+// Version 0.8 - Interrupt driven, Shift / Caps Lock / Ctrl, arrows and editing keys
 
 #include "../include/matrixos.h"
 
@@ -17,6 +17,7 @@ static volatile unsigned int buffer_head = 0;
 static volatile unsigned int buffer_tail = 0;
 
 static int shift_down = 0;
+static int ctrl_down = 0;
 static int caps_lock = 0;
 static int extended = 0;
 
@@ -79,17 +80,34 @@ char keyboard_get_char(void)
         {
             extended = 0;
 
+            if (key == 0x1D)                    /* right Ctrl */
+            {
+                ctrl_down = !released;
+                continue;
+            }
+
             if (released)
                 continue;
 
             switch (key)
             {
             case 0x1C: return '\n';            /* keypad Enter */
-            case 0x48: return KEY_UP;
-            case 0x50: return KEY_DOWN;
-            case 0x4B: return KEY_LEFT;
-            case 0x4D: return KEY_RIGHT;
+            case 0x48: return shift_down ? KEY_SEL_UP : KEY_UP;
+            case 0x50: return shift_down ? KEY_SEL_DOWN : KEY_DOWN;
+            case 0x4B: return shift_down ? KEY_SEL_LEFT : KEY_LEFT;
+            case 0x4D: return shift_down ? KEY_SEL_RIGHT : KEY_RIGHT;
+            case 0x47: return shift_down ? KEY_SEL_HOME : KEY_HOME;
+            case 0x4F: return shift_down ? KEY_SEL_END : KEY_END;
+            case 0x49: return KEY_PAGE_UP;
+            case 0x51: return KEY_PAGE_DOWN;
+            case 0x53: return KEY_DELETE;
             }
+            continue;
+        }
+
+        if (key == 0x1D)                         /* left Ctrl */
+        {
+            ctrl_down = !released;
             continue;
         }
 
@@ -110,6 +128,20 @@ char keyboard_get_char(void)
 
         if (key >= sizeof(normal_map))
             continue;
+
+        if (ctrl_down)
+        {
+            /* Ctrl shortcuts: only the editing ones mean something. */
+            switch (normal_map[key])
+            {
+            case 'a': return KEY_SELECT_ALL;
+            case 'c': return KEY_COPY;
+            case 'v': return KEY_PASTE;
+            case 'x': return KEY_CUT;
+            case 's': return KEY_SAVE;
+            }
+            continue;
+        }
 
         char c = shift_down ? shift_map[key] : normal_map[key];
 

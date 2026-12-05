@@ -19,9 +19,17 @@ static const char home[] =
 "<li><a href=\"make.html\">Make your own page</a> - write HTML in Files and open it here</li>\n"
 "<li><a href=\"about.html\">About MatrixOS</a></li>\n"
 "</ul>\n"
+"<h2>On the internet</h2>\n"
+"<ul>\n"
+"<li><a href=\"http://frogfind.com/\">FrogFind</a> - search the web (type words in the address bar to search)</li>\n"
+"<li><a href=\"http://info.cern.ch/hypertext/WWW/TheProject.html\">The first website ever</a> (1991)</li>\n"
+"<li><a href=\"http://68k.news/\">68k.news</a> - today's headlines, made simple</li>\n"
+"<li><a href=\"http://example.com/\">example.com</a></li>\n"
+"</ul>\n"
 "<hr>\n"
-"<p><i>Internet access is coming in a future version of MatrixOS.</i> "
-"For now, type a page's path in the address bar, like <code>/System/Web/home.html</code> or just <code>home</code>.</p>\n";
+"<p>Type an address (like <code>example.com</code>), a page on this computer (like "
+"<code>/Documents/page.html</code>), or some words to search. Secure <code>https://</code> sites "
+"open as a simplified version through FrogFind.</p>\n";
 
 static const char apps[] =
 "<title>Your apps</title>\n"
@@ -33,7 +41,7 @@ static const char apps[] =
 "<h3>Clock</h3><p>The time and date, a stopwatch with laps, and a timer that rings when it's done.</p>\n"
 "<h3>Photos</h3><p>Look through your pictures and set any of them as your wallpaper.</p>\n"
 "<h3>Music</h3><p>Play classic tunes through the speakers.</p>\n"
-"<h3>Web</h3><p>This app! Open HTML pages from the disk.</p>\n"
+"<h3>Web</h3><p>This app! Open websites, search the web, and open HTML pages from the disk.</p>\n"
 "<p><a href=\"home.html\">Back to the start page</a></p>\n";
 
 static const char terminal[] =
@@ -110,6 +118,30 @@ void webpages_install(void)
         return;
 
     for (unsigned int i = 0; i < sizeof(pages) / sizeof(pages[0]); i++)
-        if (matrixfs_find(web, pages[i].name) < 0)
+    {
+        int file = matrixfs_find(web, pages[i].name);
+
+        if (file < 0)
+        {
             matrixfs_create_file(web, pages[i].name, pages[i].text);
+            continue;
+        }
+
+        /* Update our own older version of the page (same first line), but
+           leave pages you rewrote alone. */
+        const char *old = matrixfs_read(file);
+        int same_title = 1, k = 0;
+
+        for (; pages[i].text[k] && pages[i].text[k] != '\n'; k++)
+            if (old[k] != pages[i].text[k])
+                same_title = 0;
+
+        int same_text = 1;
+        for (int j = 0; same_text && (old[j] || pages[i].text[j]); j++)
+            if (old[j] != pages[i].text[j])
+                same_text = 0;
+
+        if (same_title && !same_text)
+            matrixfs_write(file, pages[i].text);
+    }
 }

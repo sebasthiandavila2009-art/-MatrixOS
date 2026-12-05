@@ -26,10 +26,10 @@ static int section = SEC_WALLPAPER;
 static int applying = -1;
 
 /* Account section text fields. */
-static struct text_field name_field = { "Username", 0, "", ACCOUNT_NAME_MAX, 0, 0, 0, 0, 0 };
-static struct text_field pw_current = { "Current password", 0, "", ACCOUNT_PASSWORD_MAX, 1, 0, 0, 0, 0 };
-static struct text_field pw_new = { "New password", 0, "", ACCOUNT_PASSWORD_MAX, 1, 0, 0, 0, 0 };
-static struct text_field pw_confirm = { "Confirm new password", 0, "", ACCOUNT_PASSWORD_MAX, 1, 0, 0, 0, 0 };
+static struct text_field name_field = { "Username", 0, "", ACCOUNT_NAME_MAX, 0, 0, 0, 0, 0, 0, 0 };
+static struct text_field pw_current = { "Current password", 0, "", ACCOUNT_PASSWORD_MAX, 1, 0, 0, 0, 0, 0, 0 };
+static struct text_field pw_new = { "New password", 0, "", ACCOUNT_PASSWORD_MAX, 1, 0, 0, 0, 0, 0, 0 };
+static struct text_field pw_confirm = { "Confirm new password", 0, "", ACCOUNT_PASSWORD_MAX, 1, 0, 0, 0, 0, 0, 0 };
 static struct text_field *const account_fields[4] = { &name_field, &pw_current, &pw_new, &pw_confirm };
 static int focus = -1;
 static const char *message = 0;
@@ -603,7 +603,7 @@ static void draw_about(struct area *a)
 
     gfx_image(left, a->y, &logo_medium);
     gfx_text_spaced(&font_brand, left + logo_medium.w + 18, a->y + 6, "MATRIX OS", TEXT, 5);
-    gfx_text(&font_small, left + logo_medium.w + 18, a->y + 32, "Version 4.4 - MatrixBook", TEXT_DIM);
+    gfx_text(&font_small, left + logo_medium.w + 18, a->y + 32, "Version 4.5 - MatrixBook", TEXT_DIM);
 
     int y = a->y + 72;
 
@@ -651,6 +651,32 @@ static void draw_about(struct area *a)
     else
         str_copy(value, "No disk (memory only)", sizeof(value));
     info_row(left, y + 134, w, "Disk", value);
+
+    {
+        struct app_net_info n;
+        char ip[20], num[4];
+
+        net_info(&n);
+        if (!n.card)
+            str_copy(value, "No network card", sizeof(value));
+        else if (!n.connected)
+            str_copy(value, "Connecting...", sizeof(value));
+        else
+        {
+            value[0] = 0;
+            for (int i = 3; i >= 0; i--)
+            {
+                str_number(num, (n.ip >> (i * 8)) & 255);
+                str_append(value, num, sizeof(value));
+                if (i)
+                    str_append(value, ".", sizeof(value));
+            }
+            str_copy(ip, value, sizeof(ip));
+            str_copy(value, "Connected, ", sizeof(value));
+            str_append(value, ip, sizeof(value));
+        }
+        info_row(left, y + 236, w, "Internet", value);
+    }
 
     info_row(left, y + 168, w, "Account", account_username());
 
@@ -836,7 +862,10 @@ void settings_event(struct window *w, struct event *e)
             struct text_field *f = account_fields[i];
 
             if (mouse_in(f->x, f->y, f->w, f->h))
+            {
                 focus = i;
+                field_click(f, mouse_x);
+            }
         }
 
         if (mouse_in(name_field.x + name_field.w + 10, name_field.y, 74, 38))
