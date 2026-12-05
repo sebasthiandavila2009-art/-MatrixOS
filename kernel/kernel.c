@@ -57,6 +57,8 @@ void kernel_main(void)
     mouse_init();
     memory_init();          /* before anything calls kmalloc */
 
+    theme_apply();          /* default colours until settings load */
+
     if (!graphics_init())
         kernel_panic("NO USABLE GRAPHICS MODE", 0);
 
@@ -65,6 +67,7 @@ void kernel_main(void)
     account_load();
     settings_load();
     wallpaper_init();       /* loads the wallpaper you picked */
+    theme_apply();          /* colours from the Appearance settings */
 
     __asm__ volatile ("sti");
 

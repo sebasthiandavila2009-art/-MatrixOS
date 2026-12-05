@@ -69,6 +69,19 @@ int ui_next_event(struct event *e)
 
         if (dx || dy)
         {
+            /* Pointer speed setting: half, normal or double. */
+            static int rem_x = 0, rem_y = 0;
+            int speed = settings_get(SET_MOUSE_SPEED);
+            int num = speed == 0 ? 1 : speed == 2 ? 2 : 1;
+            int den = speed == 0 ? 2 : 1;
+
+            rem_x += dx * num;
+            rem_y += dy * num;
+            dx = rem_x / den;
+            dy = rem_y / den;
+            rem_x -= dx * den;
+            rem_y -= dy * den;
+
             mouse_x += dx;
             mouse_y -= dy;
 
@@ -97,8 +110,11 @@ int ui_next_event(struct event *e)
 
         if (dz)
         {
+            /* Scroll speed setting: 1, 2 or 4 steps per notch. */
+            static const int scroll_steps[3] = { 1, 2, 4 };
+
             pending[pending_count].type = EVENT_WHEEL;
-            pending[pending_count].wheel = dz;
+            pending[pending_count].wheel = dz * scroll_steps[settings_get(SET_SCROLL_SPEED)];
             pending[pending_count].key = 0;
             pending_count++;
         }
@@ -135,19 +151,25 @@ void ui_wait(void)
    Drawing helpers
    ======================================== */
 
-/* Frosted dark-blue panel with a faint light rim. */
+/* Frosted panel with a faint rim (colours from the theme). */
 void ui_glass(int x, int y, int w, int h, int r)
 {
-    gfx_round_rect(x, y, w, h, r, GLASS, 165);
-    gfx_round_outline(x, y, w, h, r, GLASS_EDGE, 55);
+    gfx_round_rect(x, y, w, h, r, theme.panel, theme.panel_alpha);
+    gfx_round_outline(x, y, w, h, r, theme.edge, theme.edge_alpha);
 }
 
-/* More opaque version for windows and cards that hold text. */
+/* Almost solid version for windows and cards that hold text. */
 void ui_glass_strong(int x, int y, int w, int h, int r)
 {
-    gfx_round_rect(x + 4, y + 8, w, h, r, 0x000000, 70);       /* shadow */
-    gfx_round_rect(x, y, w, h, r, 0x0A1224, 250);
-    gfx_round_outline(x, y, w, h, r, GLASS_EDGE, 60);
+    gfx_round_rect(x + 4, y + 8, w, h, r, theme.shadow, theme.shadow_alpha);
+    gfx_round_rect(x, y, w, h, r, theme.window, 255);
+    gfx_round_outline(x, y, w, h, r, theme.edge, theme.edge_alpha + 5);
+}
+
+/* Subtle highlight drawn over something the mouse is on. */
+void ui_hover(int x, int y, int w, int h, int r, int strength)
+{
+    gfx_round_rect(x, y, w, h, r, theme.hover, theme.light ? strength / 2 : strength);
 }
 
 /* Soft glow around a shape: a few outlines fading outwards. */
@@ -165,27 +187,77 @@ void ui_button(int x, int y, int w, int h, const char *label, int primary)
 
     if (primary)
     {
-        gfx_round_rect(x, y, w, h, h / 2, hover ? 0x4A90FF : ACCENT, 255);
+        gfx_round_rect(x, y, w, h, h / 2, hover ? ACCENT_GLOW : ACCENT, 255);
         gfx_gradient_v(x + h / 2, y + 1, w - h, h / 2, 0xFFFFFF, ACCENT, 40);
     }
     else
     {
-        gfx_round_rect(x, y, w, h, h / 2, 0xFFFFFF, hover ? 40 : 22);
-        gfx_round_outline(x, y, w, h, h / 2, GLASS_EDGE, 70);
+        ui_hover(x, y, w, h, h / 2, hover ? 40 : 22);
+        gfx_round_outline(x, y, w, h, h / 2, theme.edge, theme.edge_alpha + 15);
     }
 
     gfx_text_centered(&font_ui_bold, x + w / 2, y + (h - font_ui_bold.height) / 2,
-                      label, WHITE, 0);
+                      label, primary ? WHITE : TEXT, 0);
 }
 
 void ui_small_button(int x, int y, int w, int h, const char *label, int enabled)
 {
     int hover = enabled && mouse_in(x, y, w, h);
 
-    gfx_round_rect(x, y, w, h, 8, 0xFFFFFF, hover ? 38 : 18);
-    gfx_round_outline(x, y, w, h, 8, GLASS_EDGE, enabled ? 60 : 25);
+    ui_hover(x, y, w, h, 8, hover ? 38 : 18);
+    gfx_round_outline(x, y, w, h, 8, theme.edge, enabled ? theme.edge_alpha + 5 : theme.edge_alpha / 2);
     gfx_text_centered(&font_small, x + w / 2, y + (h - font_small.height) / 2,
-                      label, enabled ? WHITE : TEXT_FAINT, 0);
+                      label, enabled ? TEXT : TEXT_FAINT, 0);
+}
+
+/* On/off switch, 44x24. */
+void ui_toggle(int x, int y, int on)
+{
+    gfx_round_rect(x, y, 44, 24, 12, on ? ACCENT : (theme.light ? 0xC5CBD6 : 0x3A4150), 255);
+    gfx_circle(on ? x + 32 : x + 12, y + 12, 9, WHITE, 255);
+}
+
+/* A row of joined buttons, one of them selected. */
+void ui_segmented(int x, int y, int w, int h, const char *const *labels, int count, int selected)
+{
+    int seg = w / count;
+
+    ui_hover(x, y, w, h, 10, 18);
+    gfx_round_outline(x, y, w, h, 10, theme.edge, theme.edge_alpha);
+
+    for (int i = 0; i < count; i++)
+    {
+        int sx = x + i * seg;
+
+        if (i == selected)
+            gfx_round_rect(sx + 3, y + 3, seg - 6, h - 6, 8, ACCENT, 255);
+        else if (mouse_in(sx, y, seg, h))
+            ui_hover(sx + 3, y + 3, seg - 6, h - 6, 8, 22);
+
+        gfx_text_centered(i == selected ? &font_ui_bold : &font_ui, sx + seg / 2,
+                          y + (h - font_ui.height) / 2, labels[i],
+                          i == selected ? WHITE : TEXT, 0);
+    }
+}
+
+int ui_segment_hit(int x, int y, int w, int h, int count)
+{
+    if (!mouse_in(x, y, w, h))
+        return -1;
+
+    int i = (mouse_x - x) / (w / count);
+    return i < count ? i : count - 1;
+}
+
+/* Colour dot; a ring shows the selected one. */
+void ui_swatch(int cx, int cy, int r, color_t c, int selected)
+{
+    if (selected)
+        gfx_round_outline(cx - r - 4, cy - r - 4, 2 * r + 8, 2 * r + 8, r + 4, TEXT, 220);
+    else if (mouse_in(cx - r, cy - r, 2 * r, 2 * r))
+        gfx_round_outline(cx - r - 3, cy - r - 3, 2 * r + 6, 2 * r + 6, r + 3, TEXT, 90);
+
+    gfx_circle(cx, cy, r, c, 255);
 }
 
 
@@ -201,9 +273,9 @@ void field_draw(const struct text_field *f, int focused)
     if (f->label)
         gfx_text(&font_small, x + 2, y - font_small.height - 4, f->label, TEXT_DIM);
 
-    gfx_round_rect(x, y, w, h, 10, 0x060B18, 225);
-    gfx_round_outline(x, y, w, h, 10, focused ? ACCENT_GLOW : GLASS_EDGE,
-                      focused ? 230 : 60);
+    gfx_round_rect(x, y, w, h, 10, theme.field, 225);
+    gfx_round_outline(x, y, w, h, 10, focused ? ACCENT_GLOW : theme.edge,
+                      focused ? 230 : theme.edge_alpha + 10);
 
     gfx_set_clip(x + 10, y, w - 20, h);
 
@@ -222,7 +294,7 @@ void field_draw(const struct text_field *f, int focused)
         int first = length > visible ? length - visible : 0;
 
         for (int i = first; i < length; i++)
-            gfx_circle(x + 18 + (i - first) * spacing, y + h / 2, 4, WHITE, 255);
+            gfx_circle(x + 18 + (i - first) * spacing, y + h / 2, 4, TEXT, 255);
 
         caret_x = x + 14 + (length - first) * spacing;
     }
@@ -234,7 +306,7 @@ void field_draw(const struct text_field *f, int focused)
         while (*shown && gfx_text_width(&font_ui, shown) > w - 32)
             shown++;
 
-        caret_x = gfx_text(&font_ui, x + 14, text_y, shown, WHITE);
+        caret_x = gfx_text(&font_ui, x + 14, text_y, shown, TEXT);
     }
 
     if (focused)

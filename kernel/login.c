@@ -80,16 +80,24 @@ static void draw_lock_background(void)
     rtc_read(&hour, &minute, &second);
     rtc_read_date(&year, &month, &day);
 
-    /* Big clock without AM/PM, then the date. */
-    int h12 = hour % 12 ? hour % 12 : 12;
-    str_number(text, (unsigned int)h12);
+    /* Big clock (AM/PM shown smaller underneath with the date). */
+    format_clock(text, hour, minute, second);
+
     int n = str_len(text);
-    text[n++] = ':';
-    text[n++] = (char)('0' + minute / 10);
-    text[n++] = (char)('0' + minute % 10);
-    text[n] = 0;
+    int pm = n > 3 && text[n - 1] == 'M';
+
+    if (pm)
+        text[n - 3] = 0;
 
     gfx_text_centered(&font_clock, screen_width / 2, 44, text, WHITE, 0);
+
+    char ampm[4] = "";
+
+    if (pm)
+    {
+        ampm[0] = hour < 12 ? 'A' : 'P';
+        ampm[1] = 'M';
+    }
 
     str_copy(text, weekday_names[day_of_week(year, month, day)], sizeof(text));
     str_append(text, ", ", sizeof(text));
@@ -99,16 +107,23 @@ static void draw_lock_background(void)
     str_number(num, (unsigned int)day);
     str_append(text, num, sizeof(text));
 
+    if (ampm[0])
+    {
+        str_append(text, "  ", sizeof(text));
+        str_append(text, ampm, sizeof(text));
+    }
+
     gfx_text_centered(&font_ui, screen_width / 2, 44 + font_clock.height + 2,
-                      text, TEXT_DIM, 0);
+                      text, 0xD0D8E8, 0);
 }
 
+/* Changes when the clock needs redrawing (each second if seconds are shown). */
 static int clock_minute(void)
 {
     int h, m, s;
 
     rtc_read(&h, &m, &s);
-    return m;
+    return settings_get(SET_SECONDS) ? m * 60 + s : m;
 }
 
 
@@ -230,7 +245,7 @@ static void draw_setup(struct form *f)
 
     ui_glass_strong(x, y, SETUP_W, SETUP_H, 22);
     gfx_image(x + (SETUP_W - logo_medium.w) / 2, y + 26, &logo_medium);
-    gfx_text_centered(&font_title, x + SETUP_W / 2, y + 74, "Welcome to MatrixOS", WHITE, 0);
+    gfx_text_centered(&font_title, x + SETUP_W / 2, y + 74, "Welcome to MatrixOS", TEXT, 0);
     gfx_text_centered(&font_ui, x + SETUP_W / 2, y + 102,
                       "Create your account to get started", TEXT_DIM, 0);
 
@@ -338,11 +353,11 @@ static void draw_login(struct form *f)
     char initial[2];
     str_initial(initial, account_username());
 
-    gfx_circle(cx, y + 50, 30, ACCENT, 255);
+    gfx_circle(cx, y + 50, 30, avatar_color(), 255);
     gfx_round_outline(cx - 30, y + 20, 60, 60, 30, 0xFFFFFF, 90);
     gfx_text_centered(&font_title, cx, y + 50 - font_title.height / 2, initial, WHITE, 0);
 
-    gfx_text_centered(&font_title, cx, y + 92, account_username(), WHITE, 0);
+    gfx_text_centered(&font_title, cx, y + 92, account_username(), TEXT, 0);
 
     for (int i = 0; i < f->count; i++)
         field_draw(&f->fields[i], i == f->focus);
@@ -400,7 +415,7 @@ static void draw_guest(struct form *f)
     draw_lock_background();
     ui_glass_strong(x, y, LOGIN_W, 250, 22);
     gfx_image(cx - logo_card.w / 2, y + 30, &logo_card);
-    gfx_text_centered(&font_title, cx, y + 96, "Guest", WHITE, 0);
+    gfx_text_centered(&font_title, cx, y + 96, "Guest", TEXT, 0);
     gfx_text_centered(&font_small, cx, y + 128, "No disk found, so files and", TEXT_DIM, 0);
     gfx_text_centered(&font_small, cx, y + 146, "accounts can't be saved.", TEXT_DIM, 0);
     ui_button(f->bx, f->by, f->bw, f->bh, "Continue as guest", 1);

@@ -160,3 +160,30 @@ int account_check_password(const char *password)
 
     return difference == 0;
 }
+
+/* Change the username (the password stays the same). */
+int account_rename(const char *username)
+{
+    if (!account_loaded || !username[0])
+        return 0;
+
+    for (int i = 0; i <= ACCOUNT_NAME_MAX; i++)
+        record.username[i] = 0;
+
+    for (int i = 0; i < ACCOUNT_NAME_MAX && username[i]; i++)
+        record.username[i] = username[i];
+
+    return ata_write(ACCOUNT_SECTOR, 1, &record);
+}
+
+/* Change the password; the current one must be right. New salt too. */
+int account_change_password(const char *current, const char *new_password)
+{
+    if (!account_check_password(current))
+        return 0;
+
+    make_salt(record.salt);
+    hash_password(new_password, record.salt, record.hash);
+
+    return ata_write(ACCOUNT_SECTOR, 1, &record);
+}

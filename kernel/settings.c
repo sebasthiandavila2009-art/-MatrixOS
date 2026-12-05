@@ -1,24 +1,38 @@
 /*
  * MatrixOS settings
  *
- * Small preferences (like which wallpaper you picked) kept in their own
- * disk sector, next to the account sector. Without a disk they just
- * last until you turn the computer off.
+ * Every preference from the Settings app, kept in its own disk sector
+ * next to the account sector. Changing a setting saves it straight
+ * away and re-applies the theme, so the whole system updates at once.
+ * Without a disk, settings last until the computer is turned off.
  */
 #include "../include/matrixos.h"
 
 #define SETTINGS_SECTOR  1021
-#define SETTINGS_VERSION 1
+#define SETTINGS_VERSION 2
 
 struct settings_record
 {
     char magic[4];              /* "MXST" */
     unsigned int version;
-    unsigned int wallpaper;
-    unsigned char reserved[512 - 12];
+    unsigned int values[SET_COUNT];
+    unsigned char reserved[512 - 8 - SET_COUNT * 4];
 } __attribute__((packed));
 
 static struct settings_record record;
+
+/* Allowed range for each setting (0..max). */
+static const int maximum[SET_COUNT] = {
+    [SET_WALLPAPER] = 15,
+    [SET_MODE] = 2,
+    [SET_ACCENT] = ACCENT_COUNT,
+    [SET_CLOCK_24H] = 1,
+    [SET_SECONDS] = 1,
+    [SET_SHOW_DATE] = 1,
+    [SET_MOUSE_SPEED] = 2,
+    [SET_SCROLL_SPEED] = 2,
+    [SET_AVATAR] = ACCENT_COUNT,
+};
 
 static void set_defaults(void)
 {
@@ -32,7 +46,9 @@ static void set_defaults(void)
     record.magic[2] = 'S';
     record.magic[3] = 'T';
     record.version = SETTINGS_VERSION;
-    record.wallpaper = 0;
+    record.values[SET_SHOW_DATE] = 1;
+    record.values[SET_MOUSE_SPEED] = 1;
+    record.values[SET_SCROLL_SPEED] = 1;
 }
 
 static void save(void)
@@ -43,25 +59,45 @@ static void save(void)
 
 void settings_load(void)
 {
-    if (ata_present() &&
-        ata_read(SETTINGS_SECTOR, 1, &record) &&
-        record.magic[0] == 'M' && record.magic[1] == 'X' &&
-        record.magic[2] == 'S' && record.magic[3] == 'T' &&
-        record.version == SETTINGS_VERSION)
-    {
-        return;
-    }
+    struct settings_record disk;
 
     set_defaults();
+
+    if (!ata_present() || !ata_read(SETTINGS_SECTOR, 1, &disk))
+        return;
+
+    if (disk.magic[0] != 'M' || disk.magic[1] != 'X' ||
+        disk.magic[2] != 'S' || disk.magic[3] != 'T')
+        return;
+
+    if (disk.version == 1)
+    {
+        /* Version 1 only had the wallpaper, in the same place. */
+        record.values[SET_WALLPAPER] = disk.values[SET_WALLPAPER];
+        save();
+    }
+    else if (disk.version == SETTINGS_VERSION)
+    {
+        for (int i = 0; i < SET_COUNT; i++)
+            record.values[i] = disk.values[i];
+    }
+
+    for (int i = 0; i < SET_COUNT; i++)
+        if ((int)record.values[i] > maximum[i])
+            record.values[i] = 0;
 }
 
-int settings_wallpaper(void)
+int settings_get(int id)
 {
-    return (int)record.wallpaper;
+    return (id >= 0 && id < SET_COUNT) ? (int)record.values[id] : 0;
 }
 
-void settings_set_wallpaper(int index)
+void settings_set(int id, int value)
 {
-    record.wallpaper = (unsigned int)index;
+    if (id < 0 || id >= SET_COUNT || value < 0 || value > maximum[id])
+        return;
+
+    record.values[id] = (unsigned int)value;
     save();
+    theme_apply();
 }

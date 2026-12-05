@@ -35,11 +35,8 @@ static int current = -1;
 static unsigned int *screen_pixels = 0;
 static unsigned int *thumbs[MAX_WALLPAPERS];
 
-color_t theme_accent = 0x2F7BFF;
-color_t theme_glow = 0x5AA2FF;
-
-/* Accent colour for each wallpaper, matched by name. */
-static void set_theme(const char *name)
+/* The accent colour that goes with each wallpaper, matched by name. */
+void wallpaper_accent(color_t *accent, color_t *glow)
 {
     static const struct { const char *name; color_t accent, glow; } themes[] = {
         { "Blue",     0x2F7BFF, 0x5AA2FF },
@@ -48,6 +45,7 @@ static void set_theme(const char *name)
         { "Red",      0xD8283C, 0xFF5A6A },
         { "Spectrum", 0x4F5DFF, 0x9A7BFF },
     };
+    const char *name = current >= 0 ? wallpaper_name(current) : "";
 
     for (unsigned i = 0; i < sizeof(themes) / sizeof(themes[0]); i++)
     {
@@ -57,14 +55,14 @@ static void set_theme(const char *name)
 
         if (*a == 0 && *b == 0)
         {
-            theme_accent = themes[i].accent;
-            theme_glow = themes[i].glow;
+            *accent = themes[i].accent;
+            *glow = themes[i].glow;
             return;
         }
     }
 
-    theme_accent = 0x2F7BFF;
-    theme_glow = 0x5AA2FF;
+    *accent = 0x2F7BFF;
+    *glow = 0x5AA2FF;
 }
 
 int wallpaper_count(void)
@@ -195,7 +193,6 @@ static int load(int index)
     scale_to_screen(raw, (int)pack->full_w, (int)pack->full_h);
     kfree(raw);
     current = index;
-    set_theme(wallpaper_name(index));
     return 1;
 }
 
@@ -218,7 +215,7 @@ void wallpaper_init(void)
         pack_ok = 1;
     }
 
-    int wanted = settings_wallpaper();
+    int wanted = settings_get(SET_WALLPAPER);
 
     if (pack_ok)
     {
@@ -242,7 +239,7 @@ int wallpaper_set(int index)
     if (!load(index))
         return 0;
 
-    settings_set_wallpaper(index);
+    settings_set(SET_WALLPAPER, index);     /* also re-applies the theme */
     return 1;
 }
 

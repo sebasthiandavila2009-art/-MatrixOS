@@ -22,7 +22,7 @@ IMAGE = $(BUILD)/matrixos.img
 
 C_SOURCES = kernel/kernel.c kernel/matrixfs.c kernel/lib.c \
             kernel/idt.c kernel/timer.c kernel/rtc.c kernel/memory.c \
-            kernel/sha256.c kernel/account.c kernel/settings.c \
+            kernel/sha256.c kernel/account.c kernel/settings.c kernel/theme.c \
             kernel/wallpaper.c kernel/ui.c kernel/login.c kernel/desktop.c \
             kernel/files.c kernel/terminal.c kernel/settings_app.c \
             kernel/fonts.c kernel/icons.c \
