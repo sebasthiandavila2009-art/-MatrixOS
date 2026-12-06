@@ -251,6 +251,7 @@ int memory_a20_enabled(void);
 int ata_init(void);
 int ata_present(void);
 unsigned int ata_sector_count(void);
+int ata_through_bios(void);                 /* a USB stick, through the BIOS */
 int ata_read(unsigned int lba, unsigned int count, void *buffer);
 int ata_write(unsigned int lba, unsigned int count, const void *buffer);
 

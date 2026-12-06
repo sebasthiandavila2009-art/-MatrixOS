@@ -448,7 +448,7 @@ static void cmd_disk(void)
         str_copy(line, "Disk:       ", sizeof(line));
         str_number(num, ata_sector_count() / 2048);
         str_append(line, num, sizeof(line));
-        str_append(line, " MB (ATA)", sizeof(line));
+        str_append(line, ata_through_bios() ? " MB (USB stick, through the BIOS)" : " MB (ATA)", sizeof(line));
         print(line, C_TEXT);
     }
     else

@@ -38,6 +38,14 @@ start:
 
     mov [boot_drive], dl
 
+    ; Tell the kernel which drive this is (for booting from a USB stick).
+    push es
+    xor ax, ax
+    mov es, ax
+    mov word [es:0x83F0], 0x4442          ; 'BD'
+    mov [es:0x83F2], dl
+    pop es
+
     ; ========================================
     ; 1. A20
     ; ========================================

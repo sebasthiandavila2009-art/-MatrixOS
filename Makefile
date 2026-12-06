@@ -31,7 +31,7 @@ C_SOURCES = kernel/kernel.c kernel/matrixfs.c kernel/lib.c \
 C_OBJECTS = $(patsubst %.c,$(BUILD)/%.o,$(C_SOURCES))
 
 # entry.o must be first: stage 2 jumps to the kernel's first byte.
-ASM_OBJECTS = $(BUILD)/kernel/entry.o $(BUILD)/kernel/interrupts.o
+ASM_OBJECTS = $(BUILD)/kernel/entry.o $(BUILD)/kernel/interrupts.o $(BUILD)/kernel/biosblob.o
 
 STAGE2_SECTORS = 4
 
@@ -105,6 +105,13 @@ $(BUILD)/kernel.elf: $(ASM_OBJECTS) $(C_OBJECTS) linker.ld
 $(BUILD)/kernel.bin: $(BUILD)/kernel.elf
 	$(LD) -flavor gnu -m elf_i386 -T linker.ld -nostdlib --oformat binary \
 		-o $@ $(ASM_OBJECTS) $(C_OBJECTS)
+
+# The BIOS bridge: real-mode code the kernel copies to 0x6000 (USB sticks on real PCs).
+$(BUILD)/bios.bin: boot/bios.asm
+	@mkdir -p $(dir $@)
+	$(ASM) -f bin $< -o $@
+
+$(BUILD)/kernel/biosblob.o: $(BUILD)/bios.bin
 
 $(BUILD)/stage2.bin: boot/stage2.asm
 	@mkdir -p $(dir $@)

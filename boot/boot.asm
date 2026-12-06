@@ -42,19 +42,19 @@ bpb_sec_per_clus    db 1
 bpb_reserved        dw 1
 bpb_fats            db 2
 bpb_root_entries    dw 224
-bpb_total_sectors   dw 2880
-bpb_media           db 0xF0
+bpb_total_sectors   dw 0                   ; (see bpb_total_big)
+bpb_media           db 0xF8                ; fixed disk (not a floppy)
 bpb_sec_per_fat     dw 9
-bpb_sec_per_track   dw 18
-bpb_heads           dw 2
+bpb_sec_per_track   dw 63
+bpb_heads           dw 255
 bpb_hidden          dd 0
-bpb_total_big       dd 0
+bpb_total_big       dd 131072
 bpb_drive           db 0
 bpb_reserved2       db 0
 bpb_signature       db 0x29
 bpb_serial          dd 0x4D41_5452
 bpb_label           db 'MATRIXOS   '
-bpb_fs_type         db 'FAT12   '
+bpb_fs_type         db 'MATRIXOS'
 
 start:
     cli
@@ -191,8 +191,8 @@ disk_error:
 ; ========================================
 
 boot_drive          db 0
-sectors_per_track   dw 18
-head_count          dw 2
+sectors_per_track   dw 63
+head_count          dw 255
 
 msg_error           db 'MatrixOS: disk read error', 0
 
@@ -201,5 +201,16 @@ msg_error           db 'MatrixOS: disk read error', 0
 ; Boot Signature
 ; ========================================
 
-times 510-($-$$) db 0
+; A partition table, so a PC treats a USB stick with MatrixOS on it as a
+; hard disk (not a floppy): one active partition, from sector 1 to the end
+; of the 64MB image (type 0xDA: data, no filesystem a PC would recognise).
+times 446-($-$$) db 0
+partition_table:
+    db 0x80                             ; active (bootable)
+    db 0, 2, 0                          ; start: CHS 0/0/2 (sector 1)
+    db 0xDA                             ; type
+    db 0xFE, 0xFF, 0xFF                 ; end: past what CHS can say
+    dd 1                                ; first sector (LBA)
+    dd 131071                           ; sectors
+    times 48 db 0                       ; the other three entries: empty
 dw 0xAA55
