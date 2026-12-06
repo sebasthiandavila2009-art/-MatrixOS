@@ -60,6 +60,36 @@ void keyboard_init(void)
 }
 
 /*
+ * At the end of boot (interrupts still off): tell the keyboard itself to
+ * send keys (0xF4, "enable scanning"). Some setups leave it silent after
+ * the controller is set up for the mouse, so the login screen could not
+ * be typed into even though the mouse worked.
+ */
+void keyboard_wake(void)
+{
+    for (int i = 0; i < 64 && (inb(0x64) & 1); i++)
+        (void)inb(KEYBOARD_DATA);
+
+    outb(0x64, 0xAE);                           /* keyboard port on */
+
+    for (int i = 0; i < 100000 && (inb(0x64) & 2); i++)
+        ;
+    outb(KEYBOARD_DATA, 0xF4);                  /* enable scanning */
+
+    /* Wait for its ACK (0xFA) and drop it. */
+    for (int i = 0; i < 200000; i++)
+    {
+        unsigned char status = inb(0x64);
+        if (status & 1)
+        {
+            (void)inb(KEYBOARD_DATA);
+            if (!(status & 0x20))
+                break;
+        }
+    }
+}
+
+/*
  * Return the next typed character, or 0 if there is none.
  * Handles Shift and Caps Lock; ignores key releases and keys that
  * don't produce a character.

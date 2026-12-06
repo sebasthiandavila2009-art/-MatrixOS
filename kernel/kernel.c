@@ -95,6 +95,7 @@ void kernel_main(void)
     net_init();             /* network card; gets an address by itself */
     webpages_install();     /* the pages the Web app opens with */
     boot_step("Starting MatrixOS...");
+    keyboard_wake();        /* make sure the keyboard sends keys */
 
     __asm__ volatile ("sti");
 
