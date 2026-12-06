@@ -409,6 +409,7 @@ void format_clock(char *out, int hour, int minute, int second);
 
 void keyboard_init(void);
 char keyboard_get_char(void);
+void mouse_take_byte(unsigned char value);      /* a mouse byte found by the keyboard driver */
 
 void mouse_init(void);
 int mouse_get_packet(int *dx, int *dy, int *dz, unsigned char *buttons);

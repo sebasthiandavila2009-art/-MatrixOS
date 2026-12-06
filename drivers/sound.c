@@ -335,6 +335,8 @@ void sound_init(void)
         /* IRQ 5 (QEMU's default too). The card stays quiet until a sound plays. */
         outb(SB_MIXER_ADDR, 0x80);
         outb(SB_MIXER_DATA, 0x02);
+        outb(SB_MIXER_ADDR, 0x81);                      /* DMA 1 (8-bit) and 5 (16-bit) */
+        outb(SB_MIXER_DATA, 0x22);
         irq_install_handler(SB_IRQ, sb_irq);
         irq_unmask(SB_IRQ);
     }

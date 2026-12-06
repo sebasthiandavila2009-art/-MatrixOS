@@ -40,6 +40,10 @@ static const char shift_map[0x3A] = {
 
 static void keyboard_irq(void)
 {
+    /* Already taken (by keyboard_get_char)? Then there's nothing to read. */
+    if (!(inb(0x64) & 1))
+        return;
+
     unsigned char scancode = inb(KEYBOARD_DATA);
     unsigned int next = (buffer_head + 1) % BUFFER_SIZE;
 
@@ -62,6 +66,31 @@ void keyboard_init(void)
  */
 char keyboard_get_char(void)
 {
+    /*
+     * A byte waiting in the controller with no interrupt for it (a lost
+     * interrupt would leave the keyboard silent forever): take it now.
+     * Bit 0 = data waiting, bit 5 = it's from the mouse.
+     */
+    if (buffer_tail == buffer_head)
+    {
+        unsigned int flags;
+        __asm__ volatile ("pushfl; popl %0; cli" : "=r"(flags) : : "memory");
+        unsigned char status = inb(0x64);
+        if (status & 1)
+        {
+            unsigned char value = inb(KEYBOARD_DATA);
+            if (status & 0x20)
+                mouse_take_byte(value);
+            else
+            {
+                buffer[buffer_head] = value;
+                buffer_head = (buffer_head + 1) % BUFFER_SIZE;
+            }
+        }
+        if (flags & 0x200)
+            __asm__ volatile ("sti" : : : "memory");
+    }
+
     while (buffer_tail != buffer_head)
     {
         unsigned char scancode = buffer[buffer_tail];

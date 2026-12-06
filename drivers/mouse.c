@@ -98,8 +98,23 @@ static void set_sample_rate(unsigned char rate)
     discard_mouse_response();
 }
 
+/* A mouse byte (from the interrupt, or found waiting by the keyboard driver). */
+void mouse_take_byte(unsigned char value)
+{
+    unsigned int next = (buffer_head + 1) % BUFFER_SIZE;
+
+    if (next != buffer_tail)
+    {
+        buffer[buffer_head] = value;
+        buffer_head = next;
+    }
+}
+
 static void mouse_irq(void)
 {
+    if (!(inb(MOUSE_STATUS_PORT) & 1))
+        return;
+
     unsigned char value = inb(MOUSE_DATA_PORT);
     unsigned int next = (buffer_head + 1) % BUFFER_SIZE;
 
@@ -117,6 +132,11 @@ static void mouse_irq(void)
 void mouse_init(void)
 {
     unsigned char config;
+
+    /* Anything left in the controller (keys pressed during boot, replies)
+       would be read as the configuration below: throw it away first. */
+    for (int i = 0; i < 64 && (inb(MOUSE_STATUS_PORT) & 1); i++)
+        (void)inb(MOUSE_DATA_PORT);
 
     /* Enable the PS/2 auxiliary (mouse) port. */
     if (!wait_write())
@@ -140,8 +160,12 @@ void mouse_init(void)
      * Bit 1: mouse interrupt (IRQ12) on
      * Bit 5: clear = mouse clock enabled
      */
-    config |= 0x03;
-    config &= (unsigned char)~0x20;
+    /*
+     * Also make sure the keyboard stays on whatever was read: bit 4 clear =
+     * keyboard clock enabled, bit 6 set = scancodes translated to set 1.
+     */
+    config |= 0x43;
+    config &= (unsigned char)~0x30;
 
     if (!wait_write())
         return;
@@ -152,6 +176,10 @@ void mouse_init(void)
         return;
 
     outb(MOUSE_DATA_PORT, config);
+
+    /* And switch the keyboard port on (in case it was off). */
+    if (wait_write())
+        outb(MOUSE_COMMAND_PORT, 0xAE);
 
     /* Disable reporting while configuring. */
     mouse_command(0xF5);
