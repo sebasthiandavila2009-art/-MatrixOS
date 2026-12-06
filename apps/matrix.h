@@ -35,7 +35,16 @@ extern char _start[], __image_size[], __memory_end[];
     const struct app_header app_header = {                              \
         APP_MAGIC, APP_ABI_VERSION, (unsigned int)_start,                \
         (unsigned int)__image_size, (unsigned int)__memory_end,          \
-        name, icon, { 0, 0, 0 }                                          \
+        name, icon, 0, { 0, 0 }                                          \
+    }
+
+/* The same, for an app that needs more than 4MB of memory (up to 32MB). */
+#define APP_WITH_MEMORY(name, icon, megabytes)                           \
+    __attribute__((section(".header"), used))                           \
+    const struct app_header app_header = {                              \
+        APP_MAGIC, APP_ABI_VERSION, (unsigned int)_start,                \
+        (unsigned int)__image_size, (unsigned int)__memory_end,          \
+        name, icon, (megabytes) * 1024u * 1024u, { 0, 0 }                \
     }
 
 /* ---------- system calls ---------- */
@@ -108,6 +117,27 @@ static inline int file_list(const char *folder, int n, char name[64]) { return s
 /* The internet (http:// pages). A fetch runs in the background; the app
    gets EVENT_APP_NET (key = id) when it's finished. */
 static inline int net_fetch(const char *url) { return syscall5(SYS_NET_FETCH, (u32)url, 0, 0, 0, 0); }
+/* Pictures from files (apps/lib/image.c): PNG, JPEG, GIF and BMP. */
+enum { PIC_UNKNOWN, PIC_PNG, PIC_JPEG, PIC_GIF, PIC_BMP };
+struct pic { int w, h; u32 *pixels; };     /* 0xAARRGGBB */
+int pic_kind(const unsigned char *data, u32 length);
+/* Decode a picture file; bigger than max_w x max_h (0 = any) is shrunk to fit. 1 = ok. */
+int pic_decode(const void *file, u32 length, struct pic *out, int max_w, int max_h);
+int pic_info(const void *file, u32 length, int *w, int *h);
+int pic_load(const char *path, struct pic *out, int max_w, int max_h);   /* from a file */
+int pic_name(const char *name);         /* .png .jpg .jpeg .gif .bmp? */
+
+/* Memory: a stack. mem_mark() remembers where it is; mem_release(mark) frees everything since. */
+void *mem_alloc(u32 bytes);
+u32 mem_mark(void);
+void mem_release(u32 mark);
+u32 mem_free(void);
+
+/* Memory the app has, and pictures (0xAARRGGBB pixels, sw x sh) drawn scaled into a box. */
+static inline u32 memory_size(void) { return (u32)syscall5(SYS_MEMORY, 0, 0, 0, 0, 0); }
+static inline void picture(const u32 *pixels, int sw, int sh, int x, int y, int w, int h)
+{ syscall5(SYS_PICTURE, (u32)pixels, XY(x, y), XY(w, h), XY(sw, sh), 0); }
+
 /* Send a form (POST): data is name=value&name2=value2 */
 static inline int net_post(const char *url, const char *data) { return syscall5(SYS_NET_FETCH, (u32)url, (u32)data, 0, 0, 0); }
 static inline int net_result(int id, struct app_fetch_info *info, char *buf, int size)

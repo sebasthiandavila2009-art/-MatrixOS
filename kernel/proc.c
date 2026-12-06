@@ -40,6 +40,7 @@ struct proc
     char name[24];
     void *memory_raw;               /* what kmalloc returned           */
     unsigned int memory;            /* 4MB-aligned physical address    */
+    unsigned int size;              /* bytes of memory (4MB steps)     */
     struct interrupt_frame frame;   /* registers while not running     */
     unsigned int wait_ptr;          /* where to put the next event     */
 
@@ -97,7 +98,7 @@ void apps_init(void)
         if (h->magic != APP_MAGIC || h->version != APP_ABI_VERSION ||
             h->image_size == 0 || h->image_size > APP_SLOT_SECTORS * 512 ||
             h->memory_end > APP_BASE + APP_SIZE - 0x10000)
-            continue;
+            continue;           /* it must at least run in the smallest size */
 
         for (int i = 0; i < 23; i++)
             apps[installed].name[i] = h->name[i];
@@ -216,13 +217,32 @@ int proc_launch_arg(int app_index, const char *arg)
         return -1;
 
     struct proc *p = &procs[pid];
-    unsigned char *mem = kmalloc_aligned(APP_SIZE, APP_SIZE, &p->memory_raw);
+    static unsigned char sector[512];
+    struct app_header first;
 
-    if (!mem)
+    if (!ata_read(APP_SLOT_SECTOR + apps[app_index].slot * APP_SLOT_SECTORS, 1, sector))
         return -1;
+    first = *(struct app_header *)sector;
 
-    for (unsigned int i = 0; i < APP_SIZE; i++)
-        mem[i] = 0;
+    /* Memory: what the app asks for (in 4MB steps), or less if there isn't enough. */
+    unsigned int size = first.memory > APP_SIZE ? (first.memory + APP_SIZE - 1) & ~(APP_SIZE - 1) : APP_SIZE;
+    if (size > APP_SIZE_MAX)
+        size = APP_SIZE_MAX;
+
+    unsigned char *mem = 0;
+
+    while (!mem)
+    {
+        mem = kmalloc_aligned(size, APP_SIZE, &p->memory_raw);
+        if (!mem && size == APP_SIZE)
+            return -1;
+        if (!mem)
+            size -= APP_SIZE;
+    }
+
+    unsigned int *words = (unsigned int *)mem;
+    for (unsigned int i = 0; i < size / 4; i++)
+        words[i] = 0;
 
     unsigned int sectors = APP_SLOT_SECTORS;
 
@@ -243,6 +263,7 @@ int proc_launch_arg(int app_index, const char *arg)
     copy_name(p->name, apps[app_index].name, sizeof(p->name));
     copy_name(p->title, p->name, sizeof(p->title));
     p->memory = (unsigned int)mem;
+    p->size = size;
     p->queue_head = p->queue_tail = 0;
     p->surface = 0;
     p->window_w = p->window_h = 0;
@@ -256,7 +277,7 @@ int proc_launch_arg(int app_index, const char *arg)
         f[i] = 0;
 
     p->frame.eip = h->entry;
-    p->frame.user_esp = APP_BASE + APP_SIZE - 16;
+    p->frame.user_esp = APP_BASE + size - 16;
     p->frame.eflags = 0x202;                    /* interrupts on */
 
     return pid;
@@ -348,13 +369,13 @@ static void run(int pid)
     p->state = PROC_RUNNING;
     run_started = timer_ticks();
 
-    paging_map_app(p->memory);
+    paging_map_app(p->memory, p->size);
 
     /* app_enter "returns" here through app_leave(). */
     __asm__ volatile ("cli");
     int reason = app_enter(&p->frame, &kernel_ctx);
 
-    paging_map_app(0);
+    paging_map_app(0, 0);
     current = -1;
     __asm__ volatile ("sti");
 
@@ -414,9 +435,9 @@ void proc_run_ready(void)
             struct app_event e;
 
             pop_event(p, &e);
-            paging_map_app(p->memory);
+            paging_map_app(p->memory, p->size);
             *(struct app_event *)p->wait_ptr = e;
-            paging_map_app(0);
+            paging_map_app(0, 0);
 
             p->frame.eax = 1;
             p->state = PROC_READY;
@@ -476,7 +497,8 @@ void proc_timer(struct interrupt_frame *f)
 /* Is [addr, addr+size) inside the app's memory? */
 static int user_range(unsigned int addr, unsigned int size)
 {
-    return addr >= APP_BASE && size <= APP_SIZE && addr - APP_BASE <= APP_SIZE - size;
+    unsigned int have = current >= 0 ? procs[current].size : APP_SIZE;
+    return addr >= APP_BASE && size <= have && addr - APP_BASE <= have - size;
 }
 
 /* Copy a string from the app (at most max-1 characters). */
@@ -902,6 +924,27 @@ void syscall_dispatch(struct interrupt_frame *f)
     case SYS_OPEN:
         result = user_string(a, text, sizeof(text)) ? open_path(text) : -1;
         break;
+
+    case SYS_MEMORY:
+        result = (int)p->size;
+        break;
+
+    case SYS_PICTURE:
+    {
+        int sw = (int)(d & 0xFFFF), sh = (int)(d >> 16);
+
+        if (sw > 0 && sh > 0 && sw <= 8192 && sh <= 8192 &&
+            user_range(a, (unsigned int)sw * (unsigned int)sh * 4) && begin_draw(p))
+        {
+            gfx_picture((short)(b & 0xFFFF), (short)(b >> 16), (short)(c & 0xFFFF), (short)(c >> 16),
+                        (const unsigned int *)a, sw, sh);
+            end_draw();
+            result = 0;
+        }
+        else
+            result = -1;
+        break;
+    }
 
     case SYS_CLIPBOARD_SET:
         if (b <= 256 * 1024 && user_range(a, b))

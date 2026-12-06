@@ -13,7 +13,8 @@
 #define MATRIX_ABI_H
 
 #define APP_BASE        0x40000000u
-#define APP_SIZE        0x00400000u        /* 4MB */
+#define APP_SIZE        0x00400000u        /* 4MB: the least an app gets */
+#define APP_SIZE_MAX    0x02000000u        /* 32MB: the most it can ask for */
 #define APP_MAGIC       0x5041584Du        /* "MXAP" */
 #define APP_ABI_VERSION 1
 
@@ -26,7 +27,8 @@ struct app_header
     unsigned int memory_end;    /* end of code + data + bss */
     char name[24];
     unsigned int icon;          /* APP_ICON_* */
-    unsigned int reserved[3];
+    unsigned int memory;        /* bytes of memory it wants (0 = APP_SIZE), MatrixOS 4.7+ */
+    unsigned int reserved[2];
 };
 
 enum app_icon
@@ -80,6 +82,9 @@ enum
     SYS_FILE_DELETE,    /* (path) -> 0, -1  (files only)         */
     SYS_FOLDER_CREATE,  /* (path) -> 0, -1  (fine if it exists)  */
     SYS_OPEN,           /* (path) -> 0, -1  open a file in the app made for it */
+    SYS_MEMORY,         /* () -> bytes of memory the app has (from APP_BASE) */
+    SYS_PICTURE,        /* (pixels, x|y<<16, w|h<<16, sw|sh<<16) draw 0xAARRGGBB pixels
+                           (sw x sh) scaled into the box, see-through parts blended */
 };
 
 /* Fetching a web page (http:// only for now). */

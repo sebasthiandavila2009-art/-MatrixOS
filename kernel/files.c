@@ -270,6 +270,7 @@ const char *app_for_file(const char *name)
     static const struct { const char *ext, *app; } kinds[] = {
         { ".html", "Web" }, { ".htm", "Web" },
         { ".png", "Photos" }, { ".jpg", "Photos" }, { ".jpeg", "Photos" }, { ".bmp", "Photos" },
+        { ".gif", "Photos" },
         { ".txt", "Notes" }, { ".md", "Notes" },
     };
     int n = str_len(name);

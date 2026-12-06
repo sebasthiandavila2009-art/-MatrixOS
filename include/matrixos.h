@@ -177,7 +177,7 @@ struct tss
 
 void cpu_init(void);
 void paging_init(void);
-void paging_map_app(unsigned int physical);
+void paging_map_app(unsigned int physical, unsigned int size);
 
 /* ---------- apps / processes (proc.c) ---------- */
 
@@ -290,6 +290,7 @@ int wallpaper_draw(int index, int x, int y, int w, int h, int quick);
 int wallpaper_size(int index, int *w, int *h);
 void gfx_line(int x1, int y1, int x2, int y2, int width, color_t c, int alpha);
 void gfx_scale(int x, int y, int w, int h, const unsigned int *src, int sw, int sh);
+void gfx_picture(int x, int y, int w, int h, const unsigned int *src, int sw, int sh);   /* with alpha */
 unsigned int *gfx_backbuffer(void);
 void gfx_target(unsigned int *buffer, int w, int h);    /* draw into a surface */
 void gfx_target_screen(void);
