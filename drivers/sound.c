@@ -3,11 +3,12 @@
  *
  * Two kinds of hardware:
  *
- *   - Sound Blaster 16 (QEMU: -device sb16): real audio. MatrixOS runs a
- *     small synthesizer: up to SOUND_VOICES notes at once (so tunes can
- *     have a melody and a bass line), each a soft triangle-ish wave with
- *     a short fade in and out so notes don't click. Samples go to the card
- *     by DMA, 22050 times a second, 8-bit mono.
+ *   - Sound Blaster 16 (QEMU: -device sb16): real audio, 16-bit mono at
+ *     22050 samples a second, by DMA (channel 5). Two things are mixed:
+ *     a small synthesizer (up to SOUND_VOICES notes at once, so tunes can
+ *     have a melody and a bass line, each a soft triangle-ish wave with a
+ *     short fade in and out so notes don't click), and recorded system
+ *     sounds (assets/sounds.bin, kept on the disk), up to 4 at once.
  *   - PC speaker: the beeper every PC has. One note at a time, square
  *     wave, used when there's no Sound Blaster.
  *
@@ -29,15 +30,16 @@
 #define SB_READ       (SB_BASE + 0xA)
 #define SB_WRITE      (SB_BASE + 0xC)
 #define SB_STATUS     (SB_BASE + 0xE)       /* also acknowledges 8-bit IRQs */
+#define SB_ACK16      (SB_BASE + 0xF)       /* acknowledges 16-bit IRQs */
 #define SB_IRQ        5
-#define SB_DMA        1                     /* 8-bit DMA channel */
+#define SB_DMA16      5                     /* 16-bit DMA channel */
 
 #define RATE          22050
 #define HALF          1024                  /* samples per IRQ (~46ms) */
 
-/* DMA can only reach the first 16MB and can't cross a 64KB line: keep
-   the buffer in the kernel's own (low) memory. */
-static unsigned char dma_buffer[HALF * 2] __attribute__((aligned(4096)));
+/* DMA can only reach the first 16MB, and 16-bit DMA can't cross a 128KB
+   line: keep the buffer in the kernel's own (low) memory, on a 128KB line. */
+static short dma_buffer[HALF * 2] __attribute__((aligned(131072)));
 static int next_half = 0;
 
 static int sb16 = 0;
@@ -106,6 +108,22 @@ struct voice
 static struct voice voices[SOUND_VOICES];
 static int ready = 0;
 
+/* Recorded system sounds. */
+#define EFFECT_VOICES 4
+#define SOUNDS_SECTOR 15616
+#define SOUNDS_SECTORS 768
+
+struct effect
+{
+    char name[24];
+    const short *samples;
+    int count;
+};
+
+static struct effect effects[32];
+static int effect_count = 0;
+static struct { const short *samples; int count, position; } playing[EFFECT_VOICES];
+
 
 /* ---------- the synthesizer (Sound Blaster) ---------- */
 
@@ -119,7 +137,7 @@ static int wave(unsigned int phase)
     return (tri * 3 + sq) / 4;
 }
 
-static void render(unsigned char *out, int count)
+static void render(short *out, int count)
 {
     int volume = settings_get(SET_VOLUME);              /* 0..10 */
 
@@ -150,13 +168,24 @@ static void render(unsigned char *out, int count)
             }
         }
 
-        /* Four voices at full level could reach 4x: keep it in range. */
-        int sample = mix * volume / 22;
+        /* Notes: four voices at full level could reach 4x, so keep them down. */
+        int sample = mix * volume * 256 / 22;
 
-        if (sample > 127) sample = 127;
-        if (sample < -128) sample = -128;
+        /* Recorded sounds, as they are (scaled by the volume). */
+        int recorded = 0;
+        for (int e = 0; e < EFFECT_VOICES; e++)
+            if (playing[e].samples)
+            {
+                recorded += playing[e].samples[playing[e].position++];
+                if (playing[e].position >= playing[e].count)
+                    playing[e].samples = 0;
+            }
+        sample += recorded * volume / 11;
 
-        out[i] = (unsigned char)(sample + 128);
+        if (sample > 32767) sample = 32767;
+        if (sample < -32768) sample = -32768;
+
+        out[i] = (short)sample;
     }
 }
 
@@ -164,7 +193,7 @@ static int dsp_write(unsigned char value);
 
 static void sb_irq(void)
 {
-    inb(SB_STATUS);                                     /* acknowledge */
+    inb(SB_ACK16);                                      /* acknowledge */
 
     if (!sb_running)
         return;
@@ -172,8 +201,8 @@ static void sb_irq(void)
     /* A second of silence: pause the card until the next sound. */
     if (quiet_ticks > TIMER_HZ)
     {
-        dsp_write(0xD0);                                /* pause 8-bit DMA */
-        dsp_write(0xDA);                                /* and leave auto mode */
+        dsp_write(0xD5);                                /* pause 16-bit DMA */
+        dsp_write(0xD9);                                /* and leave auto mode */
         sb_running = 0;
         return;
     }
@@ -215,7 +244,7 @@ static int sb_detect(void)
 static void sb_start(void)
 {
     unsigned int address = (unsigned int)dma_buffer;
-    unsigned int length = HALF * 2;
+    unsigned int words = HALF * 2;
 
     if (sb_running)
         return;
@@ -226,23 +255,24 @@ static void sb_start(void)
     next_half = 0;
     render(dma_buffer, HALF * 2);                       /* the first sound, both halves */
 
-    /* DMA channel 1: auto-repeat, memory -> card. */
-    outb(0x0A, 0x04 | SB_DMA);                          /* mask */
-    outb(0x0C, 0);                                      /* reset flip-flop */
-    outb(0x0B, 0x58 | SB_DMA);                          /* single, auto-init, read */
-    outb(0x02, address & 0xFF);
-    outb(0x02, (address >> 8) & 0xFF);
-    outb(0x83, (address >> 16) & 0xFF);                 /* page */
-    outb(0x03, (length - 1) & 0xFF);
-    outb(0x03, ((length - 1) >> 8) & 0xFF);
-    outb(0x0A, SB_DMA);                                 /* unmask */
+    /* DMA channel 5 (16-bit): auto-repeat, memory -> card. Addresses and
+       lengths are in 16-bit words. */
+    outb(0xD4, 0x04 | (SB_DMA16 - 4));                  /* mask */
+    outb(0xD8, 0);                                      /* reset flip-flop */
+    outb(0xD6, 0x58 | (SB_DMA16 - 4));                  /* single, auto-init, read */
+    outb(0xC4, (address >> 1) & 0xFF);
+    outb(0xC4, (address >> 9) & 0xFF);
+    outb(0x8B, (address >> 16) & 0xFF);                 /* page */
+    outb(0xC6, (words - 1) & 0xFF);
+    outb(0xC6, ((words - 1) >> 8) & 0xFF);
+    outb(0xD4, SB_DMA16 - 4);                           /* unmask */
 
     dsp_write(0xD1);                                    /* speaker on */
     dsp_write(0x41);                                    /* output rate */
     dsp_write((RATE >> 8) & 0xFF);
     dsp_write(RATE & 0xFF);
-    dsp_write(0xC6);                                    /* 8-bit, auto-init, output */
-    dsp_write(0x00);                                    /* mono, unsigned */
+    dsp_write(0xB6);                                    /* 16-bit, auto-init, output */
+    dsp_write(0x10);                                    /* mono, signed */
     dsp_write((HALF - 1) & 0xFF);                       /* IRQ every half */
     dsp_write(((HALF - 1) >> 8) & 0xFF);
 
@@ -250,6 +280,37 @@ static void sb_start(void)
     irq_restore(flags);
 }
 
+
+/* Load the recorded system sounds from the disk. */
+static void load_effects(void)
+{
+    unsigned char *buf = kmalloc(SOUNDS_SECTORS * 512);
+
+    if (!buf)
+        return;
+    if (!ata_read(SOUNDS_SECTOR, SOUNDS_SECTORS, buf) || buf[0] != 'M' || buf[1] != 'X' ||
+        buf[2] != 'S' || buf[3] != 'N')
+    {
+        kfree(buf);
+        return;
+    }
+
+    unsigned int count = *(unsigned int *)(buf + 4);
+    for (unsigned int i = 0; i < count && effect_count < 32; i++)
+    {
+        const unsigned char *e = buf + 8 + i * 32;
+        unsigned int offset = *(const unsigned int *)(e + 24), samples = *(const unsigned int *)(e + 28);
+
+        if (offset + samples * 2 > SOUNDS_SECTORS * 512)
+            continue;
+        struct effect *f = &effects[effect_count++];
+        for (int k = 0; k < 23; k++)
+            f->name[k] = (char)e[k];
+        f->name[23] = 0;
+        f->samples = (const short *)(buf + offset);
+        f->count = (int)samples;
+    }
+}
 
 /* ---------- public ---------- */
 
@@ -269,6 +330,8 @@ void sound_init(void)
 
     if (sb16)
     {
+        load_effects();
+
         /* IRQ 5 (QEMU's default too). The card stays quiet until a sound plays. */
         outb(SB_MIXER_ADDR, 0x80);
         outb(SB_MIXER_DATA, 0x02);
@@ -279,7 +342,7 @@ void sound_init(void)
 
 const char *sound_device(void)
 {
-    return sb16 ? "Sound Blaster 16" : "PC speaker";
+    return sb16 ? "Sound Blaster 16 (16-bit)" : "PC speaker";
 }
 
 int sound_play(int voice, const struct app_note *notes, int count, int owner)
@@ -381,11 +444,48 @@ void sound_tick(void)
     for (int v = 0; v < SOUND_VOICES; v++)
         if (voices[v].count || voices[v].level > 0)
             busy = 1;
+    for (int e = 0; e < EFFECT_VOICES; e++)
+        if (playing[e].samples)
+            busy = 1;
     quiet_ticks = busy ? 0 : quiet_ticks + 1;
 
     /* The PC speaker can only play one note: the highest (the melody). */
     if (!sb16)
         speaker(settings_get(SET_VOLUME) ? loudest : 0);
+}
+
+/* Play a recorded system sound by name ("app_open"). 1 = it's playing. */
+int sound_effect(const char *name)
+{
+    if (!sb16 || !settings_get(SET_SOUNDS))
+        return 0;
+
+    for (int i = 0; i < effect_count; i++)
+    {
+        const char *a = effects[i].name, *b = name;
+        while (*a && *a == *b) { a++; b++; }
+        if (*a || *b)
+            continue;
+
+        /* A free player (or take over the oldest). */
+        unsigned int flags = irq_off();
+        int slot = 0;
+        for (int k = 0; k < EFFECT_VOICES; k++)
+            if (!playing[k].samples)
+            {
+                slot = k;
+                break;
+            }
+        playing[slot].samples = effects[i].samples;
+        playing[slot].count = effects[i].count;
+        playing[slot].position = 0;
+        quiet_ticks = 0;
+        irq_restore(flags);
+
+        sb_start();
+        return 1;
+    }
+    return 0;
 }
 
 /* Built-in system sounds. */

@@ -66,6 +66,7 @@ static int current = -1;                    /* pid running right now */
 static struct kernel_context kernel_ctx;
 static unsigned int run_started;
 static int any_dirty = 0;
+static unsigned int dirty_mask = 0;      /* which apps redrew (bit = pid) */
 static char crash_message[80];
 static int crash_pending = 0;
 
@@ -466,6 +467,16 @@ int proc_take_dirty(void)
     return d;
 }
 
+/* Which apps redrew since last time (bit = pid). */
+unsigned int proc_take_dirty_mask(void)
+{
+    unsigned int m = dirty_mask;
+
+    dirty_mask = 0;
+    any_dirty = 0;
+    return m;
+}
+
 
 /* ========================================
    Faults and timeouts
@@ -664,6 +675,7 @@ void syscall_dispatch(struct interrupt_frame *f)
     case SYS_PRESENT:
         p->dirty = 1;
         any_dirty = 1;
+        dirty_mask |= 1u << current;
         break;
 
     case SYS_THEME:
@@ -927,6 +939,10 @@ void syscall_dispatch(struct interrupt_frame *f)
 
     case SYS_MEMORY:
         result = (int)p->size;
+        break;
+
+    case SYS_SYSTEM_SOUND:
+        result = user_string(a, text, sizeof(text)) ? sound_effect(text) : 0;
         break;
 
     case SYS_NET_SECURITY:

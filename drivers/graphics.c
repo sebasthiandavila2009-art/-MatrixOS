@@ -1,5 +1,11 @@
 // MatrixOS Graphics Driver
-// Version 2.0 - Bochs/QEMU display adapter + VESA, 32-bit colour
+// Version 3.0 - Bochs/QEMU display adapter + VESA, 32-bit colour
+//
+// 3.0: drawing can be limited to the part of the screen that changed
+// (gfx_set_base_clip + graphics_present_rect), text and pictures are drawn
+// with their clipping worked out once instead of per pixel, and the mouse
+// pointer is a smooth, shadowed arrow that doesn't flicker when the screen
+// under it is redrawn.
 //
 // Stage 2 picks a VESA mode (1280x720 if the card has it) and leaves
 // the details at VIDEO_INFO. If the graphics card is the Bochs/QEMU
@@ -74,8 +80,9 @@ static int target_h = 0;
 
 static int clip_x0, clip_y0, clip_x1, clip_y1;
 
-#define CURSOR_W 12
-#define CURSOR_H 19
+/* The part of the screen being redrawn: drawing on the screen never goes outside it. */
+static int base_on = 0, base_x0, base_y0, base_x1, base_y1;
+
 static int cursor_x = 0;
 static int cursor_y = 0;
 static int cursor_visible = 0;
@@ -273,10 +280,11 @@ void gfx_target_screen(void)
 
 void gfx_set_clip(int x, int y, int w, int h)
 {
-    clip_x0 = x < 0 ? 0 : x;
-    clip_y0 = y < 0 ? 0 : y;
-    clip_x1 = x + w > target_w ? target_w : x + w;
-    clip_y1 = y + h > target_h ? target_h : y + h;
+    gfx_reset_clip();
+    if (x > clip_x0) clip_x0 = x;
+    if (y > clip_y0) clip_y0 = y;
+    if (x + w < clip_x1) clip_x1 = x + w;
+    if (y + h < clip_y1) clip_y1 = y + h;
 }
 
 void gfx_reset_clip(void)
@@ -285,6 +293,44 @@ void gfx_reset_clip(void)
     clip_y0 = 0;
     clip_x1 = target_w;
     clip_y1 = target_h;
+
+    if (base_on && target == backbuffer)
+    {
+        if (base_x0 > clip_x0) clip_x0 = base_x0;
+        if (base_y0 > clip_y0) clip_y0 = base_y0;
+        if (base_x1 < clip_x1) clip_x1 = base_x1;
+        if (base_y1 < clip_y1) clip_y1 = base_y1;
+    }
+}
+
+/* Limit all drawing on the screen to this rectangle (until gfx_clear_base_clip). */
+void gfx_set_base_clip(int x, int y, int w, int h)
+{
+    base_on = 1;
+    base_x0 = x;
+    base_y0 = y;
+    base_x1 = x + w;
+    base_y1 = y + h;
+    gfx_reset_clip();
+}
+
+void gfx_clear_base_clip(void)
+{
+    base_on = 0;
+    gfx_reset_clip();
+}
+
+/* Is any of this rectangle inside the clip? (To skip drawing early.) */
+int gfx_visible(int x, int y, int w, int h)
+{
+    return x < clip_x1 && y < clip_y1 && x + w > clip_x0 && y + h > clip_y0;
+}
+
+/* Copy the clipped part of a full-screen picture into the target. */
+void gfx_restore(const unsigned int *full)
+{
+    for (int row = clip_y0; row < clip_y1; row++)
+        copy32(&target[row * target_w + clip_x0], &full[row * target_w + clip_x0], clip_x1 - clip_x0);
 }
 
 /* Clip a rectangle; returns 0 if nothing is left. */
@@ -426,6 +472,9 @@ static int round_coverage(int px, int py, int x, int y, int w, int h, int r)
 
 void gfx_round_rect(int x, int y, int w, int h, int r, color_t c, int alpha)
 {
+    if (!gfx_visible(x, y, w, h) || alpha <= 0)
+        return;
+
     if (r * 2 > w) r = w / 2;
     if (r * 2 > h) r = h / 2;
 
@@ -441,6 +490,9 @@ void gfx_round_rect(int x, int y, int w, int h, int r, color_t c, int alpha)
         {
             int py = ys[k];
 
+            if (py < clip_y0 || py >= clip_y1)
+                continue;
+
             gfx_blend(x + r, py, w - 2 * r, 1, c, alpha);
 
             for (int px = x; px < x + r; px++)
@@ -455,6 +507,9 @@ void gfx_round_rect(int x, int y, int w, int h, int r, color_t c, int alpha)
 /* A 1-pixel antialiased border around a rounded rectangle. */
 void gfx_round_outline(int x, int y, int w, int h, int r, color_t c, int alpha)
 {
+    if (!gfx_visible(x, y, w, h) || alpha <= 0)
+        return;
+
     if (r * 2 > w) r = w / 2;
     if (r * 2 > h) r = h / 2;
 
@@ -501,20 +556,23 @@ void gfx_circle(int cx, int cy, int r, color_t c, int alpha)
 
 void gfx_image_alpha(int x, int y, const struct image *img, int alpha)
 {
-    for (int row = 0; row < img->h; row++)
+    int c0 = x < clip_x0 ? clip_x0 - x : 0, c1 = x + img->w > clip_x1 ? clip_x1 - x : img->w;
+    int r0 = y < clip_y0 ? clip_y0 - y : 0, r1 = y + img->h > clip_y1 ? clip_y1 - y : img->h;
+
+    for (int row = r0; row < r1; row++)
     {
-        int py = y + row;
+        unsigned int *out = &target[(y + row) * target_w + x];
+        const unsigned int *src = &img->px[row * img->w];
 
-        if (py < clip_y0 || py >= clip_y1)
-            continue;
-
-        for (int col = 0; col < img->w; col++)
+        for (int col = c0; col < c1; col++)
         {
-            unsigned int p = img->px[row * img->w + col];
+            unsigned int p = src[col];
             int a = (int)(p >> 24) * alpha / 255;
 
-            if (a)
-                plot(x + col, py, p & 0xFFFFFF, a);
+            if (a >= 255)
+                out[col] = p & 0xFFFFFF;
+            else if (a)
+                out[col] = blend(out[col], p & 0xFFFFFF, a);
         }
     }
 }
@@ -522,6 +580,9 @@ void gfx_image_alpha(int x, int y, const struct image *img, int alpha)
 /* Draw an image's shape in one colour (its alpha channel only). */
 void gfx_image_tint(int x, int y, const struct image *img, color_t c)
 {
+    if (!gfx_visible(x, y, img->w, img->h))
+        return;
+
     for (int row = 0; row < img->h; row++)
         for (int col = 0; col < img->w; col++)
         {
@@ -535,6 +596,9 @@ void gfx_image_tint(int x, int y, const struct image *img, color_t c)
 /* Rounded rectangle filled with a top-to-bottom gradient. */
 void gfx_round_gradient(int x, int y, int w, int h, int r, color_t top, color_t bottom, int alpha)
 {
+    if (!gfx_visible(x, y, w, h) || alpha <= 0)
+        return;
+
     if (r * 2 > w) r = w / 2;
     if (r * 2 > h) r = h / 2;
 
@@ -566,22 +630,27 @@ void gfx_image(int x, int y, const struct image *img)
 
 void gfx_mask(int x, int y, const struct mask *m, color_t c, int alpha)
 {
-    for (int row = 0; row < m->h; row++)
-    {
-        for (int col = 0; col < m->w; col++)
-        {
-            int a = m->a[row * m->w + col];
+    int c0 = x < clip_x0 ? clip_x0 - x : 0, c1 = x + m->w > clip_x1 ? clip_x1 - x : m->w;
+    int r0 = y < clip_y0 ? clip_y0 - y : 0, r1 = y + m->h > clip_y1 ? clip_y1 - y : m->h;
 
-            if (a)
-                plot(x + col, y + row, c, a * alpha / 255);
-        }
+    for (int row = r0; row < r1; row++)
+    {
+        unsigned int *p = &target[(y + row) * target_w + x];
+        const unsigned char *src = &m->a[row * m->w];
+
+        for (int col = c0; col < c1; col++)
+            if (src[col])
+            {
+                int a = src[col] * alpha / 255;
+                p[col] = a >= 255 ? c : blend(p[col], c, a);
+            }
     }
 }
 
 /* Copy a full-screen picture (e.g. the wallpaper) into the back buffer. */
 void gfx_copy_screen(const unsigned int *pixels)
 {
-    copy32(backbuffer, pixels, screen_width * screen_height);
+    gfx_restore(pixels);
 }
 
 /* Copy an opaque 0xRRGGBB picture (e.g. an app's window) quickly. */
@@ -859,19 +928,32 @@ int gfx_text_width(const struct font *f, const char *text)
 int gfx_text_spaced(const struct font *f, int x, int y, const char *text,
                     color_t c, int spacing)
 {
+    /* The whole line outside the clip: just measure it. */
+    if (y >= clip_y1 || y + f->height + 8 <= clip_y0 || x >= clip_x1)
+        return x + gfx_text_width_spaced(f, text, spacing) + (*text ? spacing : 0);
+
     for (; *text; text++)
     {
         const struct glyph *g = glyph_of(f, *text);
         const unsigned char *a = &f->data[g->offset];
+        int gx = x + g->xoff, gy = y + g->yoff;
 
-        for (int row = 0; row < g->h; row++)
+        /* Clip the glyph once, then draw its rows without checks. */
+        int c0 = gx < clip_x0 ? clip_x0 - gx : 0;
+        int c1 = gx + g->w > clip_x1 ? clip_x1 - gx : g->w;
+        int r0 = gy < clip_y0 ? clip_y0 - gy : 0;
+        int r1 = gy + g->h > clip_y1 ? clip_y1 - gy : g->h;
+
+        for (int row = r0; row < r1; row++)
         {
-            for (int col = 0; col < g->w; col++)
-            {
-                int alpha = a[row * g->w + col];
+            unsigned int *p = &target[(gy + row) * target_w + gx];
+            const unsigned char *src = a + row * g->w;
 
+            for (int col = c0; col < c1; col++)
+            {
+                int alpha = src[col];
                 if (alpha)
-                    plot(x + g->xoff + col, y + g->yoff + row, c, alpha);
+                    p[col] = alpha >= 250 ? c : blend(p[col], c, alpha);
             }
         }
 
@@ -916,24 +998,33 @@ static void send(int row, int x, int w, const unsigned int *pixels)
     }
 }
 
-/* Put back what's on the screen under a rectangle (from the front copy). */
-static void restore_rows(int x, int y, int w, int h)
+
+/* Send the changed pixels inside a rectangle to the screen. */
+static int cursor_overlaps(int x0, int y0, int x1, int y1);
+static void cursor_draw(void);
+
+void graphics_present_rect(int x, int y, int w, int h)
 {
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x + w > screen_width) w = screen_width - x;
+    if (y + h > screen_height) h = screen_height - y;
+    if (full_present)
+    {
+        x = y = 0;
+        w = screen_width;
+        h = screen_height;
+    }
+    if (w <= 0 || h <= 0)
+        return;
+
+    int touched_cursor = 0;
+
     for (int row = y; row < y + h; row++)
-        send(row, x, w, front);
-}
-
-void graphics_present(void)
-{
-    int had_cursor = cursor_visible;
-
-    cursor_hide();
-
-    for (int row = 0; row < screen_height; row++)
     {
         unsigned int *b = &backbuffer[row * screen_width];
         unsigned int *f = &front[row * screen_width];
-        int first = 0, last = screen_width - 1;
+        int first = x, last = x + w - 1;
 
         if (!full_present)
         {
@@ -950,41 +1041,138 @@ void graphics_present(void)
 
         int n = last - first + 1;
 
-        send(row, first, n, backbuffer);
         copy32(&f[first], &b[first], n);
+        send(row, first, n, backbuffer);
+
+        if (cursor_visible && cursor_overlaps(first, row, last + 1, row + 1))
+            touched_cursor = 1;
     }
 
     full_present = 0;
 
-    if (had_cursor)
-        cursor_show(cursor_x, cursor_y);
+    /* Put the pointer back where the new pixels went over it (no hide/show flicker). */
+    if (touched_cursor)
+        cursor_draw();
+}
+
+void graphics_present(void)
+{
+    graphics_present_rect(0, 0, screen_width, screen_height);
 }
 
 
 /* ---------- mouse cursor ---------- */
 
-/* 'X' = dark outline, 'o' = white fill. */
-static const char *const arrow[CURSOR_H] = {
-    "X           ",
-    "XX          ",
-    "XoX         ",
-    "XooX        ",
-    "XoooX       ",
-    "XooooX      ",
-    "XoooooX     ",
-    "XooooooX    ",
-    "XoooooooX   ",
-    "XooooooooX  ",
-    "XoooooooooX ",
-    "XooooooXXXXX",
-    "XoooXooX    ",
-    "XooX XooX   ",
-    "XoX  XooX   ",
-    "XX    XooX  ",
-    "X     XooX  ",
-    "       XooX ",
-    "        XX  ",
+/*
+ * A smooth arrow: worked out once from its outline (in 16ths of a pixel),
+ * 4x4 samples per pixel, with a dark border and a soft shadow.
+ */
+#define CUR_W 22
+#define CUR_H 28
+static unsigned int cursor_img[CUR_W * CUR_H];      /* 0xAARRGGBB */
+static int cursor_ready = 0;
+
+static const short arrow_pts[][2] = {           /* the white part, in pixels * 16 */
+    { 2 * 16, 2 * 16 }, { 2 * 16, 19 * 16 }, { 6 * 16, 15 * 16 + 8 }, { 9 * 16, 22 * 16 },
+    { 12 * 16, 21 * 16 }, { 9 * 16 + 4, 14 * 16 }, { 14 * 16 + 8, 14 * 16 },
 };
+#define ARROW_N ((int)(sizeof(arrow_pts) / sizeof(arrow_pts[0])))
+
+static int in_arrow(int px, int py)            /* px, py in 16ths */
+{
+    int inside = 0;
+
+    for (int i = 0, j = ARROW_N - 1; i < ARROW_N; j = i++)
+    {
+        int xi = arrow_pts[i][0], yi = arrow_pts[i][1], xj = arrow_pts[j][0], yj = arrow_pts[j][1];
+
+        if ((yi > py) != (yj > py) && px < xi + (xj - xi) * (py - yi) / (yj - yi))
+            inside = !inside;
+    }
+    return inside;
+}
+
+/* Inside the arrow grown by `grow` 16ths (for the border). */
+static int near_arrow(int px, int py, int grow)
+{
+    static const signed char dirs[8][2] = { { 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 },
+                                            { 3, 3 }, { -3, 3 }, { 3, -3 }, { -3, -3 } };
+    if (in_arrow(px, py))
+        return 1;
+    for (int d = 0; d < 8; d++)
+    {
+        int scale = d < 4 ? grow : grow * 2 / 3 / 3;
+        if (in_arrow(px + dirs[d][0] * scale, py + dirs[d][1] * scale))
+            return 1;
+    }
+    return 0;
+}
+
+static void cursor_build(void)
+{
+    static unsigned char fill_cov[CUR_W * CUR_H], edge_cov[CUR_W * CUR_H];
+
+    for (int y = 0; y < CUR_H; y++)
+        for (int x = 0; x < CUR_W; x++)
+        {
+            int f = 0, e = 0;
+            for (int sy = 0; sy < 4; sy++)
+                for (int sx = 0; sx < 4; sx++)
+                {
+                    int px = x * 16 + sx * 4 + 2, py = y * 16 + sy * 4 + 2;
+                    f += in_arrow(px, py);
+                    e += near_arrow(px, py, 22);
+                }
+            fill_cov[y * CUR_W + x] = (unsigned char)(f * 255 / 16);
+            edge_cov[y * CUR_W + x] = (unsigned char)(e * 255 / 16);
+        }
+
+    for (int y = 0; y < CUR_H; y++)
+        for (int x = 0; x < CUR_W; x++)
+        {
+            /* Shadow: the border shape, moved down a little and softened. */
+            int sh = 0, n = 0;
+            for (int dy = -1; dy <= 1; dy++)
+                for (int dx = -1; dx <= 1; dx++)
+                {
+                    int sx = x + dx - 1, sy = y + dy - 2;
+                    if (sx >= 0 && sy >= 0 && sx < CUR_W && sy < CUR_H)
+                        sh += edge_cov[sy * CUR_W + sx];
+                    n++;
+                }
+            int shadow = sh / n * 70 / 255;
+            int edge = edge_cov[y * CUR_W + x], fill = fill_cov[y * CUR_W + x];
+
+            /* Shadow, then the dark border over it, then the white inside. */
+            unsigned int c = 0x000000;
+            int a = shadow;
+            if (edge)
+            {
+                c = 0x0A0F1E;
+                a = edge + a * (255 - edge) / 255;
+            }
+            if (fill)
+            {
+                /* White over (c, a): colour weighted by how much of each shows. */
+                int below = a * (255 - fill) / 255, out = fill + below;
+                unsigned int mixed = 0;
+                for (int shift = 0; shift <= 16; shift += 8)
+                {
+                    int v = (255 * fill + (int)((c >> shift) & 255) * below) / (out ? out : 1);
+                    mixed |= (unsigned int)(v > 255 ? 255 : v) << shift;
+                }
+                c = mixed;
+                a = out;
+            }
+            cursor_img[y * CUR_W + x] = (unsigned int)a << 24 | (c & 0xFFFFFF);
+        }
+    cursor_ready = 1;
+}
+
+static int cursor_overlaps(int x0, int y0, int x1, int y1)
+{
+    return x0 < cursor_x + CUR_W && x1 > cursor_x && y0 < cursor_y + CUR_H && y1 > cursor_y;
+}
 
 static void screen_put(int x, int y, unsigned int c)
 {
@@ -1003,6 +1191,37 @@ static void screen_put(int x, int y, unsigned int c)
     }
 }
 
+/* Draw the pointer over what's on the screen (the front copy). */
+static void cursor_draw(void)
+{
+    if (!cursor_ready)
+        cursor_build();
+
+    for (int row = 0; row < CUR_H; row++)
+    {
+        int y = cursor_y + row;
+        if (y < 0 || y >= screen_height)
+            continue;
+        for (int col = 0; col < CUR_W; col++)
+        {
+            int x = cursor_x + col;
+            unsigned int p = cursor_img[row * CUR_W + col];
+            int a = (int)(p >> 24);
+            if (x < 0 || x >= screen_width || !a)
+                continue;
+            unsigned int under = front[y * screen_width + x];
+            screen_put(x, y, a >= 255 ? p & 0xFFFFFF : blend(under, p & 0xFFFFFF, a));
+        }
+    }
+}
+
+/* Put back what's on the screen under a rectangle (from the front copy). */
+static void restore_rows(int x, int y, int w, int h)
+{
+    for (int row = y; row < y + h; row++)
+        send(row, x, w, front);
+}
+
 void cursor_hide(void)
 {
     if (!cursor_visible)
@@ -1010,34 +1229,55 @@ void cursor_hide(void)
 
     cursor_visible = 0;
 
-    int w = CURSOR_W, h = CURSOR_H;
+    int x = cursor_x, y = cursor_y, w = CUR_W, h = CUR_H;
 
-    if (cursor_x + w > screen_width) w = screen_width - cursor_x;
-    if (cursor_y + h > screen_height) h = screen_height - cursor_y;
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x + w > screen_width) w = screen_width - x;
+    if (y + h > screen_height) h = screen_height - y;
 
     if (w > 0 && h > 0)
-        restore_rows(cursor_x, cursor_y, w, h);
+        restore_rows(x, y, w, h);
 }
 
 void cursor_show(int x, int y)
 {
-    cursor_hide();
+    x -= 2;                         /* the arrow's tip is 2 pixels in */
+    y -= 2;
+
+    if (cursor_visible && x == cursor_x && y == cursor_y)
+        return;
+
+    /* Only put back the pixels the old pointer covers and the new one doesn't
+       (avoids a blink where they overlap). */
+    if (cursor_visible)
+    {
+        int ox = cursor_x, oy = cursor_y;
+        cursor_x = x;
+        cursor_y = y;
+        cursor_draw();
+        for (int row = 0; row < CUR_H; row++)
+        {
+            int py = oy + row;
+            if (py < 0 || py >= screen_height)
+                continue;
+            for (int col = 0; col < CUR_W; col++)
+            {
+                int px = ox + col;
+                if (px < 0 || px >= screen_width)
+                    continue;
+                int nx = px - x, ny = py - y;
+                if (nx >= 0 && ny >= 0 && nx < CUR_W && ny < CUR_H && (cursor_img[ny * CUR_W + nx] >> 24))
+                    continue;
+                if (cursor_img[row * CUR_W + col] >> 24)
+                    screen_put(px, py, front[py * screen_width + px]);
+            }
+        }
+        return;
+    }
 
     cursor_x = x;
     cursor_y = y;
-
-    for (int row = 0; row < CURSOR_H; row++)
-    {
-        for (int col = 0; col < CURSOR_W; col++)
-        {
-            char c = arrow[row][col];
-
-            if (c == 'X')
-                screen_put(x + col, y + row, 0x0A0F1E);
-            else if (c == 'o')
-                screen_put(x + col, y + row, 0xFFFFFF);
-        }
-    }
-
+    cursor_draw();
     cursor_visible = 1;
 }
