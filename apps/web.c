@@ -118,6 +118,13 @@ static int img_fetch_id = -1, img_loading = -1;
 static int relayout_needed = 0;
 static u32 page_memory;             /* app memory from here on belongs to this page */
 
+/* https: was the site confirmed? 1 yes, 0 no (you chose to go on), -1 not https */
+static int page_secure = -1;
+static char page_security[96];
+static char exceptions[16][96];         /* sites you opened anyway, this session */
+static int exception_count;
+static char warned_url[URL_MAX];
+
 /* A file that isn't a web page (a picture or a download), to save. */
 static unsigned char *download;
 static int download_length;
@@ -1295,7 +1302,9 @@ static void tidy(char *url)
 /* A link on the page `from` -> a full address. */
 static void resolve_link(const char *href, const char *from, char *out, int max)
 {
-    if (is_web(href) || href[0] == 0)
+    if (starts_with(href, "file:"))
+        str_copy(out, href + 5, max);           /* a page on this computer */
+    else if (is_web(href) || href[0] == 0)
         str_copy(out, href, max);
     else if (href[0] == '/' && href[1] == '/')
     {
@@ -1459,7 +1468,7 @@ static void error_page(const char *heading, const char *message, const char *url
 
     str_append(pg, "<hr><p>Try <a href=\"https://www.google.com/\">Google</a>, "
                    "<a href=\"https://en.wikipedia.org/\">Wikipedia</a>, or the "
-                   "<a href=\"/System/Web/home.html\">start page</a>.</p>", MAX_PAGE);
+                   "<a href=\"file:/System/Web/home.html\">start page</a>.</p>", MAX_PAGE);
 }
 
 static void load_post(const char *where, int keep, const char *post)
@@ -1487,6 +1496,7 @@ static void load_post(const char *where, int keep, const char *post)
 
     mem_release(page_memory);
     download = 0;
+    page_secure = -1;
 
     if (pic_name(target))
     {
@@ -1579,6 +1589,7 @@ static void finish_load(void)
     set_timer(0);
     mem_release(page_memory);       /* the last page's pictures */
     download = 0;
+    page_secure = net_security(loading_id, page_security, sizeof(page_security));
 
     if (fetch_info.state == FETCH_DONE &&
         ((fetch_info.type[0] && !contains(fetch_info.type, "html") && !contains(fetch_info.type, "text")) ||
@@ -1586,6 +1597,35 @@ static void finish_load(void)
     {
         file_page(fetch_info.url[0] ? fetch_info.url : loading_url, loading_remember);
         return;
+    }
+
+    page_secure = net_security(loading_id, page_security, sizeof(page_security));
+
+    if (page_secure == 0 && fetch_info.state == FETCH_DONE)
+    {
+        char host[96];
+        site_of(fetch_info.url[0] ? fetch_info.url : loading_url, host, sizeof(host));
+        int allowed = 0;
+        for (int i = 0; i < exception_count; i++)
+            if (str_eq(exceptions[i], host))
+                allowed = 1;
+
+        if (!allowed)
+        {
+            /* Warn before showing it. */
+            str_copy(warned_url, fetch_info.url[0] ? fetch_info.url : loading_url, sizeof(warned_url));
+            str_copy(page, "<title>Not secure</title><h1>This might not be the real site</h1><p>MatrixOS couldn't confirm that this is really <b>", MAX_PAGE);
+            add_escaped(page, host + (starts_with(host, "https://") ? 8 : 0), MAX_PAGE);
+            str_append(page, "</b>: ", MAX_PAGE);
+            add_escaped(page, page_security, MAX_PAGE);
+            str_append(page, ".</p><p>Someone could be pretending to be this site, or it could just be set up wrong. "
+                             "If you open it, don't type passwords or card numbers into it.</p>"
+                             "<p><a href=\"file:/System/Web/home.html\">Go back to the start page</a></p>"
+                             "<p><a href=\"matrix:continue\">Open it anyway</a></p>", MAX_PAGE);
+            shown(warned_url, loading_remember);
+            page_secure = -2;               /* the warning itself */
+            return;
+        }
     }
 
     if (fetch_info.state == FETCH_FAILED)
@@ -1671,9 +1711,8 @@ static void build_file_page(int saved)
     }
     else if (saved == 1)
     {
-        str_append(page, "<b>Saved</b> to <a href=\"/Downloads\">/Downloads/", MAX_PAGE);
+        str_append(page, "<b>Saved</b> to /Downloads/", MAX_PAGE);
         add_escaped(page, download_name, MAX_PAGE);
-        str_append(page, "</a>", MAX_PAGE);
         if (is_pic)
             str_append(page, " - open it in Photos", MAX_PAGE);
     }
@@ -2100,7 +2139,7 @@ static void draw(void)
         if (y + b->h < BAR_H || y > HEIGHT)
             continue;
 
-        if (b->link >= 0 && hover(b->x, y, b->w, b->h + 2))
+        if (b->link >= 0 && hover(b->x - 4, y, b->w + 8, b->h + 2))
             hovered_link = b->link;
     }
 
@@ -2219,16 +2258,17 @@ static void draw(void)
         /* Page title, then the path in grey. */
         int x = ax + 18;
 
-        /* Encrypted pages: a small label (the site's certificate isn't checked yet). */
+        /* https pages: whether the site was confirmed. */
         int label_w = 0;
 
-        if (starts_with(path, "https://"))
+        if (starts_with(path, "https://") && page_secure != -1)
         {
-            const char *label = "Encrypted";
+            const char *label = page_secure == 1 ? "Secure" : "Not secure";
+            u32 color = page_secure == 1 ? 0x2FB463 : 0xE5484D;
             label_w = text_width(label, FONT_SMALL) + 20;
             int lx = ax + aw - label_w - 10;
-            round_rect(lx, ay + 7, label_w, ah - 14, (ah - 14) / 2, 0x2FB463, theme.light ? 50 : 60);
-            text(lx + 10, ay + (ah - font_height(FONT_SMALL)) / 2, label, 0x2FB463, FONT_SMALL);
+            round_rect(lx, ay + 7, label_w, ah - 14, (ah - 14) / 2, color, theme.light ? 50 : 60);
+            text(lx + 10, ay + (ah - font_height(FONT_SMALL)) / 2, label, color, FONT_SMALL);
         }
 
         if (title[0])
@@ -2331,12 +2371,22 @@ static void click(int x, int y)
     {
         struct box *b = &boxes[i];
 
-        if (b->link >= 0 && inside(x, y, b->x, b->y - scroll, b->w, b->h + 2))
+        if (b->link >= 0 && inside(x, y, b->x - 4, b->y - scroll, b->w + 8, b->h + 2))
         {
             char href[URL_MAX];
 
             if (pool[links[b->link]] == '#')
                 return;                     /* a jump within the page */
+
+            if (str_eq(pool + links[b->link], "matrix:continue") && warned_url[0])
+            {
+                char host[96];
+                site_of(warned_url, host, sizeof(host));
+                if (exception_count < 16)
+                    str_copy(exceptions[exception_count++], host, sizeof(exceptions[0]));
+                load(warned_url, 0);
+                return;
+            }
 
             if (str_eq(pool + links[b->link], "matrix:save") && download)
             {

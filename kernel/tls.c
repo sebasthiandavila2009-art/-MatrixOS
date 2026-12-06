@@ -142,6 +142,9 @@ void tls_start(struct tls *t, const char *host, u8 *rec_buf, u8 *hs_buf)
     t->hs = hs_buf;
     t->rec_len = t->hs_len = 0;
     t->got_server_hello = t->encrypted = t->cert_requested = 0;
+    t->cert_state = TLS_CERT_UNKNOWN;
+    t->verified_handshake = 0;
+    t->cert_reason[0] = 0;
     t->c_seq = t->s_seq = 0;
     t->suite = 0;
 
@@ -184,7 +187,7 @@ void tls_start(struct tls *t, const char *host, u8 *rec_buf, u8 *hs_buf)
 
     /* signature_algorithms */
     static const unsigned short sigs[] = {
-        0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601, 0x0807,
+        0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601,
     };
     int ns = sizeof(sigs) / sizeof(sigs[0]);
     put16(hello + n, 13); n += 2;
@@ -334,8 +337,75 @@ static void server_hello(struct tls *t, const u8 *m, int n)
     t->got_server_hello = 1;
 }
 
+static void untrusted(struct tls *t, const char *why)
+{
+    int i = 0;
+    t->cert_state = TLS_CERT_UNTRUSTED;
+    for (; why[i] && i < (int)sizeof(t->cert_reason) - 1; i++)
+        t->cert_reason[i] = why[i];
+    t->cert_reason[i] = 0;
+}
+
+/* The site's certificates: check them against the roots MatrixOS trusts. */
+static void certificate(struct tls *t, const u8 *m, int n)
+{
+    const u8 *certs[8];
+    int lengths[8], count = 0;
+
+    if (n < 4 || 1 + m[0] + 3 > n)
+        return untrusted(t, "its certificate message was damaged");
+
+    int o = 1 + m[0];
+    int total = m[o] << 16 | m[o + 1] << 8 | m[o + 2];
+    o += 3;
+    if (o + total > n)
+        return untrusted(t, "its certificate message was damaged");
+
+    while (o + 3 <= n && count < 8)
+    {
+        int len = m[o] << 16 | m[o + 1] << 8 | m[o + 2];
+        o += 3;
+        if (o + len + 2 > n)
+            break;
+        certs[count] = m + o;
+        lengths[count++] = len;
+        o += len;
+        o += 2 + (m[o] << 8 | m[o + 1]);            /* its extensions */
+    }
+
+    char now[16];
+    tls_now(now);
+    t->cert_state = pki_check(certs, lengths, count, t->host, now, t->cert_reason, sizeof(t->cert_reason))
+                  ? TLS_CERT_TRUSTED : TLS_CERT_UNTRUSTED;
+}
+
+/* The site signs the handshake so far with its certificate's key. */
+static void certificate_verify(struct tls *t, const u8 *m, int n, const u8 hash_before[32])
+{
+    static const char label[] = "TLS 1.3, server CertificateVerify";
+    u8 content[64 + sizeof(label) + 32];
+
+    if (t->cert_state != TLS_CERT_TRUSTED)
+        return;
+    if (n < 4 || 4 + (m[2] << 8 | m[3]) > n)
+        return untrusted(t, "its signature was damaged");
+
+    for (int i = 0; i < 64; i++)
+        content[i] = ' ';
+    tcopy(content + 64, label, sizeof(label));          /* with the 0 at the end */
+    tcopy(content + 64 + sizeof(label), hash_before, 32);
+
+    if (!pki_check_handshake(m[0] << 8 | m[1], content, (int)sizeof(content), m + 4, m[2] << 8 | m[3]))
+        untrusted(t, "the site couldn't prove the certificate is its own");
+    else
+        t->verified_handshake = 1;
+}
+
 static void finished(struct tls *t, const u8 *m, int n, const u8 hash_before[32])
 {
+    if (t->cert_state == TLS_CERT_TRUSTED && !t->verified_handshake)
+        untrusted(t, "the site didn't sign the connection");
+
     u8 key[32], expected[32];
     int diff = 0;
 
@@ -423,8 +493,12 @@ static void handshake_messages(struct tls *t)
             server_hello(t, m, n);
             break;
         case 8:                                         /* EncryptedExtensions */
+            break;
         case 11:                                        /* Certificate */
+            certificate(t, m, n);
+            break;
         case 15:                                        /* CertificateVerify */
+            certificate_verify(t, m, n, before);
             break;
         case 13:                                        /* CertificateRequest */
             t->cert_requested = 1;

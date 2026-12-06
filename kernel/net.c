@@ -102,6 +102,46 @@ static const unsigned char broadcast_mac[6] = { 255, 255, 255, 255, 255, 255 };
 
 static unsigned int now(void) { return timer_ticks(); }
 
+/* Today, for checking certificates' dates: YYYYMMDDHHMMSS. */
+void tls_now(char out[16])
+{
+    int y, mo, d, h, mi, se;
+    rtc_read_date(&y, &mo, &d);
+    rtc_read(&h, &mi, &se);
+    int v[6] = { y, mo, d, h, mi, se };
+    int o = 0;
+    for (int i = 0; i < 6; i++)
+    {
+        int digits = i == 0 ? 4 : 2, x = v[i];
+        for (int k = digits - 1; k >= 0; k--)
+        {
+            out[o + k] = (char)('0' + x % 10);
+            x /= 10;
+        }
+        o += digits;
+    }
+    out[o] = 0;
+}
+
+/* The roots MatrixOS trusts (assets/roots.bin), kept on the disk after the apps. */
+#define ROOTS_SECTOR  15360
+#define ROOTS_SECTORS 256
+
+static void load_roots(void)
+{
+    unsigned char *buf = kmalloc(ROOTS_SECTORS * 512);
+
+    if (!buf)
+        return;
+    if (!ata_read(ROOTS_SECTOR, ROOTS_SECTORS, buf) || buf[0] != 'M' || buf[1] != 'X' ||
+        buf[2] != 'C' || buf[3] != 'A')
+    {
+        kfree(buf);
+        return;
+    }
+    pki_set_roots(buf, ROOTS_SECTORS * 512);
+}
+
 /* Random bytes for encryption keys: SHA-256 over a counter, the CPU's
    cycle counter, the time, and whatever came before. */
 void tls_random(unsigned char *out, int length)
@@ -1084,7 +1124,20 @@ static struct
     unsigned char *body;
     int body_length;
     int notified;                       /* the app has been told it's finished */
+    int cert_state;                     /* https: TLS_CERT_*, for the last connection */
+    char cert_reason[96];
 } fetch;
+
+/* Close a connection we're done with (FIN), so the site isn't left waiting. */
+static void tcp_hangup(struct tcp *c)
+{
+    if (c->state == TCP_ESTABLISHED)
+    {
+        tcp_segment(c, TCP_ACK | TCP_FIN, c->snd_nxt, 0, 0);
+        c->snd_nxt++;
+        c->state = TCP_DONE;
+    }
+}
 
 static int fetch_counter = 0;
 
@@ -1213,7 +1266,7 @@ static void fetch_connect(void)
 
     const char *parts[] = {
         post ? "POST " : "GET ", fetch.path, " HTTP/1.1\r\nHost: ", fetch.host,
-        "\r\nUser-Agent: Lynx/2.9.0 MatrixOS/1.6\r\nAccept: text/html, text/plain, */*\r\n"
+        "\r\nUser-Agent: Lynx/2.9.0 MatrixOS/1.7\r\nAccept: text/html, text/plain, */*\r\n"
         "Accept-Language: en\r\nAccept-Encoding: identity\r\nConnection: close\r\n",
         post ? "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: " : "",
         post ? length : "", post ? "\r\n" : "",
@@ -1429,6 +1482,8 @@ static void fetch_finish(void)
     fetch.body[body_length] = 0;
     fetch.body_length = body_length;
     fetch.state = F_DONE;
+    fetch.cert_state = fetch.secure ? tls.cert_state : TLS_CERT_UNKNOWN;
+    scopy(fetch.cert_reason, fetch.secure ? tls.cert_reason : "", sizeof(fetch.cert_reason));
 }
 
 static void fetch_step(void)
@@ -1500,6 +1555,7 @@ static void fetch_step(void)
 
             if ((tls.state == TLS_CLOSED || conn.state == TCP_DONE) && request_sent)
             {
+                tcp_hangup(&conn);              /* the site said goodbye: so do we */
                 fetch_finish();
                 break;
             }
@@ -1532,6 +1588,8 @@ finished:
 
 int net_fetch(const char *url, const char *post, int owner)
 {
+    tcp_hangup(&conn);                  /* end the last connection politely */
+
     fetch.post_length = -1;
     if (post)
     {
@@ -1569,6 +1627,16 @@ void net_fetch_cancel(int owner)
 
     if (fetch.owner == owner)
         fetch.owner = 0;
+}
+
+/* Was the site really who it said (https)? 1 = yes, 0 = couldn't be confirmed
+   (reason says why), -1 = not a secure fetch (or still loading). */
+int net_fetch_security(int id, char *reason, int max)
+{
+    if (id != fetch.id || fetch.state != F_DONE || !fetch.secure)
+        return -1;
+    scopy(reason, fetch.cert_reason, max);
+    return fetch.cert_state == TLS_CERT_TRUSTED ? 1 : 0;
 }
 
 /* What happened to a fetch. Copies the page into buf (if given). */
@@ -1675,6 +1743,8 @@ void net_poll(void)
 
 void net_init(void)
 {
+    load_roots();
+
     if (!nic_init())
         return;
 

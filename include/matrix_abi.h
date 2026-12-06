@@ -85,6 +85,7 @@ enum
     SYS_MEMORY,         /* () -> bytes of memory the app has (from APP_BASE) */
     SYS_PICTURE,        /* (pixels, x|y<<16, w|h<<16, sw|sh<<16) draw 0xAARRGGBB pixels
                            (sw x sh) scaled into the box, see-through parts blended */
+    SYS_NET_SECURITY,   /* (id, reason, size) -> 1 site confirmed, 0 not (reason why), -1 not https */
 };
 
 /* Fetching a web page (http:// only for now). */

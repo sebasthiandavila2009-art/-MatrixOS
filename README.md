@@ -8,7 +8,7 @@ MatrixOS is being built to provide a modern, independent software platform desig
 
 ## Development Status
 
-**Version:** 1.6 (kernel 4.6)
+**Version:** 1.7 (kernel 4.7)
 **Status:** Early Development — boots to a full-colour 1280x720 desktop
 
 What works today:
@@ -38,12 +38,17 @@ What works today:
 - **Internet:** a driver for the Intel PRO/1000 (e1000) network card and MatrixOS's own
   internet stack: Ethernet, ARP, IPv4, ICMP, UDP, DHCP (gets an address by itself), DNS,
   TCP, HTTP and **TLS 1.3** (HTTPS) with its own cryptography: X25519, ChaCha20-Poly1305,
-  AES-128-GCM, HKDF. The Web app opens `https://` and `http://` sites (Google, Wikipedia,
+  AES-128-GCM, HKDF, and certificate checking (below). The Web app opens `https://` and `http://` sites (Google, Wikipedia,
   news...) and searches Google when you type words. Pages show their text, links and
   **pictures**, and **forms work**: search boxes, text boxes, passwords, check boxes, radio
   buttons, drop-down lists, text areas and buttons, sent with GET or POST (no styles or
-  JavaScript yet). Links to pictures or other files can be saved to Downloads. Site
-  certificates aren't checked yet.
+  JavaScript yet). Links to pictures or other files can be saved to Downloads.
+- **Certificate checking:** https sites must prove who they are: MatrixOS checks the
+  site's certificate chain up to one of the 116 root authorities it trusts (Mozilla's
+  list, `assets/roots.bin`, made by `tools/make_roots.py`), the dates, the site's name, and
+  the handshake signature, with its own RSA (PKCS#1 v1.5 and PSS), ECDSA (P-256, P-384),
+  SHA-384/512 and X.509 code (`kernel/pki.c`). Web shows **Secure**, or a warning page
+  you can choose to go past
 - **Pictures:** MatrixOS's own decoders for PNG (every colour type, interlaced too), JPEG
   (baseline and progressive), GIF and BMP, in the app library (`apps/lib/image.c`). Big
   pictures are shrunk while they're decoded, so they fit in memory
@@ -185,6 +190,7 @@ Fonts: Inter, DejaVu Sans Mono and Montserrat (free, open licences).
 | 1021      | Settings (wallpaper, appearance, clock, mouse...) |
 | 1024+     | Old MatrixFS 1 (only read once, to copy files over) |
 | 13312+    | Apps: 128KB slot each (up to 8) |
+| 15360+    | Trusted root certificates (`assets/roots.bin`) |
 | 2048+     | Wallpaper pack (`assets/wallpapers.bin`) |
 | 16384+    | MatrixFS 2, to the end of the disk: superblock, block bitmap, 2,048 inodes, 4KB blocks |
 
@@ -208,6 +214,7 @@ MatrixOS/
 ├── kernel/pci.c         Finding PCI devices (graphics and network cards)
 ├── kernel/net.c         Internet stack: ARP, IP, ICMP, UDP, DHCP, DNS, TCP, HTTP
 ├── kernel/tls.c         TLS 1.3 client (HTTPS)
+├── kernel/pki.c         Certificate checking: X.509, RSA, ECDSA, SHA-384/512, trusted roots
 ├── kernel/crypto.c      X25519, ChaCha20-Poly1305, AES-128-GCM, HMAC, HKDF
 ├── kernel/editor.c      Multi-line text editor (cursor, selection, clipboard)
 ├── drivers/e1000.c      Intel PRO/1000 network card

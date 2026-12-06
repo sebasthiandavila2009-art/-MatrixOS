@@ -33,8 +33,8 @@ static const char home[] =
 "<hr>\n"
 "<p>Type an address (like <code>wikipedia.org</code>), a page on this computer (like "
 "<code>/Documents/page.html</code>), or some words to search Google.</p>\n"
-"<p><i>Secure sites are encrypted, but MatrixOS can't check their certificates yet. Pages show "
-"their text, pictures and forms, without styles or JavaScript.</i></p>\n";
+"<p><i>Secure (https) sites are encrypted, and MatrixOS checks their certificates to make sure "
+"they're the real site. Pages show their text, pictures and forms, without styles or JavaScript.</i></p>\n";
 
 static const char apps[] =
 "<title>Your apps</title>\n"

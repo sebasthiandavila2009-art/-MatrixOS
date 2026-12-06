@@ -138,6 +138,11 @@ static inline u32 memory_size(void) { return (u32)syscall5(SYS_MEMORY, 0, 0, 0, 
 static inline void picture(const u32 *pixels, int sw, int sh, int x, int y, int w, int h)
 { syscall5(SYS_PICTURE, (u32)pixels, XY(x, y), XY(w, h), XY(sw, sh), 0); }
 
+/* https: 1 = the site is who it says (reason: the authority that vouched for it),
+   0 = couldn't be confirmed (reason: why), -1 = not https */
+static inline int net_security(int id, char *reason, int size)
+{ return syscall5(SYS_NET_SECURITY, id, (u32)reason, size, 0, 0); }
+
 /* Send a form (POST): data is name=value&name2=value2 */
 static inline int net_post(const char *url, const char *data) { return syscall5(SYS_NET_FETCH, (u32)url, (u32)data, 0, 0, 0); }
 static inline int net_result(int id, struct app_fetch_info *info, char *buf, int size)

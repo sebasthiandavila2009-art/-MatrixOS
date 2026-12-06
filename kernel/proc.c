@@ -929,6 +929,20 @@ void syscall_dispatch(struct interrupt_frame *f)
         result = (int)p->size;
         break;
 
+    case SYS_NET_SECURITY:
+    {
+        char why[96];
+        result = net_fetch_security((int)a, why, sizeof(why));
+        if (result >= 0 && c > 0 && user_range(b, c))
+        {
+            int k = 0;
+            for (; why[k] && k < (int)c - 1; k++)
+                ((char *)b)[k] = why[k];
+            ((char *)b)[k] = 0;
+        }
+        break;
+    }
+
     case SYS_PICTURE:
     {
         int sw = (int)(d & 0xFFFF), sh = (int)(d >> 16);

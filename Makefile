@@ -26,7 +26,7 @@ C_SOURCES = kernel/kernel.c kernel/matrixfs.c kernel/lib.c \
             kernel/cpu.c kernel/proc.c kernel/appicons.c \
             kernel/wallpaper.c kernel/ui.c kernel/login.c kernel/desktop.c \
             kernel/files.c kernel/terminal.c kernel/settings_app.c \
-            kernel/fonts.c kernel/icons.c kernel/pci.c kernel/webpages.c kernel/editor.c kernel/net.c kernel/crypto.c kernel/tls.c \
+            kernel/fonts.c kernel/icons.c kernel/pci.c kernel/webpages.c kernel/editor.c kernel/net.c kernel/crypto.c kernel/tls.c kernel/pki.c \
             drivers/keyboard.c drivers/mouse.c drivers/graphics.c drivers/ata.c drivers/sound.c drivers/e1000.c
 C_OBJECTS = $(patsubst %.c,$(BUILD)/%.o,$(C_SOURCES))
 
@@ -112,17 +112,18 @@ $(BUILD)/boot.bin: boot/boot.asm $(BUILD)/kernel.bin
 #   sectors 5-1000    kernel
 #   sector 1020       user account        sector 1021  settings
 #   sectors 1024+     old MatrixFS 1 (copied into MatrixFS 2 on first boot)
-#   sectors 13312+    apps, 256 sectors (128KB) each (up to 8)
 #   sectors 2048+     wallpaper pack (assets/wallpapers.bin)
+#   sectors 13312+    apps, 256 sectors (128KB) each (up to 8)
+#   sectors 15360+    trusted root certificates for https (assets/roots.bin, up to 128KB)
 #   sectors 16384+    MatrixFS 2 (your saved files) - to the end of the disk
 #
-# Rebuilding only rewrites the boot code, kernel, apps and wallpapers, so
+# Rebuilding only rewrites the boot code, kernel, apps, wallpapers and certificates, so
 # the files and account you saved in MatrixOS survive a rebuild. An older,
 # smaller disk is made bigger without losing anything.
 # "make reset-disk" wipes everything.
 DISK_SECTORS = 131072
 
-$(IMAGE): $(BUILD)/boot.bin $(BUILD)/stage2.bin $(BUILD)/kernel.bin assets/wallpapers.bin $(APP_BINS)
+$(IMAGE): $(BUILD)/boot.bin $(BUILD)/stage2.bin $(BUILD)/kernel.bin assets/wallpapers.bin assets/roots.bin $(APP_BINS)
 	@if [ ! -f $(IMAGE) ]; then \
 		dd if=/dev/zero of=$(IMAGE) bs=512 count=$(DISK_SECTORS) status=none; \
 	elif [ $$(wc -c < $(IMAGE)) -lt $$(( $(DISK_SECTORS) * 512 )) ]; then \
@@ -133,6 +134,8 @@ $(IMAGE): $(BUILD)/boot.bin $(BUILD)/stage2.bin $(BUILD)/kernel.bin assets/wallp
 	dd if=$(BUILD)/stage2.bin of=$(IMAGE) bs=512 seek=1 conv=notrunc status=none
 	dd if=$(BUILD)/kernel.bin of=$(IMAGE) bs=512 seek=$$(( 1 + $(STAGE2_SECTORS) )) conv=notrunc status=none
 	dd if=assets/wallpapers.bin of=$(IMAGE) bs=512 seek=2048 conv=notrunc status=none
+	dd if=/dev/zero of=$(IMAGE) bs=512 seek=15360 count=256 conv=notrunc status=none
+	dd if=assets/roots.bin of=$(IMAGE) bs=512 seek=15360 conv=notrunc status=none
 	@slot=0; for app in $(APP_BINS); do \
 		dd if=/dev/zero of=$(IMAGE) bs=512 seek=$$(( $(APP_SLOT_SECTOR) + slot * 256 )) count=256 conv=notrunc status=none; \
 		dd if=$$app of=$(IMAGE) bs=512 seek=$$(( $(APP_SLOT_SECTOR) + slot * 256 )) conv=notrunc status=none; \
