@@ -1,5 +1,5 @@
 /* MatrixOS app SDK helpers - see matrix.h */
-#include "matrix.h"
+#include "../matrix.h"
 
 void text_centered(int cx, int y, const char *s, u32 rgb, int font)
 {

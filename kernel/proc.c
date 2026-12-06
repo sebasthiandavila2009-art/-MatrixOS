@@ -17,7 +17,7 @@
 #include "../include/ui.h"
 
 #define APP_SLOT_SECTOR  13312      /* app slots on the disk (after the wallpapers) */
-#define APP_SLOT_SECTORS 128        /* 64KB per app                   */
+#define APP_SLOT_SECTORS 256        /* 128KB per app                  */
 #define APP_SLOTS        8
 #define QUEUE_SIZE       32
 #define MAX_RUN_TICKS    (TIMER_HZ * 3)      /* "not responding" limit */
@@ -40,6 +40,7 @@ struct proc
     char name[24];
     void *memory_raw;               /* what kmalloc returned           */
     unsigned int memory;            /* 4MB-aligned physical address    */
+    unsigned int size;              /* bytes of memory (4MB steps)     */
     struct interrupt_frame frame;   /* registers while not running     */
     unsigned int wait_ptr;          /* where to put the next event     */
 
@@ -53,6 +54,8 @@ struct proc
 
     unsigned int timer_interval;    /* SYS_TIMER, in ticks (0 = off)   */
     unsigned int timer_next;
+
+    char arg[256];                  /* what it was opened with (a file) */
 };
 
 static struct app_entry apps[MAX_APPS];
@@ -95,7 +98,7 @@ void apps_init(void)
         if (h->magic != APP_MAGIC || h->version != APP_ABI_VERSION ||
             h->image_size == 0 || h->image_size > APP_SLOT_SECTORS * 512 ||
             h->memory_end > APP_BASE + APP_SIZE - 0x10000)
-            continue;
+            continue;           /* it must at least run in the smallest size */
 
         for (int i = 0; i < 23; i++)
             apps[installed].name[i] = h->name[i];
@@ -170,7 +173,36 @@ void proc_kill(int pid)
     release(&procs[pid]);
 }
 
+/* Installed app by name (upper/lower case doesn't matter), -1 if none. */
+int app_find(const char *name)
+{
+    for (int i = 0; i < installed; i++)
+    {
+        const char *a = apps[i].name, *b = name;
+
+        while (*a && *b)
+        {
+            char x = *a >= 'A' && *a <= 'Z' ? (char)(*a + 32) : *a;
+            char y = *b >= 'A' && *b <= 'Z' ? (char)(*b + 32) : *b;
+            if (x != y)
+                break;
+            a++;
+            b++;
+        }
+
+        if (!*a && !*b)
+            return i;
+    }
+
+    return -1;
+}
+
 int proc_launch(int app_index)
+{
+    return proc_launch_arg(app_index, "");
+}
+
+int proc_launch_arg(int app_index, const char *arg)
 {
     if (app_index < 0 || app_index >= installed)
         return -1;
@@ -185,13 +217,32 @@ int proc_launch(int app_index)
         return -1;
 
     struct proc *p = &procs[pid];
-    unsigned char *mem = kmalloc_aligned(APP_SIZE, APP_SIZE, &p->memory_raw);
+    static unsigned char sector[512];
+    struct app_header first;
 
-    if (!mem)
+    if (!ata_read(APP_SLOT_SECTOR + apps[app_index].slot * APP_SLOT_SECTORS, 1, sector))
         return -1;
+    first = *(struct app_header *)sector;
 
-    for (unsigned int i = 0; i < APP_SIZE; i++)
-        mem[i] = 0;
+    /* Memory: what the app asks for (in 4MB steps), or less if there isn't enough. */
+    unsigned int size = first.memory > APP_SIZE ? (first.memory + APP_SIZE - 1) & ~(APP_SIZE - 1) : APP_SIZE;
+    if (size > APP_SIZE_MAX)
+        size = APP_SIZE_MAX;
+
+    unsigned char *mem = 0;
+
+    while (!mem)
+    {
+        mem = kmalloc_aligned(size, APP_SIZE, &p->memory_raw);
+        if (!mem && size == APP_SIZE)
+            return -1;
+        if (!mem)
+            size -= APP_SIZE;
+    }
+
+    unsigned int *words = (unsigned int *)mem;
+    for (unsigned int i = 0; i < size / 4; i++)
+        words[i] = 0;
 
     unsigned int sectors = APP_SLOT_SECTORS;
 
@@ -212,19 +263,21 @@ int proc_launch(int app_index)
     copy_name(p->name, apps[app_index].name, sizeof(p->name));
     copy_name(p->title, p->name, sizeof(p->title));
     p->memory = (unsigned int)mem;
+    p->size = size;
     p->queue_head = p->queue_tail = 0;
     p->surface = 0;
     p->window_w = p->window_h = 0;
     p->dirty = 0;
     p->wait_ptr = 0;
     p->timer_interval = 0;
+    copy_name(p->arg, arg ? arg : "", sizeof(p->arg));
 
     unsigned char *f = (unsigned char *)&p->frame;
     for (unsigned int i = 0; i < sizeof(p->frame); i++)
         f[i] = 0;
 
     p->frame.eip = h->entry;
-    p->frame.user_esp = APP_BASE + APP_SIZE - 16;
+    p->frame.user_esp = APP_BASE + size - 16;
     p->frame.eflags = 0x202;                    /* interrupts on */
 
     return pid;
@@ -316,13 +369,13 @@ static void run(int pid)
     p->state = PROC_RUNNING;
     run_started = timer_ticks();
 
-    paging_map_app(p->memory);
+    paging_map_app(p->memory, p->size);
 
     /* app_enter "returns" here through app_leave(). */
     __asm__ volatile ("cli");
     int reason = app_enter(&p->frame, &kernel_ctx);
 
-    paging_map_app(0);
+    paging_map_app(0, 0);
     current = -1;
     __asm__ volatile ("sti");
 
@@ -382,9 +435,9 @@ void proc_run_ready(void)
             struct app_event e;
 
             pop_event(p, &e);
-            paging_map_app(p->memory);
+            paging_map_app(p->memory, p->size);
             *(struct app_event *)p->wait_ptr = e;
-            paging_map_app(0);
+            paging_map_app(0, 0);
 
             p->frame.eax = 1;
             p->state = PROC_READY;
@@ -444,7 +497,8 @@ void proc_timer(struct interrupt_frame *f)
 /* Is [addr, addr+size) inside the app's memory? */
 static int user_range(unsigned int addr, unsigned int size)
 {
-    return addr >= APP_BASE && size <= APP_SIZE && addr - APP_BASE <= APP_SIZE - size;
+    unsigned int have = current >= 0 ? procs[current].size : APP_SIZE;
+    return addr >= APP_BASE && size <= have && addr - APP_BASE <= have - size;
 }
 
 /* Copy a string from the app (at most max-1 characters). */
@@ -781,8 +835,15 @@ void syscall_dispatch(struct interrupt_frame *f)
     }
 
     case SYS_NET_FETCH:
-        result = user_string(a, text, sizeof(text)) ? net_fetch(text, current + 1) : -1;
+    {
+        static char url[512], post[1536];
+
+        if (!user_string(a, url, sizeof(url)) || (b && !user_string(b, post, sizeof(post))))
+            result = -1;
+        else
+            result = net_fetch(url, b ? post : 0, current + 1);
         break;
+    }
 
     case SYS_NET_RESULT:
     {
@@ -805,6 +866,99 @@ void syscall_dispatch(struct interrupt_frame *f)
         else
             result = -1;
         break;
+
+    case SYS_GET_ARG:
+        if (b && user_range(a, b))
+        {
+            copy_name((char *)a, p->arg, (int)b);
+            int n = 0;
+            while (p->arg[n])
+                n++;
+            result = n;
+        }
+        else
+            result = -1;
+        break;
+
+    case SYS_FILE_DELETE:
+    {
+        int index = user_string(a, text, sizeof(text)) ? matrixfs_resolve(FS_ROOT, text) : -1;
+
+        result = index > 0 && !matrixfs_is_directory(index) && matrixfs_delete(index) ? 0 : -1;
+        break;
+    }
+
+    case SYS_FOLDER_CREATE:
+    {
+        result = -1;
+
+        if (!user_string(a, text, sizeof(text)))
+            break;
+
+        int index = matrixfs_resolve(FS_ROOT, text);
+
+        if (index >= 0)
+        {
+            result = matrixfs_is_directory(index) ? 0 : -1;
+            break;
+        }
+
+        int slash = -1;
+        for (int i = 0; text[i]; i++)
+            if (text[i] == '/')
+                slash = i;
+
+        int dir = FS_ROOT;
+        if (slash > 0)
+        {
+            text[slash] = 0;
+            dir = matrixfs_resolve(FS_ROOT, text);
+            text[slash] = '/';
+        }
+
+        if (dir >= 0 && matrixfs_is_directory(dir) && matrixfs_create_directory(dir, text + slash + 1) >= 0)
+            result = 0;
+        break;
+    }
+
+    case SYS_OPEN:
+        result = user_string(a, text, sizeof(text)) ? open_path(text) : -1;
+        break;
+
+    case SYS_MEMORY:
+        result = (int)p->size;
+        break;
+
+    case SYS_NET_SECURITY:
+    {
+        char why[96];
+        result = net_fetch_security((int)a, why, sizeof(why));
+        if (result >= 0 && c > 0 && user_range(b, c))
+        {
+            int k = 0;
+            for (; why[k] && k < (int)c - 1; k++)
+                ((char *)b)[k] = why[k];
+            ((char *)b)[k] = 0;
+        }
+        break;
+    }
+
+    case SYS_PICTURE:
+    {
+        int sw = (int)(d & 0xFFFF), sh = (int)(d >> 16);
+
+        if (sw > 0 && sh > 0 && sw <= 8192 && sh <= 8192 &&
+            user_range(a, (unsigned int)sw * (unsigned int)sh * 4) && begin_draw(p))
+        {
+            gfx_picture((short)(b & 0xFFFF), (short)(b >> 16), (short)(c & 0xFFFF), (short)(c >> 16),
+                        (const unsigned int *)a, sw, sh);
+            end_draw();
+            result = 0;
+        }
+        else
+            result = -1;
+        break;
+    }
 
     case SYS_CLIPBOARD_SET:
         if (b <= 256 * 1024 && user_range(a, b))

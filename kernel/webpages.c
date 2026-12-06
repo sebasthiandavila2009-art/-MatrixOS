@@ -12,6 +12,9 @@ static const char home[] =
 "<h1>Welcome to the MatrixOS Web</h1>\n"
 "<p>This is the <b>Web</b> app. It shows pages written in HTML, the language websites are made of. "
 "These pages live on your MatrixBook's disk, in the folder <code>/System/Web</code>.</p>\n"
+"<form action=\"https://www.google.com/search\">"
+"<input name=\"q\" size=\"50\" placeholder=\"Search Google\"> <input type=\"submit\" value=\"Search\">"
+"</form>\n"
 "<h2>Start here</h2>\n"
 "<ul>\n"
 "<li><a href=\"apps.html\">Your apps</a> - what each app does</li>\n"
@@ -30,8 +33,8 @@ static const char home[] =
 "<hr>\n"
 "<p>Type an address (like <code>wikipedia.org</code>), a page on this computer (like "
 "<code>/Documents/page.html</code>), or some words to search Google.</p>\n"
-"<p><i>Secure sites are encrypted, but MatrixOS can't check their certificates yet, and pages "
-"show without pictures, styles or JavaScript.</i></p>\n";
+"<p><i>Secure (https) sites are encrypted, and MatrixOS checks their certificates to make sure "
+"they're the real site. Pages show their text, pictures and forms, without styles or JavaScript.</i></p>\n";
 
 static const char apps[] =
 "<title>Your apps</title>\n"
@@ -41,8 +44,10 @@ static const char apps[] =
 "<h3>Settings</h3><p>Wallpaper, Blue / Dark / Light mode, screen resolution, sound, your account and more.</p>\n"
 "<h3>Calculator</h3><p>Add, subtract, multiply and divide. You can type with the keyboard too.</p>\n"
 "<h3>Clock</h3><p>The time and date, a stopwatch with laps, and a timer that rings when it's done.</p>\n"
-"<h3>Photos</h3><p>Look through your pictures and set any of them as your wallpaper.</p>\n"
+"<h3>Photos</h3><p>Your pictures (PNG, JPEG, GIF and BMP) from Documents, Downloads and Pictures, "
+"plus the wallpapers, which you can set as your desktop.</p>\n"
 "<h3>Music</h3><p>Play classic tunes through the speakers.</p>\n"
+"<h3>Notes</h3><p>Quick notes that save by themselves. They're kept in <code>/Documents/Notes</code>.</p>\n"
 "<h3>Web</h3><p>This app! Open websites (including secure https ones), search Google, and open HTML pages from the disk.</p>\n"
 "<p><a href=\"home.html\">Back to the start page</a></p>\n";
 

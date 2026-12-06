@@ -121,14 +121,20 @@ void paging_init(void)
  * Point the app window at an app's 4MB of memory (or back at the
  * identity mapping, kernel-only, when physical is 0).
  */
-void paging_map_app(unsigned int physical)
+void paging_map_app(unsigned int physical, unsigned int size)
 {
-    unsigned int pde = APP_BASE >> 22;
+    unsigned int first = APP_BASE >> 22;
 
-    if (physical)
-        page_directory[pde] = (physical & 0xFFC00000) | PDE_PRESENT | PDE_WRITE | PDE_USER | PDE_4MB;
-    else
-        page_directory[pde] = (pde << 22) | PDE_PRESENT | PDE_WRITE | PDE_4MB;
+    for (unsigned int i = 0; i < APP_SIZE_MAX >> 22; i++)
+    {
+        unsigned int pde = first + i;
+
+        if (physical && i < size >> 22)
+            page_directory[pde] = ((physical & 0xFFC00000) + (i << 22)) |
+                                  PDE_PRESENT | PDE_WRITE | PDE_USER | PDE_4MB;
+        else
+            page_directory[pde] = (pde << 22) | PDE_PRESENT | PDE_WRITE | PDE_4MB;
+    }
 
     load_page_directory();          /* flush the old translation */
 }

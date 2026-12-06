@@ -49,7 +49,7 @@ SECTIONS
     }
 }
 
-/* The kernel image must stay below the stack at 0x90000 (and the
-   boot sector can load at most 1000 sectors). */
-ASSERT(__image_end < 0x88000, "MatrixOS kernel is too large")
+/* The kernel image must stay below 0x9E800 (the boot sector loads at
+   most 1140 sectors from 0x10000; the BIOS data area starts at 0x9FC00). */
+ASSERT(__image_end < 0x9E800, "MatrixOS kernel is too large")
 ASSERT(__bss_end < 0x180000, "MatrixOS kernel variables (bss) are too large")

@@ -8,7 +8,7 @@ MatrixOS is being built to provide a modern, independent software platform desig
 
 ## Development Status
 
-**Version:** 1.6 (kernel 4.6)
+**Version:** 1.7 (kernel 4.7)
 **Status:** Early Development — boots to a full-colour 1280x720 desktop
 
 What works today:
@@ -29,15 +29,29 @@ What works today:
   mode (ring 3) with their own memory (paging), and talk to MatrixOS through system
   calls (`int 0x30`). If an app crashes or hangs, only that app is closed
 - **Separate apps:** Calculator, **Clock** (analog clock, stopwatch with laps, timer
-  that rings), **Photos** (browse pictures, set one as the wallpaper), **Music** (a
-  player with 7 tunes, melody + bass) and **Web** (a browser for HTML pages on the disk:
-  links, headings, lists, back/forward; no internet yet)
+  that rings), **Photos** (your PNG, JPEG, GIF and BMP pictures from Documents, Downloads
+  and Pictures, plus the wallpapers), **Music** (a
+  player with 7 tunes, melody + bass), **Web** (an internet browser) and **Notes** (notes
+  saved in Documents/Notes, saved by themselves as you type)
+- **Opening files:** double-click a file in Files (or type `open FILE` in the Terminal) and
+  it opens in the right app: `.txt` and `.md` in Notes, `.html` in Web, pictures in Photos
 - **Internet:** a driver for the Intel PRO/1000 (e1000) network card and MatrixOS's own
   internet stack: Ethernet, ARP, IPv4, ICMP, UDP, DHCP (gets an address by itself), DNS,
   TCP, HTTP and **TLS 1.3** (HTTPS) with its own cryptography: X25519, ChaCha20-Poly1305,
-  AES-128-GCM, HKDF. The Web app opens `https://` and `http://` sites (Google, Wikipedia,
-  news...) and searches Google when you type words. Pages show as text and links (no
-  pictures, styles or JavaScript yet), and site certificates aren't checked yet.
+  AES-128-GCM, HKDF, and certificate checking (below). The Web app opens `https://` and `http://` sites (Google, Wikipedia,
+  news...) and searches Google when you type words. Pages show their text, links and
+  **pictures**, and **forms work**: search boxes, text boxes, passwords, check boxes, radio
+  buttons, drop-down lists, text areas and buttons, sent with GET or POST (no styles or
+  JavaScript yet). Links to pictures or other files can be saved to Downloads.
+- **Certificate checking:** https sites must prove who they are: MatrixOS checks the
+  site's certificate chain up to one of the 116 root authorities it trusts (Mozilla's
+  list, `assets/roots.bin`, made by `tools/make_roots.py`), the dates, the site's name, and
+  the handshake signature, with its own RSA (PKCS#1 v1.5 and PSS), ECDSA (P-256, P-384),
+  SHA-384/512 and X.509 code (`kernel/pki.c`). Web shows **Secure**, or a warning page
+  you can choose to go past
+- **Pictures:** MatrixOS's own decoders for PNG (every colour type, interlaced too), JPEG
+  (baseline and progressive), GIF and BMP, in the app library (`apps/lib/image.c`). Big
+  pictures are shrunk while they're decoded, so they fit in memory
   Terminal: `net`, `ping HOST`
 - **Text editing:** a real cursor (arrows, Home/End, Page Up/Down, click to place it),
   selecting with Shift or by dragging, double-click selects a word, Ctrl+A/C/X/V with a
@@ -61,7 +75,7 @@ What works today:
 
 Terminal commands: `help`, `net`, `ping HOST`, `ls`, `cd`, `pwd`, `cat`, `touch`, `mkdir`, `rm`,
 `write FILE TEXT`, `mem`, `disk`, `date`, `uptime`, `whoami`, `wallpaper [NAME]`,
-`apps`, `run NAME`, `about`, `clear`, `logout`, `exit`. File commands take paths:
+`apps`, `run NAME`, `open FILE`, `about`, `clear`, `logout`, `exit`. File commands take paths:
 `cd Documents/Work`, `cd ..`, `cat /System/About MatrixOS.txt`
 
 ## Writing an app
@@ -86,9 +100,11 @@ int main(void)
 }
 ```
 
-Apps can also draw lines, play notes (`sound_play`), get timer events
-(`set_timer`), show pictures and read and write files by path (`file_read`,
-`file_write`). Add its name to `APPS` in the Makefile and run `make`: it's written to the next
+Apps can also draw pictures (`pic_load` + `picture`), ask for more memory
+(`APP_WITH_MEMORY(name, icon, megabytes)`, up to 32MB), draw lines, play notes (`sound_play`), get timer events
+(`set_timer`), read and write files by path (`file_read`,
+`file_write`), get the file they were opened with (`get_arg`) and use the shared text
+editor (`te_*` in `matrix.h`, from the app library in `apps/lib/`). Add its name to `APPS` in the Makefile and run `make`: it's written to the next
 app slot on the disk and shows up in the dock and Matrix Hub. See
 `include/matrix_abi.h` for every system call and event.
 
@@ -119,6 +135,19 @@ use `coreaudio` on a Mac or `pa` on Linux). Without it MatrixOS still runs, sile
 internet connection. (QEMU's simple network doesn't pass pings to the internet, so
 `ping` only answers for `10.0.2.2`; web pages work.)
 
+### Copying your own files onto the disk
+
+With QEMU closed, `tools/mfs.py` copies files (photos, pages, notes) onto the MatrixOS disk
+and back off it:
+
+```sh
+python3 tools/mfs.py put build/matrixos.img my-photo.jpg /Pictures/my-photo.jpg
+python3 tools/mfs.py ls  build/matrixos.img /Pictures
+python3 tools/mfs.py get build/matrixos.img /Documents/Notes/Note\ 1.txt note.txt
+```
+
+Files can be up to 4MB. Photos shows pictures from Documents, Downloads and Pictures.
+
 ### Forgot your password?
 
 There's no reset yet. `make reset-disk` gives you a fresh disk (this also
@@ -146,7 +175,7 @@ Fonts: Inter, DejaVu Sans Mono and Montserrat (free, open licences).
 | `0x8400`   | Graphics mode details (from stage 2)     |
 | `0x10000`  | Stage 2                                  |
 | `0x10800`  | Kernel code and data (`linker.ld`)       |
-| `0x90000`  | Top of kernel stack                      |
+| `0x7C00`   | Boot stack (the kernel moves to its own stack above 1MB) |
 | `0x100000` | Kernel variables (.bss), then the heap (`kmalloc`): back buffer, wallpaper, files, app memory |
 | `0x40000000` | App window: the running app's own 4MB, mapped by paging |
 
@@ -160,7 +189,8 @@ Fonts: Inter, DejaVu Sans Mono and Montserrat (free, open licences).
 | 1020      | User account (name, salt, password hash) |
 | 1021      | Settings (wallpaper, appearance, clock, mouse...) |
 | 1024+     | Old MatrixFS 1 (only read once, to copy files over) |
-| 13312+    | Apps: 64KB slot each (Calculator, Clock, Photos, Music, Web) |
+| 13312+    | Apps: 128KB slot each (up to 8) |
+| 15360+    | Trusted root certificates (`assets/roots.bin`) |
 | 2048+     | Wallpaper pack (`assets/wallpapers.bin`) |
 | 16384+    | MatrixFS 2, to the end of the disk: superblock, block bitmap, 2,048 inodes, 4KB blocks |
 
@@ -184,6 +214,7 @@ MatrixOS/
 ├── kernel/pci.c         Finding PCI devices (graphics and network cards)
 ├── kernel/net.c         Internet stack: ARP, IP, ICMP, UDP, DHCP, DNS, TCP, HTTP
 ├── kernel/tls.c         TLS 1.3 client (HTTPS)
+├── kernel/pki.c         Certificate checking: X.509, RSA, ECDSA, SHA-384/512, trusted roots
 ├── kernel/crypto.c      X25519, ChaCha20-Poly1305, AES-128-GCM, HMAC, HKDF
 ├── kernel/editor.c      Multi-line text editor (cursor, selection, clipboard)
 ├── drivers/e1000.c      Intel PRO/1000 network card

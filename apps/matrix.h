@@ -35,7 +35,16 @@ extern char _start[], __image_size[], __memory_end[];
     const struct app_header app_header = {                              \
         APP_MAGIC, APP_ABI_VERSION, (unsigned int)_start,                \
         (unsigned int)__image_size, (unsigned int)__memory_end,          \
-        name, icon, { 0, 0, 0 }                                          \
+        name, icon, 0, { 0, 0 }                                          \
+    }
+
+/* The same, for an app that needs more than 4MB of memory (up to 32MB). */
+#define APP_WITH_MEMORY(name, icon, megabytes)                           \
+    __attribute__((section(".header"), used))                           \
+    const struct app_header app_header = {                              \
+        APP_MAGIC, APP_ABI_VERSION, (unsigned int)_start,                \
+        (unsigned int)__image_size, (unsigned int)__memory_end,          \
+        name, icon, (megabytes) * 1024u * 1024u, { 0, 0 }                \
     }
 
 /* ---------- system calls ---------- */
@@ -108,6 +117,34 @@ static inline int file_list(const char *folder, int n, char name[64]) { return s
 /* The internet (http:// pages). A fetch runs in the background; the app
    gets EVENT_APP_NET (key = id) when it's finished. */
 static inline int net_fetch(const char *url) { return syscall5(SYS_NET_FETCH, (u32)url, 0, 0, 0, 0); }
+/* Pictures from files (apps/lib/image.c): PNG, JPEG, GIF and BMP. */
+enum { PIC_UNKNOWN, PIC_PNG, PIC_JPEG, PIC_GIF, PIC_BMP };
+struct pic { int w, h; u32 *pixels; };     /* 0xAARRGGBB */
+int pic_kind(const unsigned char *data, u32 length);
+/* Decode a picture file; bigger than max_w x max_h (0 = any) is shrunk to fit. 1 = ok. */
+int pic_decode(const void *file, u32 length, struct pic *out, int max_w, int max_h);
+int pic_info(const void *file, u32 length, int *w, int *h);
+int pic_load(const char *path, struct pic *out, int max_w, int max_h);   /* from a file */
+int pic_name(const char *name);         /* .png .jpg .jpeg .gif .bmp? */
+
+/* Memory: a stack. mem_mark() remembers where it is; mem_release(mark) frees everything since. */
+void *mem_alloc(u32 bytes);
+u32 mem_mark(void);
+void mem_release(u32 mark);
+u32 mem_free(void);
+
+/* Memory the app has, and pictures (0xAARRGGBB pixels, sw x sh) drawn scaled into a box. */
+static inline u32 memory_size(void) { return (u32)syscall5(SYS_MEMORY, 0, 0, 0, 0, 0); }
+static inline void picture(const u32 *pixels, int sw, int sh, int x, int y, int w, int h)
+{ syscall5(SYS_PICTURE, (u32)pixels, XY(x, y), XY(w, h), XY(sw, sh), 0); }
+
+/* https: 1 = the site is who it says (reason: the authority that vouched for it),
+   0 = couldn't be confirmed (reason: why), -1 = not https */
+static inline int net_security(int id, char *reason, int size)
+{ return syscall5(SYS_NET_SECURITY, id, (u32)reason, size, 0, 0); }
+
+/* Send a form (POST): data is name=value&name2=value2 */
+static inline int net_post(const char *url, const char *data) { return syscall5(SYS_NET_FETCH, (u32)url, (u32)data, 0, 0, 0); }
 static inline int net_result(int id, struct app_fetch_info *info, char *buf, int size)
 { return syscall5(SYS_NET_RESULT, id, (u32)info, (u32)buf, size, 0); }
 static inline void net_info(struct app_net_info *info) { syscall5(SYS_NET_INFO, (u32)info, 0, 0, 0, 0); }
@@ -115,6 +152,13 @@ static inline void net_info(struct app_net_info *info) { syscall5(SYS_NET_INFO, 
 /* The clipboard, shared with every app. */
 static inline void clipboard_set(const char *text, int length) { syscall5(SYS_CLIPBOARD_SET, (u32)text, length, 0, 0, 0); }
 static inline int clipboard_get(char *buf, int size) { return syscall5(SYS_CLIPBOARD_GET, (u32)buf, size, 0, 0, 0); }
+
+/* What the app was opened with (a file path), "" if nothing. */
+static inline int get_arg(char *buf, int size) { return syscall5(SYS_GET_ARG, (u32)buf, size, 0, 0, 0); }
+static inline int file_delete(const char *path) { return syscall5(SYS_FILE_DELETE, (u32)path, 0, 0, 0, 0); }
+static inline int folder_create(const char *path) { return syscall5(SYS_FOLDER_CREATE, (u32)path, 0, 0, 0, 0); }
+/* Open a file in the app made for it (like double-clicking it in Files). */
+static inline int open_file(const char *path) { return syscall5(SYS_OPEN, (u32)path, 0, 0, 0, 0); }
 
 /* ---------- helpers (matrix.c) ---------- */
 
@@ -135,5 +179,29 @@ void str_append(char *dst, const char *src, int max);
 
 /* 128-bit helpers, so apps can do exact maths without libraries. */
 u64 mul_div_u64(u64 a, u64 b, u64 d, int *overflow);   /* a * b / d, rounded */
+
+/* ---------- multi-line text editing (lib/textedit.c) ---------- */
+
+struct textedit
+{
+    char *text;
+    int length, max;
+    int cursor, anchor;         /* the selection is between these */
+    int scroll;                 /* first line shown */
+    int readonly, changed, selecting;
+    int *line_start, lines, laid_w;
+    int x, y, w, h;             /* where it was last drawn */
+    int want_x;
+};
+
+/* text needs max + 1 bytes, line_start max + 2 ints. */
+void te_init(struct textedit *e, char *text, int max, int *line_start);
+void te_set(struct textedit *e, const char *text, int length);
+void te_draw(struct textedit *e, int x, int y, int w, int h, int focused, const struct app_theme *t);
+int te_key(struct textedit *e, int key);         /* 1 if the text changed */
+void te_press(struct textedit *e, int mx, int my);
+void te_drag(struct textedit *e, int mx, int my);
+void te_release(struct textedit *e);
+void te_wheel(struct textedit *e, int wheel);
 
 #endif
