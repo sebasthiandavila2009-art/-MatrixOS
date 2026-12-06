@@ -607,7 +607,7 @@ static void draw_about(struct area *a)
 
     gfx_image(left, a->y, &logo_medium);
     gfx_text_spaced(&font_brand, left + logo_medium.w + 18, a->y + 6, "MATRIX OS", TEXT, 5);
-    gfx_text(&font_small, left + logo_medium.w + 18, a->y + 32, "Version 4.8 - MatrixBook", TEXT_DIM);
+    gfx_text(&font_small, left + logo_medium.w + 18, a->y + 32, "Version 4.9 - MatrixBook", TEXT_DIM);
 
     int y = a->y + 72;
 

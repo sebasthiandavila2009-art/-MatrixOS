@@ -8,12 +8,16 @@ MatrixOS is being built to provide a modern, independent software platform desig
 
 ## Development Status
 
-**Version:** 1.8 (kernel 4.8)
+**Version:** 1.9 (kernel 4.9)
 **Status:** Early Development — boots to a full-colour 1280x720 desktop
 
 What works today:
 
-- **Boot:** boot sector + stage 2 loader; works from a hard-disk image, floppy or USB stick
+- **Boot:** boot sector + stage 2 loader; works from a hard-disk image or a **USB stick on a
+  real PC** (see [Running on a real PC](#running-on-a-real-pc)): with no IDE disk, the stick is
+  read and written through the BIOS, by stepping down to real mode for each call
+  (`boot/bios.asm`). Only a disk whose first sector says MATRIXOS is ever used, so a PC's
+  own hard disk is never touched
 - **Graphics driver:** drives the Bochs/QEMU display adapter (QEMU's standard VGA,
   also VirtualBox) directly, so the resolution can be changed in Settings at any time
   (1024x768 up to 1920x1080); falls back to the VESA mode picked at boot on other
@@ -21,13 +25,17 @@ What works today:
   desktop is kept as its own layer, windows go on top, and moving the mouse, typing or
   dragging a window redraws just that area. Anti-aliased fonts, lines, rounded glass
   panels and a smooth, shadowed mouse pointer that doesn't flicker
-- **Sound driver:** Sound Blaster 16 (16-bit DMA, 22 kHz) mixing a 4-voice synthesizer
-  with recorded system sounds (`assets/sounds/`, built into `assets/sounds.bin` by
+- **Sound driver:** Sound Blaster 16 (16-bit stereo DMA, 44.1 kHz) mixing a 4-voice
+  synthesizer, a music stream from apps (MP3 / WAV) and recorded system sounds (`assets/sounds/`, built into `assets/sounds.bin` by
   `tools/make_sounds.py`): logging in and out, opening and closing windows, clicks,
   errors, locking, screenshots, notifications. PC speaker when there's no sound card.
   Volume and system sounds on/off in Settings
 - **Boot splash** with the MatrixOS logo, then **account setup** on first boot and a
   **password login** after that (salted, iterated SHA-256 — the password is never stored)
+- **Windows:** drag one to the left or right edge to fill half the screen, or to the top to
+  fill it (a preview shows where); pull it away to get its old size back. Green button or
+  double-click the title to maximize, drag the bottom-right corner to resize, **Alt+Tab**
+  to switch windows. Minimized windows shrink into their dock icon and grow back out
 - **Desktop:** wallpaper, top bar with date/time, sidebar, a dock with search, and
   widgets you choose with **Edit widgets** (Welcome, Calendar, Wallpaper, Clock, System);
   hover a widget to remove it. Click your name in the top bar to **lock** the screen;
@@ -37,19 +45,24 @@ What works today:
   calls (`int 0x30`). If an app crashes or hangs, only that app is closed
 - **Separate apps:** Calculator, **Clock** (analog clock, stopwatch with laps, timer
   that rings), **Photos** (your PNG, JPEG, GIF and BMP pictures from Documents, Downloads
-  and Pictures, plus the wallpapers), **Music** (a
-  player with 7 tunes, melody + bass), **Web** (an internet browser) and **Notes** (notes
-  saved in Documents/Notes, saved by themselves as you type)
+  and Pictures, plus the wallpapers), **Music** (your **MP3 and WAV** files from Music,
+  Downloads and Documents, with their titles and artists, plus 7 tunes written as notes),
+  **Web** (an internet browser), **Notes** (notes saved in Documents/Notes, saved by themselves
+  as you type) and **Snake**. Apps can use floating point: the kernel gives each app its
+  own x87 registers. MP3s are decoded by minimp3 (CC0) in the app library
 - **Opening files:** double-click a file in Files (or type `open FILE` in the Terminal) and
-  it opens in the right app: `.txt` and `.md` in Notes, `.html` in Web, pictures in Photos
+  it opens in the right app: `.txt` and `.md` in Notes, `.html` in Web, pictures in Photos,
+  `.mp3` and `.wav` in Music
 - **Internet:** a driver for the Intel PRO/1000 (e1000) network card and MatrixOS's own
   internet stack: Ethernet, ARP, IPv4, ICMP, UDP, DHCP (gets an address by itself), DNS,
   TCP, HTTP and **TLS 1.3** (HTTPS) with its own cryptography: X25519, ChaCha20-Poly1305,
-  AES-128-GCM, HKDF, and certificate checking (below). The Web app opens `https://` and `http://` sites (Google, Wikipedia,
-  news...) and searches Google when you type words. Pages show their text, links and
-  **pictures**, and **forms work**: search boxes, text boxes, passwords, check boxes, radio
-  buttons, drop-down lists, text areas and buttons, sent with GET or POST (no styles or
-  JavaScript yet). Links to pictures or other files can be saved to Downloads.
+  AES-128-GCM, HKDF, and certificate checking (below). The Web app opens `https://` and `http://` sites in **tabs** (Ctrl+T, Ctrl+W, Ctrl+Tab),
+  searches **DuckDuckGo** when you type words, keeps **bookmarks** (the star), **history** and
+  **downloads** (files that aren't pages go straight to /Downloads). Pages show their text,
+  links, **pictures**, **tables** and **simple CSS** (`<style>`, style sheets and `style=""`:
+  hidden elements, colours and backgrounds, bold/italic, alignment, sizes), and **forms
+  work**: search boxes, text boxes, passwords, check boxes, radio buttons, drop-down lists,
+  text areas and buttons, sent with GET or POST. No JavaScript.
 - **Certificate checking:** https sites must prove who they are: MatrixOS checks the
   site's certificate chain up to one of the 116 root authorities it trusts (Mozilla's
   list, `assets/roots.bin`, made by `tools/make_roots.py`), the dates, the site's name, and
@@ -64,8 +77,6 @@ What works today:
   selecting with Shift or by dragging, double-click selects a word, Ctrl+A/C/X/V with a
   clipboard shared by every app, Ctrl+S saves. Text boxes and the Terminal have a cursor
   too, and the Terminal remembers commands (Up/Down)
-- **Windows:** drag them by the title bar, minimize them to the dock (yellow button),
-  close them (red button)
 - **Built-in apps:** Files (browse, create, rename, delete, edit and save text files),
   Terminal, Settings and Matrix Hub (app launcher)
 - **Icons** follow the mode: glowing blue tiles, dark glass or soft white tiles
@@ -80,10 +91,12 @@ What works today:
   files up to 4MB, folders inside folders, and every change saved straight away.
   Disks from older versions are made bigger and their files copied over automatically
 
-Terminal commands: `help`, `net`, `ping HOST`, `ls`, `cd`, `pwd`, `cat`, `touch`, `mkdir`, `rm`,
-`write FILE TEXT`, `mem`, `disk`, `date`, `uptime`, `whoami`, `wallpaper [NAME]`,
-`apps`, `run NAME`, `open FILE`, `about`, `clear`, `logout`, `exit`. File commands take paths:
-`cd Documents/Work`, `cd ..`, `cat /System/About MatrixOS.txt`
+Terminal commands: `help`, `ls`, `cd`, `pwd`, `tree`, `find`, `cat`, `head`, `wc`, `grep`,
+`touch`, `mkdir`, `rm`, `cp`, `mv`, `write FILE TEXT`, `echo TEXT > FILE` (`>>` adds),
+`open FILE`, `play FILE`, `download URL`, `net`, `ping HOST`, `mem`, `disk`, `date`,
+`uptime`, `whoami`, `wallpaper [NAME]`, `apps`, `run NAME`, `ps`, `kill NAME`, `sound NAME`,
+`calc SUM`, `history`, `about`, `clear`, `logout`, `exit`. Tab finishes command and file
+names. File commands take paths: `cd Documents/Work`, `cd ..`, `cat /System/About MatrixOS.txt`
 
 ## Writing an app
 
@@ -155,6 +168,28 @@ python3 tools/mfs.py get build/matrixos.img /Documents/Notes/Note\ 1.txt note.tx
 
 Files can be up to 4MB. Photos shows pictures from Documents, Downloads and Pictures.
 
+### Running on a real PC
+
+MatrixOS can start from a USB stick on a PC that can boot the old (BIOS / "legacy") way:
+
+1. Write `build/matrixos.img` to a USB stick (this erases the stick). On Windows, use
+   [Rufus](https://rufus.ie): pick the stick, click SELECT and choose the image, and if it
+   asks, choose **DD image** mode. On Linux or a Mac: `sudo dd if=build/matrixos.img of=/dev/sdX bs=4M`
+   (check the device name first: dd overwrites whatever you point it at).
+2. In the PC's firmware settings, turn on **CSM / Legacy boot** (and turn off Secure Boot).
+   PCs that can only boot UEFI can't start MatrixOS yet.
+3. Start the PC with the stick in and pick it in the boot menu (often F12, F11, F8 or Esc).
+
+Your files, account and settings are saved on the stick. What works on real hardware: the
+screen (VESA, 1280x720 or the closest the graphics card offers), keyboard and mouse
+(PS/2, or USB through the PC's legacy USB support), the PC speaker for sounds, and the
+stick itself. Not yet: most network cards (only Intel e1000), most sound cards, and
+UEFI-only PCs. To try the USB path in QEMU, boot the image as a USB stick:
+
+```
+qemu-system-i386 -drive "if=none,id=stick,file=build/matrixos.img,format=raw" -usb -device usb-storage,drive=stick,bootindex=0 -m 256
+```
+
 ### Forgot your password?
 
 There's no reset yet. `make reset-disk` gives you a fresh disk (this also
@@ -177,8 +212,10 @@ Fonts: Inter, DejaVu Sans Mono and Montserrat (free, open licences).
 
 | Address    | What                                     |
 |------------|------------------------------------------|
+| `0x1000`   | BIOS disk calls: data passes through here (USB sticks) |
+| `0x6000`   | The real-mode BIOS bridge (`boot/bios.asm`), and its shared block at `0x6800` |
 | `0x7C00`   | Boot sector                              |
-| `0x8000`   | BIOS memory map (from stage 2)           |
+| `0x8000`   | BIOS memory map (from stage 2); boot drive at `0x83F0` |
 | `0x8400`   | Graphics mode details (from stage 2)     |
 | `0x10000`  | Stage 2                                  |
 | `0x10800`  | Kernel code and data (`linker.ld`)       |
@@ -192,13 +229,14 @@ Fonts: Inter, DejaVu Sans Mono and Montserrat (free, open licences).
 |-----------|------------------------------------------|
 | 0         | Boot sector                              |
 | 1 - 4     | Stage 2                                  |
-| 5 - 1000  | Kernel                                   |
-| 1020      | User account (name, salt, password hash) |
-| 1021      | Settings (wallpaper, appearance, clock, mouse...) |
+| 5 - ~1140 | Kernel (up to ~570KB: it's loaded below 640KB) |
 | 1024+     | Old MatrixFS 1 (only read once, to copy files over) |
+| 2048+     | Wallpaper pack (`assets/wallpapers.bin`) |
+| 13304     | User account (name, salt, password hash); until 1.9 it was sector 1020 |
+| 13305     | Settings (wallpaper, appearance, clock, mouse...); until 1.9 sector 1021 |
 | 13312+    | Apps: 128KB slot each (up to 8) |
 | 15360+    | Trusted root certificates (`assets/roots.bin`) |
-| 2048+     | Wallpaper pack (`assets/wallpapers.bin`) |
+| 15616+    | System sounds (`assets/sounds.bin`) |
 | 16384+    | MatrixFS 2, to the end of the disk: superblock, block bitmap, 2,048 inodes, 4KB blocks |
 
 ## Project Structure
@@ -208,6 +246,7 @@ MatrixOS/
 ├── assets/              Logo, wallpapers (+ generated wallpaper pack)
 ├── boot/boot.asm        Boot sector: loads stage 2 + kernel
 ├── boot/stage2.asm      A20, memory map, VESA mode, 32-bit mode
+├── boot/bios.asm        Real-mode bridge for BIOS disk calls (USB sticks)
 ├── include/matrixos.h   Kernel-wide declarations
 ├── include/ui.h         UI toolkit and apps
 ├── kernel/entry.asm     Kernel entry: stack + zero BSS
