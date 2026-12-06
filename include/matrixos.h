@@ -356,7 +356,7 @@ extern const struct mask glyph_home, glyph_folder, glyph_terminal, glyph_gear,
 
 /* App icons (kernel/appicons.c): a tile that follows the mode + art. */
 enum { ICON_HUB, ICON_FILES, ICON_TERMINAL, ICON_SETTINGS, ICON_CALCULATOR, ICON_GENERIC,
-       ICON_CLOCK, ICON_PHOTOS, ICON_MUSIC, ICON_WEB, ICON_NOTES, ICON_SNAKE };
+       ICON_CLOCK, ICON_PHOTOS, ICON_MUSIC, ICON_WEB, ICON_NOTES, ICON_SNAKE, ICON_VIDEOS };
 
 void draw_app_icon(int kind, int x, int y, int size);
 int icon_for_app(int app_index);           /* installed app -> ICON_* */
@@ -441,6 +441,7 @@ int matrixfs_parent(int index);
 void matrixfs_path(int index, char *out, int max);
 const char *matrixfs_read(int index);                /* text, NUL-terminated */
 int matrixfs_size(int index);
+int matrixfs_read_at(int index, unsigned int offset, void *buf, unsigned int max);   /* -> bytes */
 int matrixfs_create_file(int dir, const char *name, const char *data);
 int matrixfs_create_directory(int dir, const char *name);
 int matrixfs_delete(int index);                      /* folders: with contents */

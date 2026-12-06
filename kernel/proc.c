@@ -1062,6 +1062,15 @@ void syscall_dispatch(struct interrupt_frame *f)
                ? sound_stream((const short *)a, (int)b, (int)(c & 0xFFFFFF), (int)(c >> 24), current + 1) : 0;
         break;
 
+    case SYS_FILE_READ_AT:
+    {
+        int index = user_string(a, text, sizeof(text)) ? matrixfs_resolve(FS_ROOT, text) : -1;
+
+        result = index < 0 || matrixfs_is_directory(index) || !user_range(b, c) ? -1
+               : matrixfs_read_at(index, d, (void *)b, c);
+        break;
+    }
+
     case SYS_AUDIO_STATUS:
         result = sound_stream_left(current + 1);
         break;

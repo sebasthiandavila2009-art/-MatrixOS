@@ -133,7 +133,7 @@ app slot on the disk and shows up in the dock and Matrix Hub. See
 You need `nasm`, `clang`, `ld.lld` and `make` (on Windows, use WSL):
 
 ```sh
-make            # builds build/matrixos.img (a 64MB hard-disk image; an older, smaller one is made bigger, keeping your files)
+make            # builds build/matrixos.img (a 136MB hard-disk image; an older, smaller one is made bigger, keeping your files)
 make run        # boots it in QEMU (qemu-system-i386), with sound and internet
 make run AUDIO=pa   # pick QEMU's audio backend: dsound (Windows, default), coreaudio, pa, alsa
 make reset-disk # wipes your saved files AND your account, then rebuilds

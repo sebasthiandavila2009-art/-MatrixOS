@@ -36,6 +36,7 @@ enum app_icon
     APP_ICON_GENERIC, APP_ICON_CALCULATOR, APP_ICON_CLOCK, APP_ICON_PHOTOS,
     APP_ICON_MUSIC, APP_ICON_WEB, APP_ICON_NOTES,
     APP_ICON_SNAKE,         /* 4.9 */
+    APP_ICON_VIDEOS,
 };
 
 /* System calls. */
@@ -98,6 +99,7 @@ enum
                            -> 1 queued, 0 no room yet (try again soon), -1 can't play */
     SYS_AUDIO_STATUS,   /* () -> samples still to play (per channel), 0 = done */
     SYS_AUDIO_STOP,     /* () */
+    SYS_FILE_READ_AT,   /* (path, buffer, size, offset) -> bytes, -1  part of a (big) file */
 };
 
 /* Fetching a web page (http:// only for now). */

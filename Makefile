@@ -43,7 +43,7 @@ STAGE2_SECTORS = 4
 # ---------- apps ----------
 # Each app is a separate program, linked to run at 0x40000000 and written
 # to its own 128KB slot on the disk (sector 13312 + slot * 256).
-APPS = calculator clock photos music web notes snake
+APPS = calculator clock photos music web notes snake videos
 APP_SLOT_SECTOR = 13312
 APP_BINS = $(patsubst %,$(BUILD)/apps/%.app,$(APPS))
 
@@ -59,7 +59,7 @@ $(BUILD)/apps/%.o: apps/%.c apps/matrix.h include/matrix_abi.h
 	$(CC) $(CFLAGS) -c $< -o $@
 
 # The app library: every app links it, and only takes the parts it uses.
-LIB_SOURCES = matrix textedit image mp3 mem
+LIB_SOURCES = matrix textedit image mp3 mem malloc video
 LIB_OBJECTS = $(patsubst %,$(BUILD)/lib/%.o,$(LIB_SOURCES))
 
 # The MP3 decoder (minimp3) uses floating point: built with the x87 maths
@@ -67,6 +67,11 @@ LIB_OBJECTS = $(patsubst %,$(BUILD)/lib/%.o,$(LIB_SOURCES))
 APP_FPU_CFLAGS = $(filter-out -mno-80387,$(CFLAGS)) -w
 
 $(BUILD)/lib/mp3.o: apps/lib/mp3.c apps/lib/mp3.h apps/lib/minimp3/minimp3.h
+	@mkdir -p $(dir $@)
+	$(CC) $(APP_FPU_CFLAGS) -Iapps/lib/minimp3 -c $< -o $@
+
+# Video (pl_mpeg): floating point too.
+$(BUILD)/lib/video.o: apps/lib/video.c apps/lib/video.h apps/lib/pl_mpeg/pl_mpeg.h
 	@mkdir -p $(dir $@)
 	$(CC) $(APP_FPU_CFLAGS) -Iapps/lib/minimp3 -c $< -o $@
 
@@ -142,7 +147,7 @@ $(BUILD)/boot.bin: boot/boot.asm $(BUILD)/kernel.bin
 # the files and account you saved in MatrixOS survive a rebuild. An older,
 # smaller disk is made bigger without losing anything.
 # "make reset-disk" wipes everything.
-DISK_SECTORS = 131072
+DISK_SECTORS = 278528
 
 $(IMAGE): $(BUILD)/boot.bin $(BUILD)/stage2.bin $(BUILD)/kernel.bin assets/wallpapers.bin assets/roots.bin assets/sounds.bin $(APP_BINS)
 	@if [ ! -f $(IMAGE) ]; then \
