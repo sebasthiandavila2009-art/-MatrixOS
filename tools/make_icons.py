@@ -263,6 +263,24 @@ def web_shape(S):
     return img
 
 
+def notes_shape(S):
+    """Notes: a yellow notepad with lines and a darker top strip."""
+    img = Image.new('RGBA', (S, S), (0, 0, 0, 0))
+    m = Image.new('L', (S, S), 0)
+    ImageDraw.Draw(m).rounded_rectangle((S * 0.14, S * 0.08, S * 0.86, S * 0.92), S * 0.12, fill=255)
+    body = vertical_gradient((S, S), (255, 226, 92, 255), (255, 196, 40, 255))
+    img.paste(body, (0, 0), m)
+    d = ImageDraw.Draw(img)
+    top = Image.new('L', (S, S), 0)
+    ImageDraw.Draw(top).rectangle((0, 0, S, S * 0.26), fill=255)
+    strip = Image.new('RGBA', (S, S), (235, 150, 20, 255))
+    img.paste(strip, (0, 0), Image.composite(m, Image.new('L', (S, S), 0), top))
+    for i in range(4):
+        y = S * (0.40 + i * 0.13)
+        d.line((S * 0.26, y, S * 0.74, y), fill=(180, 120, 20, 200), width=max(1, int(S * 0.035)))
+    return img
+
+
 def plain(shape_fn, size):
     return finish(shape_fn(size * SS), size)
 
@@ -376,7 +394,7 @@ def main():
     lines += emit_rgba('art_calculator', plain(calculator_shape, 38))
     lines += emit_rgba('art_calculator_small', plain(calculator_shape, 22))
     for name, fn in [('clock', clock_shape), ('photos', photos_shape),
-                     ('music', music_shape), ('web', web_shape)]:
+                     ('music', music_shape), ('web', web_shape), ('notes', notes_shape)]:
         lines += emit_rgba('art_' + name, plain(fn, 38))
         lines += emit_rgba('art_' + name + '_small', plain(fn, 22))
     lines += emit_rgba('logo_tile', logo_gray_alpha(32))
@@ -400,7 +418,8 @@ def main():
     prev = Image.new('RGBA', (900, 90), (10, 16, 34, 255))
     for img in (icon_hub(52), icon_files(52), plain(calculator_shape, 52), icon_settings(52),
                 plain(folder_shape, 56), logo_gray_alpha(60), plain(clock_shape, 52),
-                plain(photos_shape, 52), plain(music_shape, 52), plain(web_shape, 52)):
+                plain(photos_shape, 52), plain(music_shape, 52), plain(web_shape, 52),
+                plain(notes_shape, 52)):
         prev.alpha_composite(img, (x, 15))
         x += 75
     for fn in (g_home, g_folder, g_terminal, g_gear, g_power):

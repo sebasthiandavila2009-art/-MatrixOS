@@ -734,6 +734,95 @@ void gfx_scale(int x, int y, int w, int h, const unsigned int *src, int sw, int 
 }
 
 
+/* An app's picture (0xAARRGGBB, alpha 255 = solid) scaled into a box, smooth
+   (bilinear), with see-through pixels blended over what's there. */
+void gfx_picture(int x, int y, int w, int h, const unsigned int *src, int sw, int sh)
+{
+    if (w <= 0 || h <= 0 || sw <= 0 || sh <= 0)
+        return;
+
+    int same = w == sw && h == sh;
+
+    for (int row = 0; row < h; row++)
+    {
+        int ty = y + row;
+
+        if (ty < clip_y0 || ty >= clip_y1)
+            continue;
+
+        int fy = same ? row * 256 : ((2 * row + 1) * sh * 128) / h - 128;
+        if (fy < 0) fy = 0;
+        if (fy > (sh - 1) * 256) fy = (sh - 1) * 256;
+
+        int y0 = fy >> 8, y1 = y0 + 1 < sh ? y0 + 1 : y0, wy = fy & 255;
+        const unsigned int *r0 = &src[y0 * sw], *r1 = &src[y1 * sw];
+        unsigned int *out = &target[ty * target_w];
+
+        for (int col = 0; col < w; col++)
+        {
+            int tx = x + col;
+
+            if (tx < clip_x0 || tx >= clip_x1)
+                continue;
+
+            unsigned int pixel;
+
+            if (same)
+                pixel = r0[col];
+            else
+            {
+                int fx = ((2 * col + 1) * sw * 128) / w - 128;
+                if (fx < 0) fx = 0;
+                if (fx > (sw - 1) * 256) fx = (sw - 1) * 256;
+
+                int x0 = fx >> 8, x1 = x0 + 1 < sw ? x0 + 1 : x0, wx = fx & 255;
+                unsigned int p00 = r0[x0], p01 = r0[x1], p10 = r1[x0], p11 = r1[x1];
+
+                if (p00 == p01 && p00 == p10 && p00 == p11)
+                    pixel = p00;
+                else
+                {
+                    /* Weight colours by alpha so see-through pixels don't darken edges. */
+                    int w00 = (256 - wx) * (256 - wy), w01 = wx * (256 - wy), w10 = (256 - wx) * wy, w11 = wx * wy;
+                    unsigned int a00 = p00 >> 24, a01 = p01 >> 24, a10 = p10 >> 24, a11 = p11 >> 24;
+                    unsigned int alpha = (a00 * w00 + a01 * w01 + a10 * w10 + a11 * w11) >> 16;
+
+                    pixel = alpha << 24;
+                    if (alpha)
+                        for (int shift = 16; shift >= 0; shift -= 8)
+                        {
+                            unsigned int sum = ((p00 >> shift) & 255) * a00 * (unsigned)(w00 >> 8) +
+                                               ((p01 >> shift) & 255) * a01 * (unsigned)(w01 >> 8) +
+                                               ((p10 >> shift) & 255) * a10 * (unsigned)(w10 >> 8) +
+                                               ((p11 >> shift) & 255) * a11 * (unsigned)(w11 >> 8);
+                            unsigned int weight = a00 * (unsigned)(w00 >> 8) + a01 * (unsigned)(w01 >> 8) +
+                                                  a10 * (unsigned)(w10 >> 8) + a11 * (unsigned)(w11 >> 8);
+                            unsigned int v = weight ? sum / weight : 0;
+                            pixel |= (v > 255 ? 255 : v) << shift;
+                        }
+                }
+            }
+
+            unsigned int a = pixel >> 24;
+
+            if (a == 255)
+                out[tx] = pixel & 0xFFFFFF;
+            else if (a)
+            {
+                unsigned int d = out[tx], blended = 0;
+
+                for (int shift = 16; shift >= 0; shift -= 8)
+                {
+                    unsigned int sc = (pixel >> shift) & 255, dc = (d >> shift) & 255;
+                    blended |= ((sc * a + dc * (255 - a)) / 255) << shift;
+                }
+                out[tx] = blended;
+            }
+        }
+    }
+}
+
+
 /* ---------- text ---------- */
 
 static const struct glyph *glyph_of(const struct font *f, char ch)

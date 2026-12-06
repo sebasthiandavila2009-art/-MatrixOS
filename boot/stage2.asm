@@ -19,7 +19,7 @@ ORG 0
 STAGE2_BASE     equ 0x10000
 STAGE2_SIZE     equ 2048                  ; 4 sectors; kernel follows
 KERNEL_ADDRESS  equ STAGE2_BASE + STAGE2_SIZE
-STACK_TOP       equ 0x90000
+STACK_TOP       equ 0x7C00                ; the kernel moves to its own stack
 
 BOOT_INFO       equ 0x8000                ; E820 map (see kernel/memory.c)
 E820_MAX        equ 32

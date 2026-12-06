@@ -143,7 +143,8 @@ void net_poll(void);                            /* call often */
 void net_info(struct app_net_info *out);
 int net_ping(unsigned int ip);                  /* ticks, or -1 (waits up to 2s) */
 int net_resolve(const char *name, unsigned int *ip);
-int net_fetch(const char *url, int owner);      /* owner = pid + 1, 0 = system */
+int net_fetch(const char *url, const char *post, int owner); /* post = form data or 0; owner = pid + 1 */
+int net_fetch_security(int id, char *reason, int max);
 int net_fetch_result(int id, struct app_fetch_info *info, char *buf, int max);
 void net_fetch_cancel(int owner);
 
@@ -177,7 +178,7 @@ struct tss
 
 void cpu_init(void);
 void paging_init(void);
-void paging_map_app(unsigned int physical);
+void paging_map_app(unsigned int physical, unsigned int size);
 
 /* ---------- apps / processes (proc.c) ---------- */
 
@@ -191,6 +192,10 @@ const char *app_name(int index);
 int app_icon(int index);
 void apps_init(void);                       /* finds the apps on disk */
 int proc_launch(int app_index);             /* -> pid, or -1 */
+int proc_launch_arg(int app_index, const char *arg);
+int app_find(const char *name);             /* installed app by name, -1 if none */
+int open_path(const char *path);            /* open a file in its app (files.c): 0 = done */
+const char *app_for_file(const char *name); /* "Web", "Photos", "Notes" or 0 */
 int proc_for_app(int app_index);            /* running pid, or -1 */
 void proc_kill(int pid);
 int proc_alive(int pid);
@@ -286,6 +291,7 @@ int wallpaper_draw(int index, int x, int y, int w, int h, int quick);
 int wallpaper_size(int index, int *w, int *h);
 void gfx_line(int x1, int y1, int x2, int y2, int width, color_t c, int alpha);
 void gfx_scale(int x, int y, int w, int h, const unsigned int *src, int sw, int sh);
+void gfx_picture(int x, int y, int w, int h, const unsigned int *src, int sw, int sh);   /* with alpha */
 unsigned int *gfx_backbuffer(void);
 void gfx_target(unsigned int *buffer, int w, int h);    /* draw into a surface */
 void gfx_target_screen(void);
@@ -326,14 +332,15 @@ extern const struct image logo_huge, logo_card, logo_medium, logo_small, logo_ti
 extern const struct image icon_folder, icon_folder_small, icon_file_small,
                           art_folder, art_calculator, art_calculator_small, logo_tile,
                           art_clock, art_clock_small, art_photos, art_photos_small,
-                          art_music, art_music_small, art_web, art_web_small;
+                          art_music, art_music_small, art_web, art_web_small,
+                          art_notes, art_notes_small;
 extern const struct mask glyph_home, glyph_folder, glyph_terminal, glyph_gear,
                          glyph_power, glyph_search, glyph_left, glyph_right,
                          glyph_close, glyph_check, glyph_gear_big;
 
 /* App icons (kernel/appicons.c): a tile that follows the mode + art. */
 enum { ICON_HUB, ICON_FILES, ICON_TERMINAL, ICON_SETTINGS, ICON_CALCULATOR, ICON_GENERIC,
-       ICON_CLOCK, ICON_PHOTOS, ICON_MUSIC, ICON_WEB };
+       ICON_CLOCK, ICON_PHOTOS, ICON_MUSIC, ICON_WEB, ICON_NOTES };
 
 void draw_app_icon(int kind, int x, int y, int size);
 int icon_for_app(int app_index);           /* installed app -> ICON_* */
