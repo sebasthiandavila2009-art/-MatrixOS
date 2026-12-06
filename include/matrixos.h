@@ -160,6 +160,9 @@ int sound_status(int voice);                /* note index playing, -1 = none */
 void sound_tick(void);                      /* timer: 100 times a second */
 void sound_chime(int which);                /* SOUND_* system sounds */
 int sound_effect(const char *name);
+int sound_stream(const short *samples, int count, int rate, int channels, int owner); /* queue PCM -> 1 */
+int sound_stream_left(int owner);           /* samples still queued (per channel) */
+void sound_stream_stop(int owner);
 unsigned int png_encode(const unsigned int *pixels, int w, int h, unsigned char **out);   /* png.c */         /* a recorded system sound, e.g. "app_open" */
 enum { SOUND_STARTUP, SOUND_ALARM, SOUND_TEST };
 
@@ -212,6 +215,8 @@ void syscall_dispatch(struct interrupt_frame *f);
 void proc_fault(struct interrupt_frame *f);
 void proc_timer(struct interrupt_frame *f);
 int proc_app(int pid);                      /* installed app index of a pid */
+int proc_resizable(int pid, int *min_w, int *min_h);
+void proc_resize(int pid, int w, int h);       /* asks the app to resize (EVENT_APP_RESIZE) */
 
 /* ---------- timer (timer.c) ---------- */
 
@@ -436,6 +441,7 @@ int matrixfs_create_file(int dir, const char *name, const char *data);
 int matrixfs_create_directory(int dir, const char *name);
 int matrixfs_delete(int index);                      /* folders: with contents */
 int matrixfs_rename(int index, const char *new_name);
+int matrixfs_move(int index, int folder);            /* into another folder -> 1 */
 int matrixfs_write(int index, const char *data);
 int matrixfs_write_bytes(int index, const void *data, unsigned int size);
 int matrixfs_disk_status(void);

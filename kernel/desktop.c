@@ -15,10 +15,10 @@
 #include "../include/ui.h"
 
 struct window windows[WIN_COUNT] = {
-    [APP_FILES]    = { 0, 0, 0, 660, 440, "Files", 0 },
-    [APP_TERMINAL] = { 0, 0, 0, 680, 420, "Terminal", 0 },
-    [APP_SETTINGS] = { 0, 0, 0, 780, 520, "Settings", 0 },
-    [APP_HUB]      = { 0, 0, 0, 440, 360, "Matrix Hub", 0 },
+    [APP_FILES]    = { 0, 0, 0, 660, 440, "Files", 0, 0, 0, 0, 0, 0 },
+    [APP_TERMINAL] = { 0, 0, 0, 680, 420, "Terminal", 0, 0, 0, 0, 0, 0 },
+    [APP_SETTINGS] = { 0, 0, 0, 780, 520, "Settings", 0, 0, 0, 0, 0, 0 },
+    [APP_HUB]      = { 0, 0, 0, 440, 360, "Matrix Hub", 0, 0, 0, 0, 0, 0 },
 };
 
 /* Bottom to top. */
@@ -76,6 +76,19 @@ static int needs_render(void)
 
 static int dragging = -1;
 static int drag_dx, drag_dy;
+static int drag_start_x, drag_start_y;
+static int snap_hint = SNAP_NONE;           /* where a dragged window would snap */
+static int resizing = -1;                   /* a window being resized by its corner */
+static int resize_dx, resize_dy;
+static unsigned int resize_sent = 0;
+static int last_title_app = -1;             /* double-click on a title bar */
+static unsigned int last_title_click = 0;
+static int render_hold = 0;                 /* render() leaves showing it to the caller */
+
+/* The window switcher (Alt + Tab). */
+static int switcher_open = 0, switcher_sel = 0, switcher_count = 0;
+static int switcher_list[WIN_COUNT];
+#define SW_TILE 124
 
 static struct text_field search = { 0, "Search MATRIX...", "", 30, 0, 0, 0, 0, 0, 0, 0 };
 static int search_focused = 0;
@@ -106,6 +119,8 @@ static int lock_x = -1000, lock_w = 0;      /* your name in the top bar: click t
 
 static void layout(void);
 static void render(void);
+static void snap_rect(int kind, int *x, int *y, int *w, int *h);
+static void window_place(int app, int x, int y, int w, int h);
 static void lock_screen(void);
 
 #define SIDEBAR_ITEMS 5
@@ -214,6 +229,14 @@ void desktop_screen_changed(void)
     {
         struct window *w = &windows[i];
 
+        if (w->open && w->snap != SNAP_NONE)
+        {
+            int sx, sy, sw, sh;
+            snap_rect(w->snap, &sx, &sy, &sw, &sh);
+            window_place(i, sx, sy, sw, sh);
+            continue;
+        }
+
         if (w->x + w->w > screen_width - 10) w->x = screen_width - 10 - w->w;
         if (w->y + w->h > screen_height - 10) w->y = screen_height - 10 - w->h;
         if (w->x < 10) w->x = 10;
@@ -249,6 +272,227 @@ static void damage_window(int app)
 void desktop_logout(void)
 {
     logout_requested = 1;
+}
+
+
+/* ========================================
+   Snapping, resizing and animations
+   ======================================== */
+
+/* The part of the screen windows can fill: under the top bar. */
+#define WORK_X 8
+#define WORK_Y 66
+static int work_w(void) { return screen_width - 2 * WORK_X; }
+static int work_h(void) { return screen_height - WORK_Y - 8; }
+
+/* Can this window change size (and how small can it get)? */
+static int window_resizable(int app, int *min_w, int *min_h)
+{
+    switch (app)
+    {
+    case APP_FILES:    *min_w = 460; *min_h = 300; return 1;
+    case APP_TERMINAL: *min_w = 420; *min_h = 240; return 1;
+    case APP_SETTINGS: *min_w = 780; *min_h = 520; return 1;
+    }
+
+    if (app >= APP_COUNT)
+    {
+        if (!proc_resizable(app - APP_COUNT, min_w, min_h))
+            return 0;
+        *min_w += 2;
+        *min_h += TITLE_BAR + 2;
+        return 1;
+    }
+
+    return 0;
+}
+
+/* Put a window here at this size (one that can't change size is centred there). */
+static void window_place(int app, int x, int y, int w, int h)
+{
+    struct window *win = &windows[app];
+    int min_w, min_h;
+
+    damage_window(app);
+
+    if (window_resizable(app, &min_w, &min_h))
+    {
+        if (w < min_w) w = min_w;
+        if (h < min_h) h = min_h;
+
+        if (app >= APP_COUNT)
+            proc_resize(app - APP_COUNT, w - 2, h - TITLE_BAR - 2);     /* it answers with its new size */
+        else
+        {
+            win->w = w;
+            win->h = h;
+        }
+
+        win->x = x;
+        win->y = y;
+    }
+    else
+    {
+        win->x = x + (w - win->w) / 2;
+        win->y = y + (h - win->h) / 2;
+        if (win->y < WORK_Y) win->y = WORK_Y;
+        if (win->x < 0) win->x = 0;
+    }
+
+    damage_window(app);
+}
+
+static void snap_rect(int kind, int *x, int *y, int *w, int *h)
+{
+    *y = WORK_Y;
+    *h = work_h();
+
+    if (kind == SNAP_MAX)
+    {
+        *x = WORK_X;
+        *w = work_w();
+    }
+    else
+    {
+        *w = (work_w() - 8) / 2;
+        *x = kind == SNAP_LEFT ? WORK_X : WORK_X + work_w() - *w;
+    }
+}
+
+static void window_snap(int app, int kind)
+{
+    struct window *w = &windows[app];
+    int x, y, sw, sh;
+
+    if (w->snap == SNAP_NONE)
+    {
+        w->rx = w->x;
+        w->ry = w->y;
+        w->rw = w->w;
+        w->rh = w->h;
+    }
+
+    snap_rect(kind, &x, &y, &sw, &sh);
+    w->snap = kind;
+    window_place(app, x, y, sw, sh);
+    redraw_all();
+}
+
+/* Back to its size from before it snapped, at x, y. */
+static void window_unsnap(int app, int x, int y)
+{
+    struct window *w = &windows[app];
+
+    if (w->snap == SNAP_NONE)
+        return;
+
+    w->snap = SNAP_NONE;
+    window_place(app, x, y, w->rw, w->rh);
+    redraw_all();
+}
+
+static void window_toggle_max(int app)
+{
+    struct window *w = &windows[app];
+
+    if (w->snap == SNAP_MAX)
+        window_unsnap(app, w->rx, w->ry);
+    else
+        window_snap(app, SNAP_MAX);
+}
+
+/* Where a window's icon sits in the dock (it shrinks into it). */
+static void dock_icon_spot(int app, int *x, int *y)
+{
+    int item = app >= APP_COUNT ? INSTALLED(proc_app(app - APP_COUNT)) : app;
+
+    for (int i = 0; i < dock_count(); i++)
+        if (dock_item(i) == item)
+        {
+            *x = apps_x + i * (DOCK_ICON + DOCK_GAP);
+            *y = dock_y + (dock_h - DOCK_ICON) / 2;
+            return;
+        }
+
+    *x = hub_btn_x;
+    *y = dock_y + (dock_h - 56) / 2;
+}
+
+static void draw_window(int app);
+static void render(void);
+
+/*
+ * A window shrinking into its dock icon (minimize), or growing back out of
+ * it (restore / open). The window itself isn't in the picture meanwhile:
+ * a snapshot of it is scaled along the way.
+ */
+static void animate_window(int app, int growing)
+{
+    struct window *w = &windows[app];
+    int x0 = w->x, y0 = w->y, w0 = w->w + 8, h0 = w->h + 12;    /* with its shadow */
+
+    if (w0 <= 0 || h0 <= 0)
+        return;
+
+    unsigned int *shot = kmalloc((unsigned int)(w0 * h0 * 4));
+
+    if (!shot)
+        return;
+
+    /* The snapshot: the background behind it, then the window. */
+    for (int row = 0; row < h0; row++)
+        for (int col = 0; col < w0; col++)
+        {
+            int sx = x0 + col, sy = y0 + row;
+            shot[row * w0 + col] = background && sx >= 0 && sy >= 0 && sx < background_w && sy < background_h
+                                 ? background[sy * background_w + sx] : 0;
+        }
+
+    gfx_target(shot, w0, h0);
+    w->x = 0;
+    w->y = 0;
+    draw_window(app);
+    w->x = x0;
+    w->y = y0;
+    gfx_target_screen();
+
+    int ix, iy;
+    dock_icon_spot(app, &ix, &iy);
+
+    int px = x0, py = y0, pw = w0, ph = h0;
+    const int steps = 10;
+
+    for (int f = 1; f <= steps; f++)
+    {
+        int t = growing ? steps - f : f;            /* 0 = the window, steps = the icon */
+        int e = t * t * 256 / (steps * steps);      /* speeds up toward the dock */
+        int gx = x0 + (ix - x0) * e / 256;
+        int gy = y0 + (iy - y0) * e / 256;
+        int gw = w0 + (DOCK_ICON - w0) * e / 256;
+        int gh = h0 + (DOCK_ICON - h0) * e / 256;
+
+        damage(px - 1, py - 1, pw + 2, ph + 2);
+        damage(gx - 1, gy - 1, gw + 2, gh + 2);
+
+        int ux0 = px < gx ? px : gx, uy0 = py < gy ? py : gy;
+        int ux1 = px + pw > gx + gw ? px + pw : gx + gw;
+        int uy1 = py + ph > gy + gh ? py + ph : gy + gh;
+
+        render_hold = 1;
+        render();
+        render_hold = 0;
+
+        gfx_target_screen();
+        gfx_reset_clip();
+        gfx_scale(gx, gy, gw, gh, shot, w0, h0);
+        graphics_present_rect(ux0 - 1, uy0 - 1, ux1 - ux0 + 2, uy1 - uy0 + 2);
+
+        px = gx; py = gy; pw = gw; ph = gh;
+        timer_sleep(1);
+    }
+
+    damage(px - 1, py - 1, pw + 2, ph + 2);
+    kfree(shot);
 }
 
 
@@ -289,6 +533,9 @@ void window_open(int app)
 {
     struct window *w = &windows[app];
 
+    if (w->open && w->minimized)
+        animate_window(app, 1);                 /* grows back out of the dock */
+
     w->minimized = 0;
 
     if (app == APP_HUB)
@@ -307,10 +554,13 @@ void window_open(int app)
         if (w->y < 10) w->y = 10;
 
         w->open = 1;
+        w->snap = SNAP_NONE;
         sound_effect("app_open");
 
         if (app == APP_TERMINAL)
             terminal_reset();
+
+        animate_window(app, 1);
     }
 
     z_raise(app);
@@ -333,13 +583,15 @@ void window_close(int app)
 
     if (dragging == app)
         dragging = -1;
+    if (resizing == app)
+        resizing = -1;
 
     redraw_all();
 }
 
 void window_minimize(int app)
 {
-    if (!windows[app].open)
+    if (!windows[app].open || windows[app].minimized)
         return;
 
     windows[app].minimized = 1;
@@ -347,6 +599,10 @@ void window_minimize(int app)
 
     if (dragging == app)
         dragging = -1;
+    if (resizing == app)
+        resizing = -1;
+
+    animate_window(app, 0);                     /* shrinks into the dock */
 
     redraw_all();
 }
@@ -358,6 +614,25 @@ static int minimize_button_hit(struct window *w)
     int dx = mouse_x - cx, dy = mouse_y - cy;
 
     return dx * dx + dy * dy <= 11 * 11;
+}
+
+static int maximize_button_hit(struct window *w)
+{
+    int cx = w->x + w->w - 78;
+    int cy = w->y + TITLE_BAR / 2;
+    int dx = mouse_x - cx, dy = mouse_y - cy;
+
+    return dx * dx + dy * dy <= 11 * 11;
+}
+
+/* The bottom-right corner: drag it to resize. */
+static int resize_grip_hit(int app)
+{
+    struct window *w = &windows[app];
+    int min_w, min_h;
+
+    return window_resizable(app, &min_w, &min_h) &&
+           mouse_in(w->x + w->w - 18, w->y + w->h - 18, 18, 18);
 }
 
 static int close_button_hit(struct window *w)
@@ -415,6 +690,28 @@ static void draw_window(int app)
     gfx_circle(mx, cy, 8, mhover ? 0xFFC23D : (focused ? 0xE8A93A : TEXT_FAINT), 255);
     if (mhover)
         gfx_fill(mx - 4, cy - 1, 8, 2, 0x5A3A00);
+
+    /* Maximize (only windows that can change size). */
+    int min_w, min_h;
+
+    if (window_resizable(app, &min_w, &min_h))
+    {
+        int zx = w->x + w->w - 78;
+        int zhover = maximize_button_hit(w);
+
+        gfx_circle(zx, cy, 8, zhover ? 0x4FE07A : (focused ? 0x36B85C : TEXT_FAINT), 255);
+        if (zhover)
+        {
+            gfx_round_outline(zx - 4, cy - 4, 8, 8, 2, 0x0E4020, 255);
+            if (w->snap == SNAP_MAX)
+                gfx_fill(zx - 2, cy - 2, 4, 4, 0x0E4020);
+        }
+
+        /* A little grip in the corner. */
+        for (int k = 0; k < 3; k++)
+            gfx_line(w->x + w->w - 6 - k * 4, w->y + w->h - 3, w->x + w->w - 3, w->y + w->h - 6 - k * 4,
+                     1, TEXT_FAINT, 140);
+    }
 
     /* Contents, clipped to the window body. */
     gfx_set_clip(w->x + 1, w->y + TITLE_BAR + 1, w->w - 2, w->h - TITLE_BAR - 2);
@@ -752,15 +1049,6 @@ static void draw_wallpaper_card(void)
     gfx_mask(x + w - 28, y + (h - glyph_right.h) / 2, &glyph_right, TEXT, hover ? 255 : 130);
 }
 
-static void draw_center_logo(void)
-{
-    int cx = screen_width / 2 + 60;
-    int y = screen_height / 2 - logo_huge.h / 2 - 60;
-
-    gfx_image(cx - logo_huge.w / 2, y, &logo_huge);
-    gfx_text_centered(&font_brand_large, cx, y + logo_huge.h + 24, "MATRIX OS", 0xE6ECF8, 12);
-}
-
 /* sin(step * 6 degrees) * 1000, for clock hands (60 steps around). */
 static int sin1000(int step)
 {
@@ -1050,7 +1338,6 @@ static void draw_background(void)
     gfx_target(background, screen_width, screen_height);
     gfx_copy_screen(wallpaper_pixels());
 
-    draw_center_logo();
     draw_top_bar();
     draw_sidebar();
     draw_widgets();
@@ -1058,6 +1345,82 @@ static void draw_background(void)
 
     gfx_target_screen();
     background_dirty = 0;
+}
+
+/* ---------- the window switcher (Alt + Tab) ---------- */
+
+static void switcher_build(void)
+{
+    switcher_count = 0;
+
+    for (int i = z_count - 1; i >= 0; i--)
+        switcher_list[switcher_count++] = z_order[i];
+
+    for (int i = 0; i < WIN_COUNT; i++)
+        if (windows[i].open && windows[i].minimized)
+            switcher_list[switcher_count++] = i;
+}
+
+static void switcher_rect(int *x, int *y, int *w, int *h)
+{
+    int n = switcher_count;
+    int max = (screen_width - 80) / SW_TILE;
+
+    if (n > max)
+        n = max;
+    *w = n * SW_TILE + 32;
+    *h = 160;
+    *x = (screen_width - *w) / 2;
+    *y = (screen_height - *h) / 2 - 30;
+}
+
+static void damage_switcher(void)
+{
+    int x, y, w, h;
+    switcher_rect(&x, &y, &w, &h);
+    damage(x - 4, y - 4, w + 16, h + 20);
+}
+
+static void draw_switcher(void)
+{
+    int x, y, w, h;
+    switcher_rect(&x, &y, &w, &h);
+
+    int max = (w - 32) / SW_TILE;
+    int first = switcher_sel >= max ? switcher_sel - max + 1 : 0;
+
+    ui_glass_strong(x, y, w, h, 24);
+
+    for (int k = 0; k < max && first + k < switcher_count; k++)
+    {
+        int i = first + k;
+        int app = switcher_list[i];
+        int tx = x + 16 + k * SW_TILE;
+        int item = app >= APP_COUNT ? INSTALLED(proc_app(app - APP_COUNT)) : app;
+
+        if (i == switcher_sel)
+        {
+            gfx_round_rect(tx + 4, y + 14, SW_TILE - 8, h - 28, 18, ACCENT, 60);
+            gfx_round_outline(tx + 4, y + 14, SW_TILE - 8, h - 28, 18, ACCENT_GLOW, 200);
+        }
+
+        draw_app_icon(icon_kind(item), tx + (SW_TILE - 60) / 2, y + 30, 60);
+
+        /* Its title, shortened to fit. */
+        char title[40];
+        str_copy(title, windows[app].title ? windows[app].title : "", sizeof(title));
+        while (str_len(title) > 3 && gfx_text_width(&font_small, title) > SW_TILE - 14)
+        {
+            int n = str_len(title);
+            title[n - 3] = '.';
+            title[n - 2] = '.';
+            title[n - 1] = 0;
+        }
+        gfx_text_centered(&font_small, tx + SW_TILE / 2, y + 104, title,
+                          windows[app].minimized ? TEXT_DIM : TEXT, 0);
+        if (windows[app].minimized)
+            gfx_text_centered(&font_small, tx + SW_TILE / 2, y + 122, "minimized", TEXT_FAINT, 0);
+    }
 }
 
 static void render(void)
@@ -1101,8 +1464,21 @@ static void render(void)
         gfx_text(&font_ui, bx + 36, 38 - font_ui.height / 2, banner, TEXT);
     }
 
+    /* Where a dragged window will snap to. */
+    if (dragging >= 0 && snap_hint != SNAP_NONE)
+    {
+        int sx, sy, sw, sh;
+        snap_rect(snap_hint, &sx, &sy, &sw, &sh);
+        gfx_round_rect(sx, sy, sw, sh, 18, ACCENT, 45);
+        gfx_round_outline(sx, sy, sw, sh, 18, ACCENT_GLOW, 180);
+    }
+
+    if (switcher_open)
+        draw_switcher();
+
     gfx_clear_base_clip();
-    graphics_present_rect(x, y, w, h);
+    if (!render_hold)
+        graphics_present_rect(x, y, w, h);
 }
 
 
@@ -1416,9 +1792,24 @@ static void handle_event(struct event *e)
         {
             struct window *w = &windows[dragging];
 
+            /* Pulling a snapped window away: back to its old size, under the mouse. */
+            if (w->snap != SNAP_NONE &&
+                (mouse_x - drag_start_x) * (mouse_x - drag_start_x) +
+                (mouse_y - drag_start_y) * (mouse_y - drag_start_y) > 64)
+            {
+                int old_w = w->w;
+                int keep = old_w > 0 ? drag_dx * w->rw / old_w : 40;
+
+                window_unsnap(dragging, mouse_x - keep, mouse_y - drag_dy);
+                drag_dx = keep;
+            }
+
             damage_window(dragging);                /* where it was */
-            w->x = mouse_x - drag_dx;
-            w->y = mouse_y - drag_dy;
+            if (w->snap == SNAP_NONE)
+            {
+                w->x = mouse_x - drag_dx;
+                w->y = mouse_y - drag_dy;
+            }
 
             /* Keep the title bar reachable. */
             if (w->y < 0) w->y = 0;
@@ -1426,12 +1817,58 @@ static void handle_event(struct event *e)
             if (w->x < 60 - w->w) w->x = 60 - w->w;
             if (w->x > screen_width - 60) w->x = screen_width - 60;
             damage_window(dragging);                /* and where it is now */
+
+            /* At a screen edge: show where it would snap. */
+            int hint = mouse_y <= 2 ? SNAP_MAX
+                     : mouse_x <= 2 ? SNAP_LEFT
+                     : mouse_x >= screen_width - 3 ? SNAP_RIGHT : SNAP_NONE;
+            int min_w, min_h;
+
+            if (hint != SNAP_NONE && !window_resizable(dragging, &min_w, &min_h) && hint == SNAP_MAX)
+                hint = SNAP_NONE;
+
+            if (hint != snap_hint)
+            {
+                int sx, sy, sw, sh;
+                snap_rect(snap_hint != SNAP_NONE ? snap_hint : hint, &sx, &sy, &sw, &sh);
+                damage(sx - 2, sy - 2, sw + 4, sh + 4);
+                snap_hint = hint;
+            }
+        }
+
+        if (resizing >= 0)
+        {
+            struct window *w = &windows[resizing];
+            int min_w, min_h;
+
+            window_resizable(resizing, &min_w, &min_h);
+
+            int nw = mouse_x + resize_dx - w->x;
+            int nh = mouse_y + resize_dy - w->y;
+
+            if (nw < min_w) nw = min_w;
+            if (nh < min_h) nh = min_h;
+            if (nw > screen_width - w->x) nw = screen_width - w->x;
+            if (nh > screen_height - w->y) nh = screen_height - w->y;
+
+            if (resizing < APP_COUNT)
+            {
+                damage_window(resizing);
+                w->w = nw;
+                w->h = nh;
+                damage_window(resizing);
+            }
+            else if (timer_ticks() - resize_sent >= 4)
+            {
+                proc_resize(resizing - APP_COUNT, nw - 2, nh - TITLE_BAR - 2);
+                resize_sent = timer_ticks();
+            }
         }
 
         /* Apps get mouse moves over their own window (for hover effects). */
         int app = window_at_mouse();
 
-        if (app >= APP_COUNT && dragging < 0 && mouse_y >= windows[app].y + TITLE_BAR)
+        if (app >= APP_COUNT && dragging < 0 && resizing < 0 && mouse_y >= windows[app].y + TITLE_BAR)
             app_event(app, e);
 
         /* Built-in apps see moves while the button is held (text selection). */
@@ -1447,7 +1884,8 @@ static void handle_event(struct event *e)
 
         /* A window's close / minimize buttons light up under the mouse. */
         int wkey = app >= 0 ? (app << 2 | (close_button_hit(&windows[app]) ? 1 : 0) |
-                               (minimize_button_hit(&windows[app]) ? 2 : 0)) : -1;
+                               (minimize_button_hit(&windows[app]) ? 2 : 0) |
+                               (maximize_button_hit(&windows[app]) ? 3 : 0)) : -1;
         if (wkey != last_window_hover)
         {
             if (last_window_hover >= 0)
@@ -1469,6 +1907,12 @@ static void handle_event(struct event *e)
 
     case EVENT_PRESS:
     {
+        if (switcher_open)
+        {
+            switcher_open = 0;
+            damage_switcher();
+        }
+
         int app = window_at_mouse();
 
         if (app < 0)
@@ -1494,18 +1938,43 @@ static void handle_event(struct event *e)
             damage_window(app);
         }
 
+        int min_w, min_h;
+        int can_resize = window_resizable(app, &min_w, &min_h);
+
         if (mouse_y < w->y + TITLE_BAR)
         {
             if (close_button_hit(w))
                 window_close(app);
             else if (minimize_button_hit(w))
                 window_minimize(app);
+            else if (can_resize && maximize_button_hit(w))
+                window_toggle_max(app);
+            else if (can_resize && app == last_title_app && timer_ticks() - last_title_click < 40)
+            {
+                window_toggle_max(app);             /* double-click the title */
+                last_title_app = -1;
+            }
             else
             {
                 dragging = app;
                 drag_dx = mouse_x - w->x;
                 drag_dy = mouse_y - w->y;
+                drag_start_x = mouse_x;
+                drag_start_y = mouse_y;
+                snap_hint = SNAP_NONE;
+                last_title_app = app;
+                last_title_click = timer_ticks();
             }
+            break;
+        }
+
+        if (resize_grip_hit(app))
+        {
+            resizing = app;
+            resize_dx = w->x + w->w - mouse_x;
+            resize_dy = w->y + w->h - mouse_y;
+            resize_sent = 0;
+            w->snap = SNAP_NONE;
             break;
         }
 
@@ -1516,7 +1985,27 @@ static void handle_event(struct event *e)
     }
 
     case EVENT_RELEASE:
+        if (dragging >= 0 && snap_hint != SNAP_NONE)
+        {
+            int app = dragging, hint = snap_hint;
+            dragging = -1;
+            snap_hint = SNAP_NONE;
+            window_snap(app, hint);
+        }
         dragging = -1;
+        snap_hint = SNAP_NONE;
+
+        if (resizing >= 0)
+        {
+            struct window *w = &windows[resizing];
+
+            if (resizing >= APP_COUNT)
+                proc_resize(resizing - APP_COUNT, mouse_x + resize_dx - w->x - 2,
+                            mouse_y + resize_dy - w->y - TITLE_BAR - 2);
+            resizing = -1;
+            redraw_all();
+            break;
+        }
 
         if (top_window() >= 0)
         {
@@ -1543,6 +2032,44 @@ static void handle_event(struct event *e)
         if (e->key == KEY_PRINT_SCREEN)
         {
             take_screenshot();
+            break;
+        }
+
+        /* Alt + Tab: pick a window; letting go of Alt switches to it. */
+        if (e->key == KEY_ALT_TAB)
+        {
+            if (!switcher_open)
+            {
+                switcher_build();
+                if (!switcher_count)
+                    break;
+                switcher_open = 1;
+                switcher_sel = switcher_count > 1 ? 1 : 0;
+            }
+            else
+                switcher_sel = (switcher_sel + 1) % switcher_count;
+
+            damage_switcher();
+            break;
+        }
+
+        if (e->key == KEY_ALT_UP)
+        {
+            if (switcher_open)
+            {
+                int app = switcher_list[switcher_sel];
+                switcher_open = 0;
+                damage_switcher();
+                if (windows[app].open)
+                    window_open(app);
+            }
+            break;
+        }
+
+        if (switcher_open && e->key == 27)
+        {
+            switcher_open = 0;
+            damage_switcher();
             break;
         }
 
@@ -1664,6 +2191,9 @@ void desktop_run(void)
     field_clear(&search);
     search_focused = 0;
     dragging = -1;
+    resizing = -1;
+    switcher_open = 0;
+    snap_hint = SNAP_NONE;
     logout_requested = 0;
     files_reset();
     terminal_reset();

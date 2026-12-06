@@ -842,6 +842,34 @@ int matrixfs_rename(int i, const char *name)
     return 1;
 }
 
+/* Move a file or folder into another folder (keeps its name). */
+int matrixfs_move(int i, int dir)
+{
+    if (!valid(i) || i == 0 || !valid(dir) || inodes[dir].type != TYPE_DIR ||
+        (inodes[i].flags & FLAG_PROTECTED))
+        return 0;
+
+    if ((int)inodes[i].parent == dir)
+        return 1;
+
+    /* Not into itself, or a folder inside it. */
+    for (int at = dir, k = 0; k < MAX_INODES; k++)
+    {
+        if (at == i)
+            return 0;
+        if (at == 0)
+            break;
+        at = (int)inodes[at].parent;
+    }
+
+    if (matrixfs_find(dir, inodes[i].name) >= 0)
+        return 0;
+
+    inodes[i].parent = (unsigned int)dir;
+    save_inode(i);
+    return 1;
+}
+
 int matrixfs_is_directory(int i)
 {
     return valid(i) && inodes[i].type == TYPE_DIR;
