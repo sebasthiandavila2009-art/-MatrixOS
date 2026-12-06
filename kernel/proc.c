@@ -57,6 +57,9 @@ struct proc
     unsigned int timer_next;
 
     char arg[256];                  /* what it was opened with (a file) */
+
+    unsigned char fpu[108];         /* its maths unit (x87) registers, FNSAVE */
+    int fpu_used;
 };
 
 static struct app_entry apps[MAX_APPS];
@@ -155,8 +158,62 @@ int proc_alive(int pid)
     return pid >= 0 && pid < MAX_PROCS && procs[pid].state != PROC_FREE;
 }
 
+/*
+ * The x87 maths unit (for apps that use floating point, like the MP3
+ * decoder). The kernel never uses it, so it's switched lazily: when a
+ * different app runs, the CPU is told (CR0.TS) to trap on its first
+ * maths instruction (#NM), and only then are the registers swapped.
+ */
+static int fpu_owner = -1;
+
+static void fpu_trap_on(int on)
+{
+    unsigned int cr0;
+    __asm__ volatile ("movl %%cr0, %0" : "=r"(cr0));
+    cr0 = on ? cr0 | 8 : cr0 & ~8u;
+    __asm__ volatile ("movl %0, %%cr0" : : "r"(cr0) : "memory");
+}
+
+void fpu_init(void)
+{
+    unsigned int cr0;
+    __asm__ volatile ("movl %%cr0, %0" : "=r"(cr0));
+    cr0 &= ~4u;                                 /* EM off: there is a maths unit */
+    cr0 |= 2u | 0x20u;                          /* MP, NE */
+    __asm__ volatile ("movl %0, %%cr0" : : "r"(cr0) : "memory");
+    __asm__ volatile ("clts; fninit");
+    fpu_owner = -1;
+    fpu_trap_on(1);
+}
+
+/* #NM from an app: give it the maths unit. */
+void proc_fpu_trap(void)
+{
+    __asm__ volatile ("clts");
+
+    if (fpu_owner >= 0 && fpu_owner != current && procs[fpu_owner].state != PROC_FREE)
+        __asm__ volatile ("fnsave %0" : "=m"(procs[fpu_owner].fpu));
+
+    if (current >= 0)
+    {
+        struct proc *p = &procs[current];
+
+        if (p->fpu_used)
+            __asm__ volatile ("frstor %0" : : "m"(p->fpu));
+        else
+        {
+            __asm__ volatile ("fninit");
+            p->fpu_used = 1;
+        }
+        fpu_owner = current;
+    }
+}
+
 static void release(struct proc *p)
 {
+    if (fpu_owner == (int)(p - procs))
+        fpu_owner = -1;
+
     sound_stop_owner((int)(p - procs) + 1);
     net_fetch_cancel((int)(p - procs) + 1);
 
@@ -269,6 +326,7 @@ int proc_launch_arg(int app_index, const char *arg)
     p->queue_head = p->queue_tail = 0;
     p->surface = 0;
     p->resizable = 0;
+    p->fpu_used = 0;
     p->window_w = p->window_h = 0;
     p->dirty = 0;
     p->wait_ptr = 0;
@@ -408,6 +466,7 @@ static void run(int pid)
     run_started = timer_ticks();
 
     paging_map_app(p->memory, p->size);
+    fpu_trap_on(fpu_owner != pid);              /* its own maths registers come when used */
 
     /* app_enter "returns" here through app_leave(). */
     __asm__ volatile ("cli");

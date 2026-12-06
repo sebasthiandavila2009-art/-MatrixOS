@@ -109,6 +109,13 @@ void interrupt_dispatch(struct interrupt_frame *frame)
         return;
     }
 
+    /* An app's first maths instruction since another app had the maths unit. */
+    if (n == 7 && (frame->cs & 3) == 3)
+    {
+        proc_fpu_trap();
+        return;
+    }
+
     /* A CPU exception inside an app closes the app, not the system. */
     if (n < IRQ_BASE && (frame->cs & 3) == 3)
     {

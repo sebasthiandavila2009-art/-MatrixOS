@@ -1,19 +1,22 @@
 /*
  * MatrixOS Music
  *
- * A music player for tunes written as notes. Each track has a melody
- * and a bass line, played together by the sound driver (Sound Blaster
- * 16, or just the melody on the PC speaker).
+ * Plays your MP3 and WAV files (from Music, Downloads and Documents),
+ * plus tunes written as notes: a melody and a bass line, played by the
+ * sound driver's synthesizer (Sound Blaster 16, or just the melody on
+ * the PC speaker).
  *
- * Tracks are classics that are free for everyone to use (their
- * composers lived long ago), plus the MatrixOS theme.
+ * The tunes are classics that are free for everyone to use (their
+ * composers lived long ago), plus the MatrixOS theme. MP3s are decoded
+ * by minimp3 (apps/lib/mp3.c).
  *
  * Note format: "E5:2" = the E in octave 5 for 2 units, "R:2" = rest,
  * "T:12" = from here on, one unit lasts 12 ticks (100 ticks a second).
  */
 #include "matrix.h"
+#include "lib/mp3.h"
 
-APP("Music", APP_ICON_MUSIC);
+APP_WITH_MEMORY("Music", APP_ICON_MUSIC, 16);
 
 #define WIDTH   820
 #define HEIGHT  500
@@ -110,16 +113,51 @@ static const struct track tracks[] = {
 
 #define TRACKS ((int)(sizeof(tracks) / sizeof(tracks[0])))
 
+#define MAX_ENTRIES 80
+#define FILE_MAX    (4352 * 1024)       /* the biggest file MatrixOS can keep (~4.2MB) */
+#define LIST_Y      74
+
+enum { KIND_TUNE, KIND_WAV, KIND_MP3 };
+
+struct entry
+{
+    int kind;
+    int tune;                   /* KIND_TUNE: index into tracks[] */
+    char path[160];             /* files */
+    char title[48];
+    char artist[48];
+    u32 length;                 /* ticks (100 a second), 0 = not known yet */
+    u32 color_top, color_bottom;
+};
+
+static struct entry list[MAX_ENTRIES];
+static int count = 0;
+static int scroll = 0;          /* first row shown */
+
 static struct app_theme theme;
 static int mouse_x = -1, mouse_y = -1;
 
 static int current = 0;
 static int playing = 0;
-static u32 started = 0;         /* tick the track (virtually) started */
-static u32 paused_at = 0;       /* position while paused */
-static u32 lengths[TRACKS];     /* in ticks */
+static u32 started = 0;         /* tunes: tick the track (virtually) started */
+static u32 paused_at = 0;       /* position while paused (ticks) */
+static char message[80] = "";   /* e.g. a file that couldn't be played */
 
 static struct app_note melody[MAX_NOTES], bass[MAX_NOTES];
+
+/* ---------- files being played ---------- */
+
+static unsigned char *file = 0;     /* the whole file */
+static int file_len = 0;
+static char file_loaded[160] = "";
+static int data_start, data_end;    /* the sound in it (after headers / tags) */
+static int at;                      /* next byte to decode */
+static int rate = 44100, channels = 2, bits = 16;
+static u32 base_ticks;              /* position where the feeding started */
+static u32 fed_frames;              /* frames handed to the sound card since then */
+static int feeding_done;            /* reached the end of the file */
+static short *pcm = 0;              /* decoded frame */
+static int pending = 0;             /* decoded frames not yet taken by the card */
 
 
 /* ---------- notes ---------- */
@@ -219,57 +257,42 @@ static int skip(struct app_note *notes, int count, u32 offset)
     return i;
 }
 
-static void play_from(u32 offset)
+/* Solid triangles from thin columns (pointing right, or left if dir < 0). */
+static void triangle(int x, int cy, int w, int h, int dir, u32 color)
 {
-    u32 t;
-    int nm = parse(tracks[current].melody, melody, MAX_NOTES, &t);
-    int nb = parse(tracks[current].bass, bass, MAX_NOTES, &t);
-    int sm = skip(melody, nm, offset);
-    int sb = skip(bass, nb, offset);
-
-    sound_play(0, melody + sm, nm - sm);
-    sound_play(1, bass + sb, nb - sb);
-
-    started = ticks() - offset;
-    playing = 1;
-    set_timer(10);
-}
-
-static u32 position(void)
-{
-    if (!playing)
-        return paused_at;
-
-    u32 p = ticks() - started;
-    return p > lengths[current] ? lengths[current] : p;
-}
-
-static void pause(void)
-{
-    paused_at = position();
-    playing = 0;
-    sound_stop(0);
-    sound_stop(1);
-    set_timer(0);
-}
-
-static void select_track(int i, int start)
-{
-    current = (i + TRACKS) % TRACKS;
-    paused_at = 0;
-
-    if (start)
-        play_from(0);
-    else
-        pause();
+    for (int c = 0; c < w; c++)
+    {
+        int half = h * (w - c) / (2 * w);
+        int col = dir > 0 ? x + c : x + w - 1 - c;
+        fill(col, cy - half, 1, half * 2 + 1, color, 255);
+    }
 }
 
 
-/* ---------- drawing ---------- */
+/* ---------- small helpers ---------- */
 
-static int hover(int x, int y, int w, int h)
+static int lower(int c) { return c >= 'A' && c <= 'Z' ? c + 32 : c; }
+
+static int ends_with(const char *name, const char *ext)
 {
-    return inside(mouse_x, mouse_y, x, y, w, h);
+    int n = str_len(name), k = str_len(ext);
+    if (n <= k)
+        return 0;
+    for (int i = 0; i < k; i++)
+        if (lower(name[n - k + i]) != ext[i])
+            return 0;
+    return 1;
+}
+
+static u32 rd16(const unsigned char *p) { return (u32)p[0] | (u32)p[1] << 8; }
+static u32 rd32(const unsigned char *p) { return rd16(p) | rd16(p + 2) << 16; }
+
+/* frames at rate -> ticks, without overflowing */
+static u32 frames_to_ticks(u32 frames, u32 hz)
+{
+    if (!hz)
+        return 0;
+    return frames / hz * 100 + frames % hz * 100 / hz;
 }
 
 static void format_time(char *out, u32 t)
@@ -283,22 +306,494 @@ static void format_time(char *out, u32 t)
     str_append(out, part, 8);
 }
 
-/* Solid triangles from thin columns (pointing right, or left if dir < 0). */
-static void triangle(int x, int cy, int w, int h, int dir, u32 color)
+/* Colours for a file's cover, picked from its name. */
+static void colors_for(struct entry *e)
 {
-    for (int c = 0; c < w; c++)
+    static const u32 tops[6] = { 0x2F7BFF, 0xE0507A, 0x2FB463, 0x9B5CFF, 0xFFB020, 0x36C5F0 };
+    static const u32 bottoms[6] = { 0x0B1E5C, 0x5A0E3A, 0x0B4A3A, 0x2A0E6A, 0xA33A00, 0x0A3D66 };
+    u32 h = 7;
+    for (const char *c = e->path; *c; c++)
+        h = h * 31 + (unsigned char)*c;
+    e->color_top = tops[h % 6];
+    e->color_bottom = bottoms[h % 6];
+}
+
+
+/* ---------- the library ---------- */
+
+static void add_file(const char *folder, const char *name)
+{
+    if (count >= MAX_ENTRIES || (!ends_with(name, ".mp3") && !ends_with(name, ".wav")))
+        return;
+
+    struct entry *e = &list[count];
+    str_copy(e->path, folder, sizeof(e->path));
+    str_append(e->path, "/", sizeof(e->path));
+    str_append(e->path, name, sizeof(e->path));
+
+    for (int i = 0; i < count; i++)
+        if (str_eq(list[i].path, e->path))
+            return;
+
+    e->kind = ends_with(name, ".mp3") ? KIND_MP3 : KIND_WAV;
+    str_copy(e->title, name, sizeof(e->title));
+    int n = str_len(e->title);
+    if (n > 4 && n < (int)sizeof(e->title) - 1)
+        e->title[n - 4] = 0;                        /* without ".mp3" */
+    str_copy(e->artist, e->kind == KIND_MP3 ? "MP3" : "WAV", sizeof(e->artist));
+    e->length = 0;
+    colors_for(e);
+    count++;
+}
+
+static void scan(const char *folder, int depth)
+{
+    char name[64];
+
+    for (int i = 0; ; i++)
     {
-        int half = h * (w - c) / (2 * w);
-        int col = dir > 0 ? x + c : x + w - 1 - c;
-        fill(col, cy - half, 1, half * 2 + 1, color, 255);
+        int kind = file_list(folder, i, name);
+        if (!kind)
+            break;
+
+        if (kind == 1)
+            add_file(folder, name);
+        else if (kind == 2 && depth < 2)
+        {
+            char sub[160];
+            str_copy(sub, folder, sizeof(sub));
+            str_append(sub, "/", sizeof(sub));
+            str_append(sub, name, sizeof(sub));
+            scan(sub, depth + 1);
+        }
     }
 }
 
-static void draw_cover(int x, int y, int size, const struct track *t)
+static void build_list(void)
+{
+    count = 0;
+    folder_create("/Music");
+    scan("/Music", 0);
+    scan("/Downloads", 1);
+    scan("/Documents", 1);
+
+    for (int i = 0; i < TRACKS && count < MAX_ENTRIES; i++)
+    {
+        struct entry *e = &list[count++];
+        u32 a, b;
+
+        e->kind = KIND_TUNE;
+        e->tune = i;
+        e->path[0] = 0;
+        str_copy(e->title, tracks[i].title, sizeof(e->title));
+        str_copy(e->artist, tracks[i].artist, sizeof(e->artist));
+        parse(tracks[i].melody, melody, MAX_NOTES, &a);
+        parse(tracks[i].bass, bass, MAX_NOTES, &b);
+        e->length = a > b ? a : b;
+        e->color_top = tracks[i].color_top;
+        e->color_bottom = tracks[i].color_bottom;
+    }
+}
+
+
+/* ---------- reading a file ---------- */
+
+/* ID3v2 text (title / artist): plain or UTF-8 or UTF-16, kept as plain letters. */
+static void id3_text(const unsigned char *p, int size, char *out, int max)
+{
+    int enc = p[0], n = 0;
+    p++;
+    size--;
+
+    if (enc == 1 || enc == 2)
+    {
+        int little = 1;
+        if (size >= 2 && p[0] == 0xFE && p[1] == 0xFF) { little = 0; p += 2; size -= 2; }
+        else if (size >= 2 && p[0] == 0xFF && p[1] == 0xFE) { p += 2; size -= 2; }
+        if (enc == 2)
+            little = 0;
+        for (int i = 0; i + 1 < size && n < max - 1; i += 2)
+        {
+            int c = little ? p[i] | p[i + 1] << 8 : p[i] << 8 | p[i + 1];
+            if (!c)
+                break;
+            out[n++] = c < 128 ? (char)c : '?';
+        }
+    }
+    else
+    {
+        for (int i = 0; i < size && n < max - 1; i++)
+        {
+            int c = p[i];
+            if (!c)
+                break;
+            if (c >= 0x80)
+            {
+                if (enc == 3 && (c & 0xC0) == 0x80)
+                    continue;                       /* rest of a UTF-8 letter */
+                c = '?';
+            }
+            out[n++] = (char)c;
+        }
+    }
+    out[n] = 0;
+}
+
+/* Skip an ID3v2 tag at the start, and pick up the title and artist. */
+static int read_id3(struct entry *e)
+{
+    if (file_len < 10 || file[0] != 'I' || file[1] != 'D' || file[2] != '3')
+        return 0;
+
+    int version = file[3];
+    int size = (file[6] & 127) << 21 | (file[7] & 127) << 14 | (file[8] & 127) << 7 | (file[9] & 127);
+    int end = 10 + size;
+    if (end > file_len)
+        end = file_len;
+
+    int p = 10;
+    if (file[5] & 0x40 && p + 4 <= end)             /* extended header: skip it */
+        p += version == 4 ? ((file[p] & 127) << 21 | (file[p + 1] & 127) << 14 |
+                             (file[p + 2] & 127) << 7 | (file[p + 3] & 127))
+                          : (file[p] << 24 | file[p + 1] << 16 | file[p + 2] << 8 | file[p + 3]) + 4;
+
+    while (version >= 3 && p + 10 <= end && file[p])
+    {
+        int fsize = version == 4
+            ? (file[p + 4] & 127) << 21 | (file[p + 5] & 127) << 14 | (file[p + 6] & 127) << 7 | (file[p + 7] & 127)
+            : file[p + 4] << 24 | file[p + 5] << 16 | file[p + 6] << 8 | file[p + 7];
+
+        if (fsize <= 0 || p + 10 + fsize > end)
+            break;
+
+        const unsigned char *id = file + p;
+        if (id[0] == 'T' && id[1] == 'I' && id[2] == 'T' && id[3] == '2')
+        {
+            char t[48];
+            id3_text(file + p + 10, fsize, t, sizeof(t));
+            if (t[0])
+                str_copy(e->title, t, sizeof(e->title));
+        }
+        else if (id[0] == 'T' && id[1] == 'P' && id[2] == 'E' && id[3] == '1')
+        {
+            char t[48];
+            id3_text(file + p + 10, fsize, t, sizeof(t));
+            if (t[0])
+                str_copy(e->artist, t, sizeof(e->artist));
+        }
+        p += 10 + fsize;
+    }
+
+    return end;
+}
+
+/* Load a file and find its sound. 1 = ok (message says why not). */
+static int load(struct entry *e)
+{
+    if (str_eq(file_loaded, e->path))
+        return 1;
+
+    file_loaded[0] = 0;
+
+    if (!file && !(file = mem_alloc(FILE_MAX)))
+    {
+        str_copy(message, "Not enough memory to play files.", sizeof(message));
+        return 0;
+    }
+
+    file_len = file_read(e->path, file, FILE_MAX);
+    if (file_len <= 0)
+    {
+        str_copy(message, "Couldn't read that file.", sizeof(message));
+        return 0;
+    }
+
+    if (e->kind == KIND_WAV)
+    {
+        if (file_len < 44 || rd32(file) != 0x46464952 || rd32(file + 8) != 0x45564157)   /* RIFF / WAVE */
+        {
+            str_copy(message, "That isn't a WAV file.", sizeof(message));
+            return 0;
+        }
+
+        int p = 12, fmt = 0;
+        data_start = data_end = 0;
+
+        while (p + 8 <= file_len)
+        {
+            u32 id = rd32(file + p), size = rd32(file + p + 4);
+
+            if (id == 0x20746D66 && size >= 16)             /* "fmt " */
+            {
+                fmt = (int)rd16(file + p + 8);
+                channels = (int)rd16(file + p + 10);
+                rate = (int)rd32(file + p + 12);
+                bits = (int)rd16(file + p + 22);
+            }
+            else if (id == 0x61746164)                      /* "data" */
+            {
+                data_start = p + 8;
+                data_end = size > (u32)(file_len - data_start) ? file_len : data_start + (int)size;
+                break;
+            }
+            p += 8 + (int)((size + 1) & ~1u);
+        }
+
+        if ((fmt != 1 && fmt != 0xFFFE) || !data_start || (bits != 8 && bits != 16) ||
+            (channels != 1 && channels != 2) || rate < 4000 || rate > 96000)
+        {
+            str_copy(message, "This WAV can't be played (only 8 or 16-bit PCM).", sizeof(message));
+            return 0;
+        }
+
+        u32 frames = (u32)(data_end - data_start) / (u32)(channels * bits / 8);
+        e->length = frames_to_ticks(frames, (u32)rate);
+    }
+    else
+    {
+        data_start = read_id3(e);
+        data_end = file_len;
+
+        /* How long: count the frames (quick, without decoding). */
+        u32 samples = 0;
+        int p = data_start, hz = 0, first = -1;
+
+        mp3_reset();
+        while (p < data_end)
+        {
+            int fb, r, ch;
+            int n = mp3_frame(file + p, data_end - p, 0, &fb, &r, &ch);
+            if (!fb)
+                break;
+            if (n)
+            {
+                samples += (u32)n;
+                hz = r;
+                if (first < 0)
+                    first = p;
+            }
+            p += fb;
+        }
+        mp3_reset();
+
+        if (!hz)
+        {
+            str_copy(message, "No sound found in that MP3.", sizeof(message));
+            return 0;
+        }
+        if (first > data_start)
+            data_start = first;
+        rate = hz;
+        e->length = frames_to_ticks(samples, (u32)hz);
+    }
+
+    str_copy(file_loaded, e->path, sizeof(file_loaded));
+    return 1;
+}
+
+
+/* ---------- playing ---------- */
+
+/* Hand the sound card about a second more (called often while playing). */
+static void feed(void)
+{
+    struct entry *e = &list[current];
+    int guard = 0;
+
+    while (!feeding_done && audio_left() < 44100 && guard++ < 200)
+    {
+        if (pending)
+        {
+            int r = audio_play(pcm, pending, rate, channels);
+            if (r == 0)
+                return;                             /* the card is full: later */
+            if (r < 0)
+            {
+                str_copy(message, "No sound card for music (start QEMU with -device sb16).", sizeof(message));
+                feeding_done = 1;
+                return;
+            }
+            fed_frames += (u32)pending;
+            pending = 0;
+            continue;
+        }
+
+        if (e->kind == KIND_WAV)
+        {
+            int frame_bytes = channels * bits / 8;
+            int frames = (data_end - at) / frame_bytes;
+            if (frames <= 0)
+            {
+                feeding_done = 1;
+                break;
+            }
+            if (frames > 4096)
+                frames = 4096;
+
+            if (bits == 16)
+                for (int i = 0; i < frames * channels; i++)
+                    pcm[i] = (short)rd16(file + at + i * 2);
+            else
+                for (int i = 0; i < frames * channels; i++)
+                    pcm[i] = (short)(((int)file[at + i] - 128) << 8);
+
+            at += frames * frame_bytes;
+            pending = frames;
+        }
+        else
+        {
+            int fb, r, ch;
+            int n = mp3_frame(file + at, data_end - at, pcm, &fb, &r, &ch);
+            if (!fb)
+            {
+                feeding_done = 1;
+                break;
+            }
+            at += fb;
+            if (n)
+            {
+                rate = r;
+                channels = ch;
+                pending = n;
+            }
+        }
+    }
+}
+
+static u32 position(void)
+{
+    struct entry *e = &list[current];
+
+    if (!playing)
+        return paused_at;
+
+    u32 p;
+
+    if (e->kind == KIND_TUNE)
+        p = ticks() - started;
+    else
+    {
+        u32 queued = frames_to_ticks((u32)audio_left(), 44100);
+        u32 fed = frames_to_ticks(fed_frames, (u32)rate);
+        p = base_ticks + (fed > queued ? fed - queued : 0);
+    }
+
+    return e->length && p > e->length ? e->length : p;
+}
+
+static void stop_sound(void)
+{
+    sound_stop(0);
+    sound_stop(1);
+    audio_stop();
+}
+
+static void play_from(u32 offset)
+{
+    struct entry *e = &list[current];
+
+    stop_sound();
+    message[0] = 0;
+
+    if (e->kind == KIND_TUNE)
+    {
+        u32 t;
+        int nm = parse(tracks[e->tune].melody, melody, MAX_NOTES, &t);
+        int nb = parse(tracks[e->tune].bass, bass, MAX_NOTES, &t);
+        int sm = skip(melody, nm, offset);
+        int sb = skip(bass, nb, offset);
+
+        sound_play(0, melody + sm, nm - sm);
+        sound_play(1, bass + sb, nb - sb);
+
+        started = ticks() - offset;
+        playing = 1;
+        set_timer(10);
+        return;
+    }
+
+    if (!load(e))
+    {
+        playing = 0;
+        set_timer(0);
+        return;
+    }
+
+    /* Where to start in the file. */
+    if (e->kind == KIND_WAV)
+    {
+        int frame_bytes = channels * bits / 8;
+        int overflow;
+        u32 frame = (u32)mul_div_u64(offset, (u64)rate, 100, &overflow);
+        at = data_start + (int)frame * frame_bytes;
+        if (at > data_end)
+            at = data_end;
+    }
+    else
+    {
+        int overflow;
+        at = data_start + (e->length ? (int)mul_div_u64((u64)(data_end - data_start), offset, e->length, &overflow) : 0);
+        mp3_reset();
+    }
+
+    base_ticks = offset;
+    fed_frames = 0;
+    feeding_done = 0;
+    pending = 0;
+    playing = 1;
+    feed();
+    set_timer(5);
+}
+
+static void pause(void)
+{
+    paused_at = position();
+    playing = 0;
+    stop_sound();
+    set_timer(0);
+}
+
+static void select_entry(int i, int start)
+{
+    if (!count)
+        return;
+
+    stop_sound();
+    current = (i + count) % count;
+    paused_at = 0;
+    playing = 0;
+    message[0] = 0;
+
+    /* Keep it in view. */
+    int rows = (HEIGHT - LIST_Y - 10) / ROW_H;
+    if (current < scroll)
+        scroll = current;
+    if (current >= scroll + rows)
+        scroll = current - rows + 1;
+
+    if (start)
+        play_from(0);
+    else
+        set_timer(0);
+
+    /* A file's length (and its tags) are known once it's been read. */
+    if (!start && list[current].kind != KIND_TUNE)
+        load(&list[current]);
+}
+
+
+/* ---------- drawing ---------- */
+
+static int hover(int x, int y, int w, int h)
+{
+    return inside(mouse_x, mouse_y, x, y, w, h);
+}
+
+static void draw_cover(int x, int y, int size, const struct entry *e)
 {
     /* A gradient tile in the track's colours with a big note on it. */
     for (int row = 0; row < size; row += 4)
-        fill(x, y + row, size, 4, mix(t->color_top, t->color_bottom, row * 255 / size), 255);
+        fill(x, y + row, size, 4, mix(e->color_top, e->color_bottom, row * 255 / size), 255);
 
     int s = size / 10;
     circle(x + size * 36 / 100, y + size * 68 / 100, s + 4, 0xFFFFFF, 235);
@@ -307,12 +802,39 @@ static void draw_cover(int x, int y, int size, const struct track *t)
     fill(x + size * 66 / 100 + s - 1, y + size * 20 / 100, s / 2 + 2, size * 42 / 100, 0xFFFFFF, 235);
     line(x + size * 36 / 100 + s, y + size * 27 / 100, x + size * 66 / 100 + s + s / 2,
          y + size * 21 / 100, s - 2, 0xFFFFFF, 235);
+
+    if (e->kind != KIND_TUNE)
+    {
+        const char *tag = e->kind == KIND_MP3 ? "MP3" : "WAV";
+        int tw = text_width(tag, FONT_SMALL) + 14;
+        round_rect(x + size - tw - 10, y + 10, tw, 22, 11, 0x000000, 90);
+        text(x + size - tw - 3, y + 13, tag, 0xFFFFFF, FONT_SMALL);
+    }
+}
+
+/* Text shortened with "..." to fit. */
+static void fit_text(int x, int y, const char *s, int max_w, u32 rgb, int font, int centered)
+{
+    char buf[64];
+    str_copy(buf, s, sizeof(buf));
+    while (str_len(buf) > 3 && text_width(buf, font) > max_w)
+    {
+        int n = str_len(buf);
+        buf[n - 4] = '.';
+        buf[n - 3] = '.';
+        buf[n - 2] = '.';
+        buf[n - 1] = 0;
+    }
+    if (centered)
+        text_centered(x, y, buf, rgb, font);
+    else
+        text(x, y, buf, rgb, font);
 }
 
 static void draw(void)
 {
     char buf[16], buf2[16];
-    const struct track *t = &tracks[current];
+    const struct entry *t = &list[current];
 
     fill(0, 0, WIDTH, HEIGHT, theme.window, 255);
 
@@ -325,13 +847,15 @@ static void draw(void)
     round_rect(cx, cy + 6, cover, cover, 18, 0x000000, 50);
     draw_cover(cx, cy, cover, t);
 
-    text_centered(LEFT_W / 2, cy + cover + 18, t->title, theme.text, FONT_TITLE);
-    text_centered(LEFT_W / 2, cy + cover + 22 + font_height(FONT_TITLE), t->artist, theme.text_dim, FONT_UI);
+    fit_text(LEFT_W / 2, cy + cover + 18, t->title, LEFT_W - 30, theme.text, FONT_TITLE, 1);
+    fit_text(LEFT_W / 2, cy + cover + 22 + font_height(FONT_TITLE), t->artist, LEFT_W - 30,
+             theme.text_dim, FONT_UI, 1);
 
     /* Progress. */
     int px = 34, pw = LEFT_W - 68, py = cy + cover + 86;
-    u32 pos = position(), len = lengths[current];
-    int done = len ? (int)(pos * (u32)pw / len) : 0;
+    u32 pos = position(), len = t->length;
+    int ov;
+    int done = len ? (int)mul_div_u64(pos > len ? len : pos, (u64)pw, len, &ov) : 0;
 
     round_rect(px, py, pw, 6, 3, theme.divider, 255);
     if (done > 0)
@@ -339,7 +863,10 @@ static void draw(void)
     circle(px + done, py + 3, 7, theme.text, 255);
 
     format_time(buf, pos);
-    format_time(buf2, len);
+    if (len)
+        format_time(buf2, len);
+    else
+        str_copy(buf2, "--:--", sizeof(buf2));
     text(px, py + 14, buf, theme.text_dim, FONT_SMALL);
     text_right(px + pw, py + 14, buf2, theme.text_dim, FONT_SMALL);
 
@@ -371,18 +898,25 @@ static void draw(void)
     triangle(mid + 76, by, 12, 18, 1, ink);
     fill(mid + 88, by - 9, 3, 19, ink, 255);
 
+    if (message[0])
+        fit_text(LEFT_W / 2, by + 42, message, LEFT_W - 20, 0xFF6A7A, FONT_SMALL, 1);
+
     /* Library (right). */
     int lx = LEFT_W + 28;
 
     text(lx, 24, "Library", theme.text, FONT_TITLE);
-    str_number(buf, TRACKS);
-    str_append(buf, " songs", sizeof(buf));
+    str_number(buf, count);
+    str_append(buf, count == 1 ? " song" : " songs", sizeof(buf));
     text_right(WIDTH - 28, 32, buf, theme.text_dim, FONT_UI);
 
-    for (int i = 0; i < TRACKS; i++)
+    int rows = (HEIGHT - LIST_Y - 10) / ROW_H;
+
+    for (int r = 0; r < rows && scroll + r < count; r++)
     {
-        int y = 74 + i * ROW_H;
+        int i = scroll + r;
+        int y = LIST_Y + r * ROW_H;
         int on = i == current;
+        const struct entry *e = &list[i];
 
         if (on)
             round_rect(lx - 10, y, WIDTH - lx - 18, ROW_H - 6, 10, theme.accent, theme.light ? 40 : 70);
@@ -390,8 +924,8 @@ static void draw(void)
             round_rect(lx - 10, y, WIDTH - lx - 18, ROW_H - 6, 10, theme.hover, 40);
 
         /* Small cover. */
-        fill(lx, y + 7, 32, 32, tracks[i].color_top, 255);
-        fill(lx, y + 23, 32, 16, tracks[i].color_bottom, 140);
+        fill(lx, y + 7, 32, 32, e->color_top, 255);
+        fill(lx, y + 23, 32, 16, e->color_bottom, 140);
 
         if (on && playing)
         {
@@ -403,13 +937,32 @@ static void draw(void)
                 fill(lx + 7 + b * 7, y + 35 - h, 4, h, 0xFFFFFF, 255);
             }
         }
+        else if (e->kind != KIND_TUNE)
+            text_centered(lx + 16, y + 15, e->kind == KIND_MP3 ? "mp3" : "wav", 0xFFFFFF, FONT_SMALL);
 
-        text(lx + 46, y + 6, tracks[i].title, on ? theme.accent : theme.text, FONT_UI_BOLD);
-        text(lx + 46, y + 7 + font_height(FONT_UI_BOLD), tracks[i].artist, theme.text_dim, FONT_SMALL);
+        fit_text(lx + 46, y + 6, e->title, WIDTH - lx - 130, on ? theme.accent : theme.text, FONT_UI_BOLD, 0);
+        fit_text(lx + 46, y + 7 + font_height(FONT_UI_BOLD), e->artist, WIDTH - lx - 130,
+                 theme.text_dim, FONT_SMALL, 0);
 
-        format_time(buf, lengths[i]);
-        text_right(WIDTH - 40, y + 15, buf, theme.text_dim, FONT_UI);
+        if (e->length)
+        {
+            format_time(buf, e->length);
+            text_right(WIDTH - 40, y + 15, buf, theme.text_dim, FONT_UI);
+        }
     }
+
+    /* A scroll bar when there's more than fits. */
+    if (count > rows)
+    {
+        int track_h = rows * ROW_H - 6;
+        int bar_h = track_h * rows / count;
+        int bar_y = LIST_Y + track_h * scroll / count;
+        round_rect(WIDTH - 12, bar_y, 4, bar_h, 2, theme.text_faint, 160);
+    }
+
+    if (!count || list[0].kind == KIND_TUNE)
+        text(lx, HEIGHT - 26, "Add .mp3 or .wav files to Music or Downloads to play them here.",
+             theme.text_faint, FONT_SMALL);
 
     present();
 }
@@ -428,35 +981,42 @@ static void click(int x, int y)
         if (playing)
             pause();
         else
-            play_from(paused_at >= lengths[current] ? 0 : paused_at);
+            play_from(paused_at >= list[current].length && list[current].length ? 0 : paused_at);
     }
     else if (inside(x, y, mid - 98, by - 22, 44, 44))
     {
         /* Back: to the start, or the track before if near the start. */
-        select_track(position() < 300 ? current - 1 : current, playing);
+        int was = playing;
+        if (position() < 300)
+            select_entry(current - 1, was);
+        else if (was)
+            play_from(0);
+        else
+            paused_at = 0;
     }
     else if (inside(x, y, mid + 54, by - 22, 44, 44))
-        select_track(current + 1, playing);
-    else if (inside(x, y, px - 8, py - 10, pw + 16, 26))
+        select_entry(current + 1, playing);
+    else if (inside(x, y, px - 8, py - 10, pw + 16, 26) && list[current].length)
     {
         /* Jump to a point in the song. */
-        int at = x - px;
-        if (at < 0) at = 0;
-        if (at > pw) at = pw;
+        int to = x - px;
+        if (to < 0) to = 0;
+        if (to > pw) to = pw;
 
-        u32 offset = lengths[current] * (u32)at / (u32)pw;
+        int ov;
+        u32 offset = (u32)mul_div_u64(list[current].length, (u64)to, (u64)pw, &ov);
 
         if (playing)
             play_from(offset);
         else
             paused_at = offset;
     }
-    else if (x > LEFT_W)
+    else if (x > LEFT_W && y >= LIST_Y)
     {
-        int i = (y - 74) / ROW_H;
+        int i = scroll + (y - LIST_Y) / ROW_H;
 
-        if (y >= 74 && i >= 0 && i < TRACKS)
-            select_track(i, 1);
+        if (i >= 0 && i < count)
+            select_entry(i, 1);
     }
 }
 
@@ -464,14 +1024,42 @@ int main(void)
 {
     window(WIDTH, HEIGHT, "Music");
     get_theme(&theme);
+    pcm = mem_alloc(4096 * 2 * sizeof(short));
 
-    for (int i = 0; i < TRACKS; i++)
+    build_list();
+
+    /* Opened with a song (from Files or the Terminal): play it. */
+    char arg[160];
+    if (get_arg(arg, sizeof(arg)) > 0)
     {
-        u32 a, b;
-        parse(tracks[i].melody, melody, MAX_NOTES, &a);
-        parse(tracks[i].bass, bass, MAX_NOTES, &b);
-        lengths[i] = a > b ? a : b;
+        int slash = 0;
+        for (int i = 0; arg[i]; i++)
+            if (arg[i] == '/')
+                slash = i;
+
+        char folder[160];
+        str_copy(folder, arg, slash + 1);
+        int before = count;
+        add_file(slash ? folder : "", arg + slash + 1);
+
+        for (int i = 0; i < count; i++)
+            if (str_eq(list[i].path, arg))
+            {
+                /* Newly added files go to the end: bring it to the top. */
+                if (i == before && i > 0)
+                {
+                    struct entry t = list[i];
+                    for (int k = i; k > 0; k--)
+                        list[k] = list[k - 1];
+                    list[0] = t;
+                    i = 0;
+                }
+                select_entry(i, 1);
+                break;
+            }
     }
+    else if (count && list[0].kind != KIND_TUNE)
+        load(&list[0]);
 
     draw();
 
@@ -489,9 +1077,28 @@ int main(void)
             break;
 
         case EVENT_APP_TIMER:
-            if (playing && position() >= lengths[current])
-                select_track(current + 1, 1);     /* next song */
-            draw();
+            if (playing && list[current].kind != KIND_TUNE)
+            {
+                feed();
+                if (feeding_done && !pending && audio_left() == 0)
+                {
+                    select_entry(current + 1, 1);   /* next song */
+                    draw();
+                    break;
+                }
+            }
+            else if (playing && position() >= list[current].length)
+                select_entry(current + 1, 1);       /* next song */
+
+            /* The screen doesn't need redrawing more than a few times a second. */
+            {
+                static u32 last_draw = 0;
+                if (ticks() - last_draw >= 20)
+                {
+                    last_draw = ticks();
+                    draw();
+                }
+            }
             break;
 
         case EVENT_APP_MOUSE_MOVE:
@@ -499,6 +1106,16 @@ int main(void)
             mouse_y = e.y;
             draw();
             break;
+
+        case EVENT_APP_WHEEL:
+        {
+            int rows = (HEIGHT - LIST_Y - 10) / ROW_H;
+            scroll -= e.wheel;
+            if (scroll > count - rows) scroll = count - rows;
+            if (scroll < 0) scroll = 0;
+            draw();
+            break;
+        }
 
         case EVENT_APP_MOUSE_DOWN:
             click(e.x, e.y);
@@ -509,13 +1126,13 @@ int main(void)
             if (e.key == ' ')
                 click(LEFT_W / 2, 28 + 220 + 86 + 62);
             else if (e.key == KEY_RIGHT)
-                select_track(current + 1, playing);
+                select_entry(current + 1, playing);
             else if (e.key == KEY_LEFT)
-                select_track(current - 1, playing);
+                select_entry(current - 1, playing);
             else if (e.key == KEY_DOWN || e.key == KEY_UP)
-                select_track(current + (e.key == KEY_DOWN ? 1 : -1), 0);
+                select_entry(current + (e.key == KEY_DOWN ? 1 : -1), 0);
             else if (e.key == '\n')
-                select_track(current, 1);
+                select_entry(current, 1);
             else
                 break;
             draw();

@@ -272,6 +272,7 @@ const char *app_for_file(const char *name)
         { ".png", "Photos" }, { ".jpg", "Photos" }, { ".jpeg", "Photos" }, { ".bmp", "Photos" },
         { ".gif", "Photos" },
         { ".txt", "Notes" }, { ".md", "Notes" },
+        { ".mp3", "Music" }, { ".wav", "Music" },
     };
     int n = str_len(name);
 

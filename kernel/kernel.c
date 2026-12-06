@@ -89,6 +89,7 @@ void kernel_main(void)
     theme_apply();          /* colours from the Appearance settings */
     boot_step("Finding apps...");
     apps_init();            /* find the apps on the disk */
+    fpu_init();             /* floating point for apps that use it */
     boot_step("Starting sound...");
     sound_init();           /* Sound Blaster 16 or the PC speaker */
     boot_step("Starting the network...");

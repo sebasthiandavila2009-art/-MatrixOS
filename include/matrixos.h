@@ -196,6 +196,8 @@ int app_count(void);
 const char *app_name(int index);
 int app_icon(int index);
 void apps_init(void);                       /* finds the apps on disk */
+void fpu_init(void);                        /* the x87 maths unit, for apps */
+void proc_fpu_trap(void);
 int proc_launch(int app_index);             /* -> pid, or -1 */
 int proc_launch_arg(int app_index, const char *arg);
 int app_find(const char *name);             /* installed app by name, -1 if none */

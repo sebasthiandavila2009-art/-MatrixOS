@@ -56,8 +56,16 @@ $(BUILD)/apps/%.o: apps/%.c apps/matrix.h include/matrix_abi.h
 	$(CC) $(CFLAGS) -c $< -o $@
 
 # The app library: every app links it, and only takes the parts it uses.
-LIB_SOURCES = matrix textedit image
+LIB_SOURCES = matrix textedit image mp3
 LIB_OBJECTS = $(patsubst %,$(BUILD)/lib/%.o,$(LIB_SOURCES))
+
+# The MP3 decoder (minimp3) uses floating point: built with the x87 maths
+# unit on (the kernel switches its registers between apps).
+APP_FPU_CFLAGS = $(filter-out -mno-80387,$(CFLAGS)) -w
+
+$(BUILD)/lib/mp3.o: apps/lib/mp3.c apps/lib/mp3.h apps/lib/minimp3/minimp3.h
+	@mkdir -p $(dir $@)
+	$(CC) $(APP_FPU_CFLAGS) -Iapps/lib/minimp3 -c $< -o $@
 
 $(BUILD)/lib/%.o: apps/lib/%.c apps/matrix.h include/matrix_abi.h
 	@mkdir -p $(dir $@)
