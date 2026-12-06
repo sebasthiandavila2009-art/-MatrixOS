@@ -109,10 +109,12 @@ $(BUILD)/boot.bin: boot/boot.asm $(BUILD)/kernel.bin
 # The image is a 16MB hard disk:
 #   sector 0          boot sector
 #   sectors 1-4       stage 2
-#   sectors 5-1000    kernel
+#   sectors 5-...     kernel (up to ~570KB: it's loaded below 640KB)
 #   sector 1020       user account        sector 1021  settings
 #   sectors 1024+     old MatrixFS 1 (copied into MatrixFS 2 on first boot)
 #   sectors 2048+     wallpaper pack (assets/wallpapers.bin)
+#   sector 13304      your account (until 4.9: sector 1020)
+#   sector 13305      settings (until 4.9: sector 1021)
 #   sectors 13312+    apps, 256 sectors (128KB) each (up to 8)
 #   sectors 15360+    trusted root certificates for https (assets/roots.bin, up to 128KB)
 #   sectors 15616+    system sounds (assets/sounds.bin, up to 384KB)
