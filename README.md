@@ -8,7 +8,7 @@ MatrixOS is being built to provide a modern, independent software platform desig
 
 ## Development Status
 
-**Version:** 1.7 (kernel 4.7)
+**Version:** 1.8 (kernel 4.8)
 **Status:** Early Development — boots to a full-colour 1280x720 desktop
 
 What works today:
@@ -17,14 +17,21 @@ What works today:
 - **Graphics driver:** drives the Bochs/QEMU display adapter (QEMU's standard VGA,
   also VirtualBox) directly, so the resolution can be changed in Settings at any time
   (1024x768 up to 1920x1080); falls back to the VESA mode picked at boot on other
-  cards. Double buffered, and only the pixels that changed are sent to the screen.
-  Anti-aliased fonts, lines and rounded glass panels
-- **Sound driver:** Sound Blaster 16 (8-bit DMA, 22 kHz) with a 4-voice synthesizer,
-  or the PC speaker when there's no sound card. Volume and a startup chime in Settings
+  cards. Double buffered, and only the part of the screen that changed is redrawn: the
+  desktop is kept as its own layer, windows go on top, and moving the mouse, typing or
+  dragging a window redraws just that area. Anti-aliased fonts, lines, rounded glass
+  panels and a smooth, shadowed mouse pointer that doesn't flicker
+- **Sound driver:** Sound Blaster 16 (16-bit DMA, 22 kHz) mixing a 4-voice synthesizer
+  with recorded system sounds (`assets/sounds/`, built into `assets/sounds.bin` by
+  `tools/make_sounds.py`): logging in and out, opening and closing windows, clicks,
+  errors, locking, screenshots, notifications. PC speaker when there's no sound card.
+  Volume and system sounds on/off in Settings
 - **Boot splash** with the MatrixOS logo, then **account setup** on first boot and a
   **password login** after that (salted, iterated SHA-256 — the password is never stored)
-- **Desktop:** wallpaper, top bar with date/time, sidebar, widgets (welcome, a real
-  calendar, wallpaper), desktop folder icons, and a dock with search
+- **Desktop:** wallpaper, top bar with date/time, sidebar, a dock with search, and
+  widgets you choose with **Edit widgets** (Welcome, Calendar, Wallpaper, Clock, System);
+  hover a widget to remove it. Click your name in the top bar to **lock** the screen;
+  **Print Screen** saves a screenshot to Pictures as a PNG
 - **Apps as separate programs:** apps are stored on the disk, run in the CPU's user
   mode (ring 3) with their own memory (paging), and talk to MatrixOS through system
   calls (`int 0x30`). If an app crashes or hangs, only that app is closed

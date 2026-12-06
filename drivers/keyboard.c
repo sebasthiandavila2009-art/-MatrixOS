@@ -101,6 +101,7 @@ char keyboard_get_char(void)
             case 0x49: return KEY_PAGE_UP;
             case 0x51: return KEY_PAGE_DOWN;
             case 0x53: return KEY_DELETE;
+            case 0x37: return KEY_PRINT_SCREEN;     /* (comes as E0 2A E0 37) */
             }
             continue;
         }

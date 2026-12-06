@@ -143,6 +143,9 @@ static inline void picture(const u32 *pixels, int sw, int sh, int x, int y, int 
 static inline int net_security(int id, char *reason, int size)
 { return syscall5(SYS_NET_SECURITY, id, (u32)reason, size, 0, 0); }
 
+/* A system sound: "notification", "error", "button_click", "app_open" ... */
+static inline int system_sound(const char *name) { return syscall5(SYS_SYSTEM_SOUND, (u32)name, 0, 0, 0, 0); }
+
 /* Send a form (POST): data is name=value&name2=value2 */
 static inline int net_post(const char *url, const char *data) { return syscall5(SYS_NET_FETCH, (u32)url, (u32)data, 0, 0, 0); }
 static inline int net_result(int id, struct app_fetch_info *info, char *buf, int size)

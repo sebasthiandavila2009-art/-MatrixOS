@@ -271,6 +271,13 @@ static void add_word(const char *w, int n, struct style *s)
     int font = font_for(s);
     char word[128];
 
+    /* Very long: a piece at a time. */
+    if (n > 127 && !s->pre)
+    {
+        add_word(w, 100, s);
+        add_word(w + 100, n - 100, s);
+        return;
+    }
     if (n > 127)
         n = 127;
     for (int i = 0; i < n; i++)
@@ -278,6 +285,36 @@ static void add_word(const char *w, int n, struct style *s)
     word[n] = 0;
 
     int width = text_width(word, font);
+
+    /* Longer than a whole line (a long link, say): split it where it fills the line. */
+    if (width > right_edge - left_edge() && n > 1 && !s->pre)
+    {
+        int room = right_edge - (cursor_x > line_start ? cursor_x + text_width(" ", font) : cursor_x);
+        if (room < 40)
+        {
+            new_line();
+            room = right_edge - cursor_x;
+        }
+        /* The most characters that fit (binary search). */
+        int lo = 1, hi = n - 1;
+        while (lo < hi)
+        {
+            int mid = (lo + hi + 1) / 2;
+            char c = word[mid];
+            word[mid] = 0;
+            int fits = text_width(word, font) <= room;
+            word[mid] = c;
+            if (fits)
+                lo = mid;
+            else
+                hi = mid - 1;
+        }
+        int cut = lo;
+        add_word(w, cut, s);
+        add_word(w + cut, n - cut, s);
+        return;
+    }
+
     int space = pending_space ? text_width(" ", font) : 0;
     int h = font_height(font) + (s->heading == 1 ? 8 : s->heading ? 6 : 4);
 
@@ -2394,7 +2431,9 @@ static void click(int x, int y)
                 folder_create("/Downloads");
                 str_copy(where, "/Downloads/", sizeof(where));
                 str_append(where, download_name, sizeof(where));
-                build_file_page(file_write(where, download, download_length) == 0 ? 1 : -1);
+                int saved = file_write(where, download, download_length) == 0;
+                system_sound(saved ? "notification" : "error");
+                build_file_page(saved ? 1 : -1);
                 relayout();
                 return;
             }

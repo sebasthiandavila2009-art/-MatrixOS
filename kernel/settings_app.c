@@ -542,8 +542,8 @@ static void draw_sound(struct area *a)
     int y = a->y + 150;
 
     gfx_fill(a->x, y, a->w, 1, theme.divider);
-    gfx_text(&font_ui_bold, a->x, y + 16, "Startup sound", TEXT);
-    gfx_text(&font_small, a->x, y + 38, "Play a chime when you log in", TEXT_DIM);
+    gfx_text(&font_ui_bold, a->x, y + 16, "System sounds", TEXT);
+    gfx_text(&font_small, a->x, y + 38, "Logging in, windows, clicks, alerts and screenshots", TEXT_DIM);
     ui_toggle(a->x + a->w - 44, y + 20, settings_get(SET_SOUNDS));
 
     gfx_fill(a->x, y + 70, a->w, 1, theme.divider);
@@ -567,12 +567,16 @@ static void sound_event(struct area *a)
     {
         int v = ((mouse_x - vx) * 10 + vw / 2) / vw;
         settings_set(SET_VOLUME, v < 0 ? 0 : v > 10 ? 10 : v);
-        sound_chime(SOUND_TEST);
+        if (!sound_effect("notification"))
+            sound_chime(SOUND_TEST);
     }
     else if (mouse_in(a->x, a->y + 150, a->w, 64))
         settings_set(SET_SOUNDS, !settings_get(SET_SOUNDS));
     else if (mouse_in(a->x, a->y + 296, 170, 38))
-        sound_chime(SOUND_TEST);
+    {
+        if (!sound_effect("notification"))
+            sound_chime(SOUND_TEST);
+    }
 }
 
 
@@ -603,7 +607,7 @@ static void draw_about(struct area *a)
 
     gfx_image(left, a->y, &logo_medium);
     gfx_text_spaced(&font_brand, left + logo_medium.w + 18, a->y + 6, "MATRIX OS", TEXT, 5);
-    gfx_text(&font_small, left + logo_medium.w + 18, a->y + 32, "Version 4.7 - MatrixBook", TEXT_DIM);
+    gfx_text(&font_small, left + logo_medium.w + 18, a->y + 32, "Version 4.8 - MatrixBook", TEXT_DIM);
 
     int y = a->y + 72;
 
@@ -972,6 +976,15 @@ static int item_icon(int item)
         return icon_for_app(item - 100);
 
     return item == APP_FILES ? ICON_FILES : item == APP_TERMINAL ? ICON_TERMINAL : ICON_SETTINGS;
+}
+
+/* Tall enough for every app (rows of HUB_COLS) and the note under them. */
+int hub_height(void)
+{
+    int items[16];
+    int rows = (hub_items(items, 16) + HUB_COLS - 1) / HUB_COLS;
+
+    return TITLE_BAR + 70 + rows * HUB_CELL_H + 44;
 }
 
 void hub_draw(struct window *w)

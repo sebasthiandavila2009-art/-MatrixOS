@@ -1,5 +1,5 @@
 // MatrixOS Kernel
-// Version 4.7 - Notes, web forms, pictures (PNG/JPEG/GIF/BMP), certificate checking
+// Version 4.8 - faster graphics (redraws only what changed), widgets, system sounds, lock screen, screenshots
 //
 // kernel_main() sets up the hardware and services in order, then runs
 // the boot splash, the login screen and the desktop. The pieces live in:

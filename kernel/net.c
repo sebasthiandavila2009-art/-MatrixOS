@@ -1266,7 +1266,7 @@ static void fetch_connect(void)
 
     const char *parts[] = {
         post ? "POST " : "GET ", fetch.path, " HTTP/1.1\r\nHost: ", fetch.host,
-        "\r\nUser-Agent: Lynx/2.9.0 MatrixOS/1.7\r\nAccept: text/html, text/plain, */*\r\n"
+        "\r\nUser-Agent: Lynx/2.9.0 MatrixOS/1.8\r\nAccept: text/html, text/plain, */*\r\n"
         "Accept-Language: en\r\nAccept-Encoding: identity\r\nConnection: close\r\n",
         post ? "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: " : "",
         post ? length : "", post ? "\r\n" : "",

@@ -124,6 +124,8 @@ extern const char *const weekday_short[7];
 
 void boot_splash(void);
 void login(void);
+void login_lock(void);
+int hub_height(void);                       /* the Matrix Hub window's height for all apps */                      /* the password screen, to unlock */
 
 /* ---------- desktop (desktop.c) ---------- */
 
