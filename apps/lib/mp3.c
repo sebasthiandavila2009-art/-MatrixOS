@@ -10,45 +10,6 @@
 #include "minimp3/minimp3.h"
 #include "mp3.h"
 
-void *memcpy(void *dst, const void *src, size_t n)
-{
-    unsigned char *d = dst;
-    const unsigned char *s = src;
-    while (n--)
-        *d++ = *s++;
-    return dst;
-}
-
-void *memmove(void *dst, const void *src, size_t n)
-{
-    unsigned char *d = dst;
-    const unsigned char *s = src;
-    if (d < s)
-        while (n--)
-            *d++ = *s++;
-    else
-        while (n--)
-            d[n] = s[n];
-    return dst;
-}
-
-void *memset(void *dst, int value, size_t n)
-{
-    unsigned char *d = dst;
-    while (n--)
-        *d++ = (unsigned char)value;
-    return dst;
-}
-
-int memcmp(const void *a, const void *b, size_t n)
-{
-    const unsigned char *x = a, *y = b;
-    for (; n; n--, x++, y++)
-        if (*x != *y)
-            return *x - *y;
-    return 0;
-}
-
 static mp3dec_t decoder;
 
 void mp3_reset(void)

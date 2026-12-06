@@ -553,6 +553,11 @@ void window_open(int app)
         if (w->y + w->h > screen_height - 10) w->y = screen_height - 10 - w->h;
         if (w->y < 10) w->y = 10;
 
+        /* Below the top bar, if it fits there. */
+        if (w->y < 66 && w->h <= screen_height - 66 - 8)
+            w->y = 66;
+        if (w->x < 8) w->x = 8;
+
         w->open = 1;
         w->snap = SNAP_NONE;
         sound_effect("app_open");

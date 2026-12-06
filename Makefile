@@ -51,12 +51,15 @@ $(BUILD)/apps/start.o: apps/start.asm
 	@mkdir -p $(dir $@)
 	$(ASM) -f elf32 $< -o $@
 
+# Web is the biggest app: built for size, so it fits its 128KB slot.
+$(BUILD)/apps/web.o: CFLAGS := $(filter-out -O2,$(CFLAGS)) -Os
+
 $(BUILD)/apps/%.o: apps/%.c apps/matrix.h include/matrix_abi.h
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 # The app library: every app links it, and only takes the parts it uses.
-LIB_SOURCES = matrix textedit image mp3
+LIB_SOURCES = matrix textedit image mp3 mem
 LIB_OBJECTS = $(patsubst %,$(BUILD)/lib/%.o,$(LIB_SOURCES))
 
 # The MP3 decoder (minimp3) uses floating point: built with the x87 maths
