@@ -8,7 +8,7 @@ MatrixOS is being built to provide a modern, independent software platform desig
 
 ## Development Status
 
-**Version:** 1.4 (kernel 4.4)
+**Version:** 1.6 (kernel 4.6)
 **Status:** Early Development — boots to a full-colour 1280x720 desktop
 
 What works today:
@@ -32,6 +32,17 @@ What works today:
   that rings), **Photos** (browse pictures, set one as the wallpaper), **Music** (a
   player with 7 tunes, melody + bass) and **Web** (a browser for HTML pages on the disk:
   links, headings, lists, back/forward; no internet yet)
+- **Internet:** a driver for the Intel PRO/1000 (e1000) network card and MatrixOS's own
+  internet stack: Ethernet, ARP, IPv4, ICMP, UDP, DHCP (gets an address by itself), DNS,
+  TCP, HTTP and **TLS 1.3** (HTTPS) with its own cryptography: X25519, ChaCha20-Poly1305,
+  AES-128-GCM, HKDF. The Web app opens `https://` and `http://` sites (Google, Wikipedia,
+  news...) and searches Google when you type words. Pages show as text and links (no
+  pictures, styles or JavaScript yet), and site certificates aren't checked yet.
+  Terminal: `net`, `ping HOST`
+- **Text editing:** a real cursor (arrows, Home/End, Page Up/Down, click to place it),
+  selecting with Shift or by dragging, double-click selects a word, Ctrl+A/C/X/V with a
+  clipboard shared by every app, Ctrl+S saves. Text boxes and the Terminal have a cursor
+  too, and the Terminal remembers commands (Up/Down)
 - **Windows:** drag them by the title bar, minimize them to the dock (yellow button),
   close them (red button)
 - **Built-in apps:** Files (browse, create, rename, delete, edit and save text files),
@@ -48,7 +59,7 @@ What works today:
   files up to 4MB, folders inside folders, and every change saved straight away.
   Disks from older versions are made bigger and their files copied over automatically
 
-Terminal commands: `help`, `ls`, `cd`, `pwd`, `cat`, `touch`, `mkdir`, `rm`,
+Terminal commands: `help`, `net`, `ping HOST`, `ls`, `cd`, `pwd`, `cat`, `touch`, `mkdir`, `rm`,
 `write FILE TEXT`, `mem`, `disk`, `date`, `uptime`, `whoami`, `wallpaper [NAME]`,
 `apps`, `run NAME`, `about`, `clear`, `logout`, `exit`. File commands take paths:
 `cd Documents/Work`, `cd ..`, `cat /System/About MatrixOS.txt`
@@ -87,7 +98,7 @@ You need `nasm`, `clang`, `ld.lld` and `make` (on Windows, use WSL):
 
 ```sh
 make            # builds build/matrixos.img (a 64MB hard-disk image; an older, smaller one is made bigger, keeping your files)
-make run        # boots it in QEMU (qemu-system-i386), with sound
+make run        # boots it in QEMU (qemu-system-i386), with sound and internet
 make run AUDIO=pa   # pick QEMU's audio backend: dsound (Windows, default), coreaudio, pa, alsa
 make reset-disk # wipes your saved files AND your account, then rebuilds
 ```
@@ -98,12 +109,15 @@ deletes the whole `build/` folder, image included.
 To boot without make (in PowerShell keep the quotes):
 
 ```
-qemu-system-i386 -drive "file=build/matrixos.img,format=raw" -rtc base=localtime -m 256 -audiodev dsound,id=snd0 -device sb16,audiodev=snd0 -machine pcspk-audiodev=snd0
+qemu-system-i386 -drive "file=build/matrixos.img,format=raw" -rtc base=localtime -m 256 -audiodev dsound,id=snd0 -device sb16,audiodev=snd0 -machine pcspk-audiodev=snd0 -nic user,model=e1000
 ```
 
 `-rtc base=localtime` makes the clock show your local time instead of UTC. The
 `-audiodev ... -device sb16 ...` part adds the sound card (`dsound` is for Windows;
 use `coreaudio` on a Mac or `pa` on Linux). Without it MatrixOS still runs, silently.
+`-nic user,model=e1000` gives MatrixOS a network card that shares your computer's
+internet connection. (QEMU's simple network doesn't pass pings to the internet, so
+`ping` only answers for `10.0.2.2`; web pages work.)
 
 ### Forgot your password?
 
@@ -131,9 +145,9 @@ Fonts: Inter, DejaVu Sans Mono and Montserrat (free, open licences).
 | `0x8000`   | BIOS memory map (from stage 2)           |
 | `0x8400`   | Graphics mode details (from stage 2)     |
 | `0x10000`  | Stage 2                                  |
-| `0x10800`  | Kernel (`linker.ld`)                     |
+| `0x10800`  | Kernel code and data (`linker.ld`)       |
 | `0x90000`  | Top of kernel stack                      |
-| `0x100000` | Heap (`kmalloc`): back buffer, wallpaper, files, app memory |
+| `0x100000` | Kernel variables (.bss), then the heap (`kmalloc`): back buffer, wallpaper, files, app memory |
 | `0x40000000` | App window: the running app's own 4MB, mapped by paging |
 
 ## Disk layout
@@ -146,7 +160,7 @@ Fonts: Inter, DejaVu Sans Mono and Montserrat (free, open licences).
 | 1020      | User account (name, salt, password hash) |
 | 1021      | Settings (wallpaper, appearance, clock, mouse...) |
 | 1024+     | Old MatrixFS 1 (only read once, to copy files over) |
-| 1600+     | Apps: 32KB slot each (Calculator, Clock, Photos, Music, Web) |
+| 13312+    | Apps: 64KB slot each (Calculator, Clock, Photos, Music, Web) |
 | 2048+     | Wallpaper pack (`assets/wallpapers.bin`) |
 | 16384+    | MatrixFS 2, to the end of the disk: superblock, block bitmap, 2,048 inodes, 4KB blocks |
 
@@ -167,7 +181,12 @@ MatrixOS/
 ├── kernel/proc.c        Running apps, system calls, crash handling
 ├── kernel/memory.c      Memory map, A20, kmalloc/kfree
 ├── kernel/matrixfs.c    MatrixFS 2 filesystem, saved to disk
-├── kernel/pci.c         Finding PCI devices (the graphics card)
+├── kernel/pci.c         Finding PCI devices (graphics and network cards)
+├── kernel/net.c         Internet stack: ARP, IP, ICMP, UDP, DHCP, DNS, TCP, HTTP
+├── kernel/tls.c         TLS 1.3 client (HTTPS)
+├── kernel/crypto.c      X25519, ChaCha20-Poly1305, AES-128-GCM, HMAC, HKDF
+├── kernel/editor.c      Multi-line text editor (cursor, selection, clipboard)
+├── drivers/e1000.c      Intel PRO/1000 network card
 ├── kernel/webpages.c    The Web app's built-in pages (/System/Web)
 ├── drivers/sound.c      Sound Blaster 16 + PC speaker
 ├── kernel/account.c, sha256.c, settings.c, theme.c, wallpaper.c

@@ -26,8 +26,8 @@ C_SOURCES = kernel/kernel.c kernel/matrixfs.c kernel/lib.c \
             kernel/cpu.c kernel/proc.c kernel/appicons.c \
             kernel/wallpaper.c kernel/ui.c kernel/login.c kernel/desktop.c \
             kernel/files.c kernel/terminal.c kernel/settings_app.c \
-            kernel/fonts.c kernel/icons.c kernel/pci.c kernel/webpages.c \
-            drivers/keyboard.c drivers/mouse.c drivers/graphics.c drivers/ata.c drivers/sound.c
+            kernel/fonts.c kernel/icons.c kernel/pci.c kernel/webpages.c kernel/editor.c kernel/net.c kernel/crypto.c kernel/tls.c \
+            drivers/keyboard.c drivers/mouse.c drivers/graphics.c drivers/ata.c drivers/sound.c drivers/e1000.c
 C_OBJECTS = $(patsubst %.c,$(BUILD)/%.o,$(C_SOURCES))
 
 # entry.o must be first: stage 2 jumps to the kernel's first byte.
@@ -42,9 +42,9 @@ STAGE2_SECTORS = 4
 
 # ---------- apps ----------
 # Each app is a separate program, linked to run at 0x40000000 and written
-# to its own 32KB slot on the disk (sector 1600 + slot * 64).
+# to its own 64KB slot on the disk (sector 13312 + slot * 128).
 APPS = calculator clock photos music web
-APP_SLOT_SECTOR = 1600
+APP_SLOT_SECTOR = 13312
 APP_BINS = $(patsubst %,$(BUILD)/apps/%.app,$(APPS))
 
 $(BUILD)/apps/start.o: apps/start.asm
@@ -100,7 +100,7 @@ $(BUILD)/boot.bin: boot/boot.asm $(BUILD)/kernel.bin
 #   sectors 5-1000    kernel
 #   sector 1020       user account        sector 1021  settings
 #   sectors 1024+     old MatrixFS 1 (copied into MatrixFS 2 on first boot)
-#   sectors 1600+     apps, 64 sectors (32KB) each
+#   sectors 13312+    apps, 128 sectors (64KB) each (up to 8)
 #   sectors 2048+     wallpaper pack (assets/wallpapers.bin)
 #   sectors 16384+    MatrixFS 2 (your saved files) - to the end of the disk
 #
@@ -122,8 +122,8 @@ $(IMAGE): $(BUILD)/boot.bin $(BUILD)/stage2.bin $(BUILD)/kernel.bin assets/wallp
 	dd if=$(BUILD)/kernel.bin of=$(IMAGE) bs=512 seek=$$(( 1 + $(STAGE2_SECTORS) )) conv=notrunc status=none
 	dd if=assets/wallpapers.bin of=$(IMAGE) bs=512 seek=2048 conv=notrunc status=none
 	@slot=0; for app in $(APP_BINS); do \
-		dd if=/dev/zero of=$(IMAGE) bs=512 seek=$$(( $(APP_SLOT_SECTOR) + slot * 64 )) count=64 conv=notrunc status=none; \
-		dd if=$$app of=$(IMAGE) bs=512 seek=$$(( $(APP_SLOT_SECTOR) + slot * 64 )) conv=notrunc status=none; \
+		dd if=/dev/zero of=$(IMAGE) bs=512 seek=$$(( $(APP_SLOT_SECTOR) + slot * 128 )) count=128 conv=notrunc status=none; \
+		dd if=$$app of=$(IMAGE) bs=512 seek=$$(( $(APP_SLOT_SECTOR) + slot * 128 )) conv=notrunc status=none; \
 		slot=$$((slot + 1)); \
 	done
 	@echo "Built $(IMAGE)"
@@ -134,7 +134,8 @@ AUDIO ?= dsound
 
 run: $(IMAGE)
 	$(QEMU) -drive file=$(IMAGE),format=raw -rtc base=localtime -m 256 \
-		-audiodev $(AUDIO),id=snd0 -device sb16,audiodev=snd0 -machine pcspk-audiodev=snd0
+		-audiodev $(AUDIO),id=snd0 -device sb16,audiodev=snd0 -machine pcspk-audiodev=snd0 \
+		-nic user,model=e1000
 
 reset-disk:
 	rm -f $(IMAGE)

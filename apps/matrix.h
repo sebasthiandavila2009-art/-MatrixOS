@@ -105,6 +105,17 @@ static inline int file_write(const char *path, const void *data, int size) { ret
 static inline int file_info(const char *path) { return syscall5(SYS_FILE_INFO, (u32)path, 0, 0, 0, 0); }
 static inline int file_list(const char *folder, int n, char name[64]) { return syscall5(SYS_FILE_LIST, (u32)folder, n, (u32)name, 0, 0); }
 
+/* The internet (http:// pages). A fetch runs in the background; the app
+   gets EVENT_APP_NET (key = id) when it's finished. */
+static inline int net_fetch(const char *url) { return syscall5(SYS_NET_FETCH, (u32)url, 0, 0, 0, 0); }
+static inline int net_result(int id, struct app_fetch_info *info, char *buf, int size)
+{ return syscall5(SYS_NET_RESULT, id, (u32)info, (u32)buf, size, 0); }
+static inline void net_info(struct app_net_info *info) { syscall5(SYS_NET_INFO, (u32)info, 0, 0, 0, 0); }
+
+/* The clipboard, shared with every app. */
+static inline void clipboard_set(const char *text, int length) { syscall5(SYS_CLIPBOARD_SET, (u32)text, length, 0, 0, 0); }
+static inline int clipboard_get(char *buf, int size) { return syscall5(SYS_CLIPBOARD_GET, (u32)buf, size, 0, 0, 0); }
+
 /* ---------- helpers (matrix.c) ---------- */
 
 void text_centered(int cx, int y, const char *s, u32 rgb, int font);

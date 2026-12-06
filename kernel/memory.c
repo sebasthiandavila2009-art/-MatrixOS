@@ -16,7 +16,8 @@
 #define E820_MAX       32
 #define E820_USABLE    1
 
-#define HEAP_START     0x100000          /* 1MB: above the BIOS / VGA area */
+extern char __bss_end[];
+#define HEAP_START     ((((unsigned int)__bss_end) + 0xFFFF) & ~0xFFFFu)   /* after the kernel's variables (at 1MB) */
 #define HEAP_MAX_END   0x40000000u       /* below the app window (APP_BASE) */
 #define FALLBACK_END   0x400000          /* 4MB if the BIOS gave no map */
 #define LOW_HEAP_START 0x30000           /* used only if A20 can't be enabled */

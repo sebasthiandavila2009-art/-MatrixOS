@@ -1,5 +1,5 @@
 // MatrixOS Kernel
-// Version 4.4 - Sound, resolutions, more apps (Clock, Photos, Music, Web)
+// Version 4.6 - HTTPS (TLS 1.3), internet, real text editing
 //
 // kernel_main() sets up the hardware and services in order, then runs
 // the boot splash, the login screen and the desktop. The pieces live in:
@@ -44,6 +44,19 @@ void kernel_panic(const char *message, unsigned int code)
         __asm__ volatile ("cli; hlt");
 }
 
+/*
+ * A line at the bottom of the screen saying what's starting. If
+ * something ever hangs while MatrixOS starts, this shows which part.
+ */
+static void boot_step(const char *what)
+{
+    int y = screen_height - 40;
+
+    gfx_fill(0, y - 4, screen_width, 30, BLACK);
+    gfx_text_centered(&font_small, screen_width / 2, y, what, 0x6C7486, 0);
+    graphics_present();
+}
+
 void kernel_main(void)
 {
     /*
@@ -64,16 +77,24 @@ void kernel_main(void)
     if (!graphics_init())
         kernel_panic("NO USABLE GRAPHICS MODE", 0);
 
+    boot_step("Starting the disk...");
     ata_init();
+    boot_step("Loading your files...");
     matrixfs_init();        /* loads saved files from disk */
     account_load();
     settings_load();
     graphics_apply_saved_mode();    /* the resolution picked in Settings */
+    boot_step("Loading the wallpaper...");
     wallpaper_init();       /* loads the wallpaper you picked */
     theme_apply();          /* colours from the Appearance settings */
+    boot_step("Finding apps...");
     apps_init();            /* find the apps on the disk */
+    boot_step("Starting sound...");
     sound_init();           /* Sound Blaster 16 or the PC speaker */
+    boot_step("Starting the network...");
+    net_init();             /* network card; gets an address by itself */
     webpages_install();     /* the pages the Web app opens with */
+    boot_step("Starting MatrixOS...");
 
     __asm__ volatile ("sti");
 

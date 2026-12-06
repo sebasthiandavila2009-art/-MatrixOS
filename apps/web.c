@@ -1,14 +1,19 @@
 /*
  * MatrixOS Web
  *
- * A small web browser. It reads HTML pages from the disk (MatrixOS has
- * no network driver yet), lays them out and lets you follow links.
+ * A small web browser. It opens pages from the internet (http:// and
+ * https:// - the kernel fetches them in the background, encrypting with
+ * TLS 1.3) and from the disk, lays them out and lets you follow links.
+ * Typing words searches Google. Sites MatrixOS can't open directly can be
+ * opened in a simplified form through FrogFind, a service that turns
+ * modern pages into simple HTML for old computers.
  *
  * Understood: h1-h3, p, br, hr, a href, b/strong, i/em, u, ul/ol/li,
  * pre, code, title, plus &amp; &lt; &gt; &quot; &nbsp; &#39;. Anything
  * else is skipped (script and style contents too).
  *
- * Address bar: "home", "apps", "/Documents/page.html" ... Enter to go.
+ * Address bar: "example.com", "http://...", "home", "/Documents/page.html",
+ * or some words to search the web. Enter to go.
  */
 #include "matrix.h"
 
@@ -18,10 +23,13 @@ APP("Web", APP_ICON_WEB);
 #define HEIGHT    600
 #define BAR_H     58
 #define MARGIN    40
-#define MAX_PAGE  65536
-#define MAX_BOXES 4000
-#define MAX_LINKS 256
-#define POOL_SIZE 70000
+#define MAX_PAGE  (512 * 1024)
+#define MAX_BOXES 16000
+#define MAX_LINKS 2000
+#define POOL_SIZE 400000
+#define URL_MAX   256
+#define SEARCH    "https://www.google.com/search?q="
+#define SIMPLIFY  "http://frogfind.com/read.php?a="
 #define HOME      "/System/Web/home.html"
 
 enum { BOX_TEXT, BOX_RULE, BOX_BULLET, BOX_BACK };
@@ -49,12 +57,17 @@ static int content_h;
 static int scroll;
 static char title[96];
 
-static char path[200] = HOME;       /* the page shown */
-static char history[32][200];
+static char path[URL_MAX] = HOME;   /* the page shown: a disk path or http:// address */
+static char history[32][URL_MAX];
 static int history_len = 0, history_pos = -1;
 
 static int editing = 0;
-static char address[200];
+static char address[URL_MAX];
+
+/* A page being fetched from the internet. */
+static int loading = 0, loading_id = -1, loading_remember = 0;
+static char loading_url[URL_MAX];
+static struct app_fetch_info fetch_info;
 
 
 /* ---------- small helpers ---------- */
@@ -219,25 +232,66 @@ static void add_text(const char *t, int n, struct style *s)
     char buf[1024];
     int len = 0;
 
-    /* Decode entities first. */
-    for (int i = 0; i < n && len < 1020; i++)
+    if (n > 1000)
     {
-        if (t[i] == '&')
+        /* Long runs of text: lay them out a piece at a time. */
+        int cut = 900;
+        while (cut > 700 && t[cut] != ' ' && t[cut] != '\n')
+            cut--;
+        add_text(t, cut, s);
+        add_text(t + cut, n - cut, s);
+        return;
+    }
+
+    /* Decode entities and turn common Unicode punctuation into ASCII. */
+    for (int i = 0; i < n && len < 1016; i++)
+    {
+        unsigned char c = (unsigned char)t[i];
+
+        if (c == '&')
         {
-            static const struct { const char *name; char c; } ent[] = {
-                { "&amp;", '&' }, { "&lt;", '<' }, { "&gt;", '>' }, { "&quot;", '"' },
-                { "&nbsp;", ' ' }, { "&#39;", '\'' }, { "&apos;", '\'' },
+            static const struct { const char *name; const char *text; } ent[] = {
+                { "amp;", "&" }, { "lt;", "<" }, { "gt;", ">" }, { "quot;", "\"" },
+                { "nbsp;", " " }, { "apos;", "'" }, { "rsquo;", "'" }, { "lsquo;", "'" },
+                { "ldquo;", "\"" }, { "rdquo;", "\"" }, { "mdash;", "-" }, { "ndash;", "-" },
+                { "hellip;", "..." }, { "copy;", "(c)" }, { "reg;", "(R)" }, { "trade;", "(TM)" },
+                { "middot;", "-" }, { "bull;", "-" }, { "laquo;", "<<" }, { "raquo;", ">>" },
+                { "times;", "x" }, { "deg;", " deg" }, { "euro;", "EUR" }, { "pound;", "GBP" },
             };
             int done = 0;
+
+            if (i + 2 < n && t[i + 1] == '#')
+            {
+                /* &#65; or &#x41; */
+                int j = i + 2, v = 0, hex = t[j] == 'x' || t[j] == 'X';
+
+                if (hex)
+                    j++;
+                while (j < n && j < i + 10 && t[j] != ';')
+                {
+                    int d = lower(t[j]);
+                    v = hex ? v * 16 + (d <= '9' ? d - '0' : d - 'a' + 10) : v * 10 + (d - '0');
+                    j++;
+                }
+
+                if (j < n && t[j] == ';')
+                {
+                    buf[len++] = v >= 32 && v < 127 ? (char)v : v == 8217 || v == 8216 ? '\''
+                               : v == 8220 || v == 8221 ? '"' : v == 160 ? ' ' : v == 8211 || v == 8212 ? '-' : '?';
+                    i = j;
+                    continue;
+                }
+            }
 
             for (unsigned int e = 0; e < sizeof(ent) / sizeof(ent[0]) && !done; e++)
             {
                 int k = str_len(ent[e].name);
 
-                if (i + k <= n && starts_with(t + i, ent[e].name))
+                if (i + 1 + k <= n && starts_with(t + i + 1, ent[e].name))
                 {
-                    buf[len++] = ent[e].c;
-                    i += k - 1;
+                    for (const char *x = ent[e].text; *x && len < 1016; x++)
+                        buf[len++] = *x;
+                    i += k;
                     done = 1;
                 }
             }
@@ -246,7 +300,35 @@ static void add_text(const char *t, int n, struct style *s)
                 continue;
         }
 
-        buf[len++] = t[i];
+        if (c >= 0x80)
+        {
+            /* UTF-8: a few common characters, the rest are skipped. */
+            unsigned char c1 = i + 1 < n ? (unsigned char)t[i + 1] : 0;
+            unsigned char c2 = i + 2 < n ? (unsigned char)t[i + 2] : 0;
+            int extra = c >= 0xF0 ? 3 : c >= 0xE0 ? 2 : c >= 0xC0 ? 1 : 0;
+
+            if (c == 0xE2 && c1 == 0x80)
+            {
+                if (c2 == 0x98 || c2 == 0x99) buf[len++] = '\'';
+                else if (c2 == 0x9C || c2 == 0x9D) buf[len++] = '"';
+                else if (c2 == 0x93 || c2 == 0x94) buf[len++] = '-';
+                else if (c2 == 0xA6) { buf[len++] = '.'; buf[len++] = '.'; buf[len++] = '.'; }
+                else if (c2 == 0xA2) buf[len++] = '-';
+            }
+            else if (c == 0xC2 && c1 == 0xA0)
+                buf[len++] = ' ';
+            else if (c == 0xC3 && c1 >= 0x80 && c1 < 0xC0)
+            {
+                /* Accented letters: drop the accent. */
+                static const char latin[] = "AAAAAAACEEEEIIIIDNOOOOOxOUUUUYTsaaaaaaaceeeeiiiidnooooo/ouuuuyty";
+                buf[len++] = latin[c1 - 0x80];
+            }
+
+            i += extra;
+            continue;
+        }
+
+        buf[len++] = (char)c;
     }
 
     if (s->pre)
@@ -509,7 +591,47 @@ static void layout(void)
             else
                 s.link = -1;
         }
-        else if (IS("div") || IS("section") || IS("header") || IS("footer") || IS("center"))
+        else if (IS("h4") || IS("h5") || IS("h6") || IS("dt"))
+        {
+            gap(closing ? 2 : 8);
+            s.bold = !closing;
+        }
+        else if (IS("svg") || IS("noscript") || IS("template") || IS("iframe") || IS("select") ||
+                 IS("button") || IS("textarea"))
+        {
+            /* Things we can't show: skip what's inside. */
+            if (!closing)
+            {
+                char end[16] = "</";
+                int k = 0;
+                while (name[k] && name[k] != ' ' && name[k] != '>' && k < 12)
+                {
+                    end[2 + k] = name[k];
+                    k++;
+                }
+                end[2 + k] = 0;
+                while (*p && !starts_with(p, end))
+                    p++;
+            }
+        }
+        else if (IS("img"))
+        {
+            char alt[64];
+            if (attribute(tag, n, "alt", alt, sizeof(alt)) && alt[0])
+            {
+                struct style img = s;
+                img.italic = 1;
+                pending_space = cursor_x > line_start;
+                add_word("[", 1, &img);
+                add_text(alt, str_len(alt), &img);
+                add_word("]", 1, &img);
+            }
+        }
+        else if (IS("td") || IS("th"))
+            pending_space = cursor_x > line_start;
+        else if (IS("div") || IS("section") || IS("header") || IS("footer") || IS("center") ||
+                 IS("tr") || IS("table") || IS("article") || IS("nav") || IS("main") ||
+                 IS("blockquote") || IS("dd") || IS("form") || IS("figure") || IS("aside"))
             new_line();
     }
 
@@ -525,98 +647,329 @@ static void show_internal(const char *html)
     str_copy(page, html, sizeof(page));
 }
 
+static int is_web(const char *p)
+{
+    return starts_with(p, "http://") || starts_with(p, "https://");
+}
+
+/* "http://host" part of an address. */
+static void site_of(const char *url, char *out, int max)
+{
+    int i = 0, slashes = 0;
+
+    while (url[i] && i < max - 1)
+    {
+        if (url[i] == '/' && ++slashes == 3)
+            break;
+        out[i] = url[i];
+        i++;
+    }
+    out[i] = 0;
+}
+
+/* Everything up to and including the last "/" (not counting ?query). */
 static void folder_of(const char *p, char *out, int max)
 {
-    int slash = 0;
+    int slash = 0, start = is_web(p) ? 8 : 0;
 
-    for (int i = 0; p[i]; i++)
-        if (p[i] == '/')
+    for (int i = 0; p[i] && p[i] != '?' && p[i] != '#'; i++)
+        if (p[i] == '/' && i >= start)
             slash = i;
+
+    if (is_web(p) && slash < start)
+    {
+        site_of(p, out, max);
+        str_append(out, "/", max);
+        return;
+    }
 
     str_copy(out, p, slash + 1 < max ? slash + 2 : max);
 }
 
-/* Turn what was typed or linked into a disk path. */
-static void resolve(const char *where, const char *from, char *out, int max)
+/* Tidy "a/b/../c/./d" into "a/c/d". */
+static void tidy(char *url)
 {
-    if (where[0] == '/')
+    int start = 0;
+
+    if (is_web(url))
+        while (url[start] && start < 9)
+            start++;
+    while (url[start] && url[start] != '/')
+        start++;
+
+    char *p = url + start;
+    int i = 0, o = 0;
+
+    while (p[i] && p[i] != '?' && p[i] != '#')
     {
-        str_copy(out, where, max);
-        return;
+        if (p[i] == '/' && p[i + 1] == '.' && (p[i + 2] == '/' || !p[i + 2]))
+        {
+            i += 2;
+            continue;
+        }
+        if (p[i] == '/' && p[i + 1] == '.' && p[i + 2] == '.' && (p[i + 3] == '/' || !p[i + 3]))
+        {
+            while (o > 0 && p[--o] != '/')
+                ;
+            i += 3;
+            continue;
+        }
+        p[o++] = p[i++];
     }
 
-    /* Plain words like "home" or "apps" are the built-in pages. */
-    int has_slash = contains(where, "/"), has_dot = contains(where, ".");
+    while (p[i])
+        p[o++] = p[i++];
+    p[o] = 0;
 
-    if (!has_slash && !has_dot)
+    if (!p[0])
     {
-        str_copy(out, "/System/Web/", max);
-        str_append(out, where, max);
-        str_append(out, ".html", max);
-        return;
+        p[0] = '/';
+        p[1] = 0;
     }
-
-    folder_of(from, out, max);
-    str_append(out, where, max);
 }
 
-static int is_internet(const char *where)
+/* A link on the page `from` -> a full address. */
+static void resolve_link(const char *href, const char *from, char *out, int max)
 {
-    return starts_with(where, "http:") || starts_with(where, "https:") || starts_with(where, "www.") ||
-           (where[0] != '/' && (contains(where, ".com") || contains(where, ".org") ||
-                                contains(where, ".net") || contains(where, ".io")));
-}
-
-static void load(const char *where, int remember)
-{
-    char target[200];
-
-    if (is_internet(where))
+    if (is_web(href) || href[0] == 0)
+        str_copy(out, href, max);
+    else if (href[0] == '/' && href[1] == '/')
     {
-        str_copy(target, where, sizeof(target));
-        show_internal(
-            "<title>No internet yet</title>"
-            "<h1>No internet connection</h1>"
-            "<p>MatrixOS can't reach websites yet: it doesn't have a network driver.</p>"
-            "<p>The Web app can open pages stored on this computer. Try the "
-            "<a href=\"/System/Web/home.html\">start page</a>, or "
-            "<a href=\"/System/Web/make.html\">make your own page</a>.</p>");
+        str_copy(out, starts_with(from, "https:") ? "https:" : "http:", max);
+        str_append(out, href, max);
+    }
+    else if (href[0] == '/')
+    {
+        if (is_web(from))
+        {
+            site_of(from, out, max);
+            str_append(out, href, max);
+        }
+        else
+            str_copy(out, href, max);
+    }
+    else if (href[0] == '?')
+    {
+        int i = 0;
+        str_copy(out, from, max);
+        while (out[i] && out[i] != '?')
+            i++;
+        out[i] = 0;
+        str_append(out, href, max);
     }
     else
     {
-        resolve(where, path, target, sizeof(target));
-        int size = file_read(target, page, MAX_PAGE);
-
-        if (size == -2)
-        {
-            show_internal("<title>Folder</title><h1>That's a folder</h1>"
-                          "<p>Type the name of an .html file inside it.</p>");
-        }
-        else if (size < 0)
-        {
-            show_internal("<title>Not found</title><h1>Page not found</h1>"
-                          "<p>There's no page at that address. "
-                          "<a href=\"/System/Web/home.html\">Go to the start page</a>.</p>");
-        }
-        else
-            page[size] = 0;
+        folder_of(from, out, max);
+        str_append(out, href, max);
     }
 
-    str_copy(path, target, sizeof(path));
+    tidy(out);
+}
+
+/* What was typed in the address bar -> an address. */
+static void from_address_bar(const char *typed, char *out, int max)
+{
+    int has_space = contains(typed, " "), has_dot = contains(typed, ".");
+
+    if (is_web(typed) || typed[0] == '/')
+    {
+        str_copy(out, typed, max);
+        return;
+    }
+
+    if (has_space || !has_dot)
+    {
+        /* Built-in pages by name, otherwise search the web. */
+        if (!has_space)
+        {
+            static const char *const pages[] = { "home", "apps", "terminal", "make", "about" };
+            for (unsigned int i = 0; i < sizeof(pages) / sizeof(pages[0]); i++)
+                if (str_eq(typed, pages[i]))
+                {
+                    str_copy(out, "/System/Web/", max);
+                    str_append(out, typed, max);
+                    str_append(out, ".html", max);
+                    return;
+                }
+        }
+
+        str_copy(out, SEARCH, max);
+        int o = str_len(out);
+        for (const char *t = typed; *t && o < max - 4; t++)
+        {
+            char c = *t;
+            if (c == ' ')
+                out[o++] = '+';
+            else if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                     c == '-' || c == '.' || c == '_')
+                out[o++] = c;
+            else
+            {
+                static const char hex[] = "0123456789ABCDEF";
+                out[o++] = '%';
+                out[o++] = hex[(c >> 4) & 15];
+                out[o++] = hex[c & 15];
+            }
+        }
+        out[o] = 0;
+        return;
+    }
+
+    /* A file next to the current disk page, or a website. */
+    if (!is_web(path) && (contains(typed, ".html") || contains(typed, ".htm") || contains(typed, ".txt")) &&
+        !contains(typed, "/"))
+    {
+        resolve_link(typed, path, out, max);
+        return;
+    }
+
+    str_copy(out, "https://", max);
+    str_append(out, typed, max);
+}
+
+static void remember(const char *where)
+{
+    if (history_pos < 31)
+        history_pos++;
+    else
+        for (int i = 0; i < 31; i++)
+            str_copy(history[i], history[i + 1], URL_MAX);
+
+    str_copy(history[history_pos], where, URL_MAX);
+    history_len = history_pos + 1;
+}
+
+static void shown(const char *where, int keep)
+{
+    str_copy(path, where, sizeof(path));
     scroll = 0;
     layout();
 
-    if (remember)
-    {
-        if (history_pos < 31)
-            history_pos++;
-        else
-            for (int i = 0; i < 31; i++)
-                str_copy(history[i], history[i + 1], 200);
+    if (keep)
+        remember(where);
+}
 
-        str_copy(history[history_pos], path, 200);
-        history_len = history_pos + 1;
+/* Escape text for putting inside an HTML page we make ourselves. */
+static void add_escaped(char *out, const char *text, int max)
+{
+    int o = str_len(out);
+
+    for (; *text && o < max - 7; text++)
+    {
+        const char *rep = *text == '<' ? "&lt;" : *text == '>' ? "&gt;" : *text == '&' ? "&amp;"
+                        : *text == '"' ? "&quot;" : 0;
+        if (rep)
+            while (*rep)
+                out[o++] = *rep++;
+        else
+            out[o++] = *text;
     }
+    out[o] = 0;
+}
+
+static void error_page(const char *heading, const char *message, const char *url)
+{
+    char *pg = page;
+
+    str_copy(pg, "<title>", MAX_PAGE);
+    add_escaped(pg, heading, MAX_PAGE);
+    str_append(pg, "</title><h1>", MAX_PAGE);
+    add_escaped(pg, heading, MAX_PAGE);
+    str_append(pg, "</h1><p>", MAX_PAGE);
+    add_escaped(pg, message, MAX_PAGE);
+    str_append(pg, "</p>", MAX_PAGE);
+
+    if (url && is_web(url) && !starts_with(url, SIMPLIFY))
+    {
+        str_append(pg, "<p>MatrixOS can open a <b>simplified version</b> of it through FrogFind: <a href=\"",
+                   MAX_PAGE);
+        str_append(pg, SIMPLIFY, MAX_PAGE);
+        add_escaped(pg, url, MAX_PAGE);
+        str_append(pg, "\">open the simple version</a>.</p>", MAX_PAGE);
+    }
+
+    str_append(pg, "<hr><p>Try <a href=\"https://www.google.com/\">Google</a>, "
+                   "<a href=\"https://en.wikipedia.org/\">Wikipedia</a>, or the "
+                   "<a href=\"/System/Web/home.html\">start page</a>.</p>", MAX_PAGE);
+}
+
+static void load(const char *where, int keep)
+{
+    char target[URL_MAX];
+
+    str_copy(target, where, sizeof(target));
+    tidy(target);
+    loading = 0;
+
+    if (is_web(target))
+    {
+        loading_id = net_fetch(target);
+        loading = 1;
+        loading_remember = keep;
+        str_copy(loading_url, target, sizeof(loading_url));
+        set_timer(15);
+        return;
+    }
+
+    int size = file_read(target, page, MAX_PAGE);
+
+    if (size == -2)
+        error_page("That's a folder", "Type the name of an .html file inside it.", 0);
+    else if (size < 0)
+        error_page("Page not found", "There's no page at that address on this computer.", 0);
+    else
+        page[size] = 0;
+
+    shown(target, keep);
+}
+
+/* The internet page arrived (or didn't). */
+static void finish_load(void)
+{
+    int n = net_result(loading_id, &fetch_info, page, MAX_PAGE);
+
+    if (fetch_info.state == FETCH_LOADING)
+        return;
+
+    loading = 0;
+    set_timer(0);
+
+    if (fetch_info.state == FETCH_FAILED)
+    {
+        error_page("Couldn't open this page", fetch_info.error,
+                   fetch_info.location[0] ? fetch_info.location : fetch_info.url);
+    }
+    else if (fetch_info.type[0] && !contains(fetch_info.type, "html") && !contains(fetch_info.type, "text"))
+    {
+        error_page("Can't show this kind of file",
+                   "It isn't a web page (it might be a picture or a download).", 0);
+    }
+    else
+    {
+        if (n < 0) n = 0;
+        if (n > MAX_PAGE) n = MAX_PAGE;
+        page[n] = 0;
+
+        /* Plain text: show it as it is. */
+        if (fetch_info.type[0] && !contains(fetch_info.type, "html"))
+        {
+            static const char pre[] = "<pre>";
+            int k = str_len(pre);
+
+            if (n + k + 7 > MAX_PAGE)
+                n = MAX_PAGE - k - 7;
+            for (int i = n; i >= 0; i--)
+                page[i + k] = page[i];
+            for (int i = 0; i < k; i++)
+                page[i] = pre[i];
+            str_append(page, "</pre>", MAX_PAGE);
+        }
+
+        if (fetch_info.status >= 400 && !n)
+            error_page("The site says there's a problem", "It answered with an error.", 0);
+    }
+
+    shown(fetch_info.url[0] ? fetch_info.url : loading_url, loading_remember);
 }
 
 
@@ -740,16 +1093,57 @@ static void draw(void)
             text(ax + 22, ty, "Type a page, like home or /Documents/page.html", theme.text_faint, FONT_UI);
         fill(end + 1, ty, 2, font_height(FONT_UI), theme.accent, 255);
     }
+    else if (loading)
+    {
+        char line[URL_MAX + 40], num[12];
+        struct app_fetch_info info;
+
+        net_result(loading_id, &info, 0, 0);
+        str_copy(line, "Loading ", sizeof(line));
+        str_append(line, loading_url, sizeof(line));
+
+        if (info.length > 0)
+        {
+            str_append(line, "   ", sizeof(line));
+            str_number(num, (info.length + 1023) / 1024);
+            str_append(line, num, sizeof(line));
+            str_append(line, " KB", sizeof(line));
+        }
+
+        text(ax + 18, ty, line, theme.text_dim, FONT_UI);
+
+        /* A moving bar under the toolbar. */
+        int t = (int)(ticks() / 2 % 100);
+        fill(t * WIDTH / 100 - 120, BAR_H - 3, 240, 3, theme.accent, 255);
+    }
     else
     {
         /* Page title, then the path in grey. */
         int x = ax + 18;
 
+        /* Encrypted pages: a small label (the site's certificate isn't checked yet). */
+        int label_w = 0;
+
+        if (starts_with(path, "https://"))
+        {
+            const char *label = "Encrypted";
+            label_w = text_width(label, FONT_SMALL) + 20;
+            int lx = ax + aw - label_w - 10;
+            round_rect(lx, ay + 7, label_w, ah - 14, (ah - 14) / 2, 0x2FB463, theme.light ? 50 : 60);
+            text(lx + 10, ay + (ah - font_height(FONT_SMALL)) / 2, label, 0x2FB463, FONT_SMALL);
+        }
+
         if (title[0])
         {
             x = text(x, ty, title, theme.text, FONT_UI_BOLD) + 12;
         }
-        text(x, ty, path, theme.text_dim, FONT_UI);
+
+        /* Keep a long address inside the bar. */
+        const char *shown_path = path;
+        while (shown_path[1] && x + text_width(shown_path, FONT_UI) > ax + aw - label_w - 24)
+            shown_path++;
+        if (x < ax + aw - label_w - 60)
+            text(x, ty, shown_path, theme.text_dim, FONT_UI);
     }
 
     present();
@@ -809,8 +1203,12 @@ static void click(int x, int y)
 
         if (b->link >= 0 && inside(x, y, b->x, b->y - scroll, b->w, b->h + 2))
         {
-            char href[200];
-            str_copy(href, pool + links[b->link], sizeof(href));
+            char href[URL_MAX];
+
+            if (pool[links[b->link]] == '#')
+                return;                     /* a jump within the page */
+
+            resolve_link(pool + links[b->link], path, href, sizeof(href));
             load(href, 1);
             return;
         }
@@ -827,7 +1225,21 @@ static void key(int k)
         {
             editing = 0;
             if (n)
-                load(address, 1);
+            {
+                char where[URL_MAX];
+                from_address_bar(address, where, sizeof(where));
+                load(where, 1);
+            }
+        }
+        else if (k == KEY_PASTE)
+        {
+            char clip[URL_MAX];
+            int len = clipboard_get(clip, sizeof(clip));
+
+            for (int i = 0; i < len && n < URL_MAX - 1 && clip[i] != '\n'; i++)
+                if (clip[i] >= ' ' && clip[i] <= '~')
+                    address[n++] = clip[i];
+            address[n] = 0;
         }
         else if (k == 27)
             editing = 0;
@@ -850,6 +1262,13 @@ static void key(int k)
     case KEY_UP: scroll_by(-40); break;
     case ' ': scroll_by(HEIGHT - BAR_H - 60); break;
     case '\b': case KEY_LEFT: go_back(-1); break;
+    case KEY_PAGE_DOWN: scroll_by(HEIGHT - BAR_H - 60); break;
+    case KEY_PAGE_UP: scroll_by(-(HEIGHT - BAR_H - 60)); break;
+    case KEY_HOME: scroll = 0; break;
+    case KEY_END: scroll_by(content_h); break;
+    case KEY_COPY:
+        clipboard_set(path, str_len(path));
+        break;
     case KEY_RIGHT: go_back(1); break;
     default:
         /* Start typing an address straight away. */
@@ -902,6 +1321,17 @@ int main(void)
         case EVENT_APP_KEY:
             key(e.key);
             draw();
+            break;
+
+        case EVENT_APP_NET:
+            if (loading && e.key == loading_id)
+                finish_load();
+            draw();
+            break;
+
+        case EVENT_APP_TIMER:
+            if (loading)
+                draw();                     /* progress */
             break;
         }
     }

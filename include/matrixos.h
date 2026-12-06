@@ -126,6 +126,27 @@ unsigned int pci_read(int bus, int dev, int fn, int offset);
 void pci_write(int bus, int dev, int fn, int offset, unsigned int value);
 int pci_find(unsigned short vendor, unsigned short device, int *bus, int *dev, int *fn);
 
+/* ---------- network (drivers/e1000.c, net.c) ---------- */
+
+int nic_init(void);
+int nic_present(void);
+const char *nic_name(void);
+void nic_mac(unsigned char out[6]);
+int nic_link_up(void);
+void nic_debug(unsigned int out[10]);
+int net_dhcp_state(int *tries);
+int nic_send(const void *frame, int length);
+int nic_receive(void *buf, int max);            /* length, 0 = none, -1 = skipped */
+
+void net_init(void);
+void net_poll(void);                            /* call often */
+void net_info(struct app_net_info *out);
+int net_ping(unsigned int ip);                  /* ticks, or -1 (waits up to 2s) */
+int net_resolve(const char *name, unsigned int *ip);
+int net_fetch(const char *url, int owner);      /* owner = pid + 1, 0 = system */
+int net_fetch_result(int id, struct app_fetch_info *info, char *buf, int max);
+void net_fetch_cancel(int owner);
+
 /* ---------- sound (drivers/sound.c) ---------- */
 
 #define SOUND_VOICES 4

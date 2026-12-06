@@ -143,6 +143,7 @@ int ui_next_event(struct event *e)
 
 void ui_wait(void)
 {
+    net_poll();             /* keep the network going while we wait */
     cpu_idle();
 }
 
@@ -265,10 +266,39 @@ void ui_swatch(int cx, int cy, int r, color_t c, int selected)
    Text fields
    ======================================== */
 
+static int field_cursor(const struct text_field *f)
+{
+    int length = str_len(f->text);
+
+    return f->cursor < 0 ? 0 : f->cursor > length ? length : f->cursor;
+}
+
+/* Width of the first n characters. */
+static int prefix_width(const char *text, int n)
+{
+    char buf[FIELD_MAX + 1];
+
+    str_copy(buf, text, n + 1 < (int)sizeof(buf) ? n + 1 : (int)sizeof(buf));
+    return gfx_text_width(&font_ui, buf);
+}
+
+/* First character shown, so the cursor stays inside the box. */
+static int field_first(const struct text_field *f, int room)
+{
+    int cursor = field_cursor(f);
+    int first = 0;
+
+    while (first < cursor && prefix_width(f->text + first, cursor - first) > room)
+        first++;
+
+    return first;
+}
+
 void field_draw(const struct text_field *f, int focused)
 {
     int x = f->x, y = f->y, w = f->w, h = f->h;
     int length = str_len(f->text);
+    int cursor = field_cursor(f);
 
     if (f->label)
         gfx_text(&font_small, x + 2, y - font_small.height - 4, f->label, TEXT_DIM);
@@ -291,25 +321,30 @@ void field_draw(const struct text_field *f, int focused)
     {
         int spacing = 12;
         int visible = (w - 32) / spacing;
-        int first = length > visible ? length - visible : 0;
+        int first = cursor > visible ? cursor - visible : 0;
+
+        if (focused && f->all && length)
+            gfx_round_rect(x + 10, y + 8, (length - first) * spacing + 4, h - 16, 5, ACCENT, 120);
 
         for (int i = first; i < length; i++)
             gfx_circle(x + 18 + (i - first) * spacing, y + h / 2, 4, TEXT, 255);
 
-        caret_x = x + 14 + (length - first) * spacing;
+        caret_x = x + 14 + (cursor - first) * spacing;
     }
     else
     {
-        /* Long text scrolls so the end stays visible. */
-        const char *shown = f->text;
+        /* Long text scrolls so the cursor stays visible. */
+        int first = field_first(f, w - 32);
 
-        while (*shown && gfx_text_width(&font_ui, shown) > w - 32)
-            shown++;
+        if (focused && f->all && length)
+            gfx_round_rect(x + 12, y + 8, gfx_text_width(&font_ui, f->text + first) + 4, h - 16, 5,
+                           ACCENT, 120);
 
-        caret_x = gfx_text(&font_ui, x + 14, text_y, shown, TEXT);
+        gfx_text(&font_ui, x + 14, text_y, f->text + first, TEXT);
+        caret_x = x + 14 + prefix_width(f->text + first, cursor - first);
     }
 
-    if (focused)
+    if (focused && !f->all)
         gfx_fill(caret_x + 1, y + 10, 2, h - 20, ACCENT_GLOW);
 
     gfx_reset_clip();
@@ -319,34 +354,185 @@ void field_clear(struct text_field *f)
 {
     for (int i = 0; i <= FIELD_MAX; i++)
         f->text[i] = 0;
+
+    f->cursor = 0;
+    f->all = 0;
 }
 
 void field_set(struct text_field *f, const char *text)
 {
     field_clear(f);
     str_copy(f->text, text, f->max + 1);
+    f->cursor = str_len(f->text);
+}
+
+void field_click(struct text_field *f, int click_x)
+{
+    int length = str_len(f->text);
+
+    f->all = 0;
+
+    if (f->masked)
+    {
+        f->cursor = length;
+        return;
+    }
+
+    int first = field_first(f, f->w - 32);
+    int best = first;
+
+    for (int i = first; i <= length; i++)
+    {
+        int cx = f->x + 14 + prefix_width(f->text + first, i - first);
+
+        if (cx <= click_x + 3)
+            best = i;
+    }
+
+    f->cursor = best;
+}
+
+static void field_insert(struct text_field *f, const char *text)
+{
+    int max = f->max < FIELD_MAX ? f->max : FIELD_MAX;
+
+    for (; *text; text++)
+    {
+        char c = *text;
+        int length = str_len(f->text);
+        int cursor = field_cursor(f);
+
+        if (c < ' ' || c > '~' || length >= max)
+            continue;
+
+        for (int i = length; i >= cursor; i--)
+            f->text[i + 1] = f->text[i];
+
+        f->text[cursor] = c;
+        f->cursor = cursor + 1;
+    }
 }
 
 int field_key(struct text_field *f, char c)
 {
     int length = str_len(f->text);
-    int max = f->max < FIELD_MAX ? f->max : FIELD_MAX;
+    int cursor = field_cursor(f);
 
     if (c == '\n')
         return 1;
 
+    switch (c)
+    {
+    case KEY_SELECT_ALL:
+        f->all = length > 0;
+        return 0;
+
+    case KEY_COPY:
+    case KEY_CUT:
+        /* Passwords never go to the clipboard. */
+        if (!f->masked)
+            clipboard_set(f->text, length);
+        if (c == KEY_CUT && !f->masked)
+            field_clear(f);
+        return 0;
+
+    case KEY_LEFT: case KEY_SEL_LEFT:
+        f->cursor = f->all ? 0 : cursor > 0 ? cursor - 1 : 0;
+        f->all = 0;
+        return 0;
+
+    case KEY_RIGHT: case KEY_SEL_RIGHT:
+        f->cursor = f->all ? length : cursor < length ? cursor + 1 : length;
+        f->all = 0;
+        return 0;
+
+    case KEY_HOME: case KEY_SEL_HOME: case KEY_UP:
+        f->cursor = 0;
+        f->all = 0;
+        return 0;
+
+    case KEY_END: case KEY_SEL_END: case KEY_DOWN:
+        f->cursor = length;
+        f->all = 0;
+        return 0;
+    }
+
+    /* Typing, deleting or pasting over a full selection replaces it. */
+    if (f->all && (c == '\b' || c == KEY_DELETE || c == KEY_PASTE || (c >= ' ' && c <= '~')))
+    {
+        field_clear(f);
+        if (c == '\b' || c == KEY_DELETE)
+            return 0;
+        length = cursor = 0;
+    }
+
     if (c == '\b')
     {
-        if (length > 0)
-            f->text[length - 1] = 0;
+        if (cursor > 0)
+        {
+            for (int i = cursor - 1; i < length; i++)
+                f->text[i] = f->text[i + 1];
+            f->cursor = cursor - 1;
+        }
     }
-    else if (c >= ' ' && c <= '~' && length < max)
+    else if (c == KEY_DELETE)
     {
-        f->text[length] = c;
-        f->text[length + 1] = 0;
+        if (cursor < length)
+            for (int i = cursor; i < length; i++)
+                f->text[i] = f->text[i + 1];
+    }
+    else if (c == KEY_PASTE)
+    {
+        /* One line only: stop at the first line break. */
+        char line[FIELD_MAX + 1];
+        const char *clip = clipboard_get();
+        int n = 0;
+
+        while (clip[n] && clip[n] != '\n' && n < FIELD_MAX)
+        {
+            line[n] = clip[n];
+            n++;
+        }
+        line[n] = 0;
+        field_insert(f, line);
+    }
+    else if (c >= ' ' && c <= '~')
+    {
+        char one[2] = { c, 0 };
+        field_insert(f, one);
     }
 
     return 0;
+}
+
+
+/* ========================================
+   Clipboard
+   ======================================== */
+
+#define CLIPBOARD_MAX (256 * 1024)
+
+static char *clipboard = 0;
+
+void clipboard_set(const char *text, int length)
+{
+    if (!clipboard)
+        clipboard = kmalloc(CLIPBOARD_MAX + 1);
+
+    if (!clipboard)
+        return;
+
+    if (length > CLIPBOARD_MAX)
+        length = CLIPBOARD_MAX;
+
+    for (int i = 0; i < length; i++)
+        clipboard[i] = text[i];
+    clipboard[length] = 0;
+}
+
+const char *clipboard_get(void)
+{
+    return clipboard ? clipboard : "";
 }
 
 
