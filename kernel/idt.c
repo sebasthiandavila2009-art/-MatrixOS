@@ -55,8 +55,14 @@ static void idt_set_gate(int n, unsigned int handler, unsigned char flags)
     idt[n].offset_high = (handler >> 16) & 0xFFFF;
 }
 
+extern unsigned char bios_pic1, bios_pic2;     /* drivers/ata.c: used when calling the BIOS */
+
 static void pic_remap(void)
 {
+    /* What the BIOS had, for when MatrixOS calls it later (USB sticks). */
+    bios_pic1 = inb(PIC1_DATA);
+    bios_pic2 = inb(PIC2_DATA);
+
     /* Start initialisation, cascade mode, expect ICW4. */
     outb(PIC1_COMMAND, 0x11); io_wait();
     outb(PIC2_COMMAND, 0x11); io_wait();
@@ -106,6 +112,13 @@ void interrupt_dispatch(struct interrupt_frame *frame)
     if (n == SYSCALL_VECTOR)
     {
         syscall_dispatch(frame);
+        return;
+    }
+
+    /* An app's first maths instruction since another app had the maths unit. */
+    if (n == 7 && (frame->cs & 3) == 3)
+    {
+        proc_fpu_trap();
         return;
     }
 

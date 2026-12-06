@@ -448,7 +448,7 @@ static void cmd_disk(void)
         str_copy(line, "Disk:       ", sizeof(line));
         str_number(num, ata_sector_count() / 2048);
         str_append(line, num, sizeof(line));
-        str_append(line, " MB (ATA)", sizeof(line));
+        str_append(line, ata_through_bios() ? " MB (USB stick, through the BIOS)" : " MB (ATA)", sizeof(line));
         print(line, C_TEXT);
     }
     else
@@ -552,6 +552,852 @@ static void cmd_wallpaper(const char *arg)
     say("No wallpaper called ", arg, C_ERR);
 }
 
+
+/* ---------- more commands (4.9) ---------- */
+
+static int lower(int c) { return c >= 'A' && c <= 'Z' ? c + 32 : c; }
+
+/* Does text contain word (any case)? */
+static int contains_nocase(const char *text, const char *word)
+{
+    if (!word[0])
+        return 1;
+
+    for (; *text; text++)
+    {
+        int k = 0;
+        while (word[k] && text[k] && lower(text[k]) == lower(word[k]))
+            k++;
+        if (!word[k])
+            return 1;
+    }
+
+    return 0;
+}
+
+static void num_line(const char *label, unsigned int n, const char *unit)
+{
+    char line[80], num[12];
+    str_copy(line, label, sizeof(line));
+    str_number(num, n);
+    str_append(line, num, sizeof(line));
+    str_append(line, unit, sizeof(line));
+    print(line, C_TEXT);
+}
+
+/* Copy one file (any bytes) into folder dir, called name. */
+static int copy_file(int src, int dir, const char *name)
+{
+    int size = matrixfs_size(src);
+    const char *data = matrixfs_read(src);
+    int index = matrixfs_create_file(dir, name, "");
+
+    if (index < 0)
+        return -1;
+    if (size > 0 && !matrixfs_write_bytes(index, data, (unsigned int)size))
+    {
+        matrixfs_delete(index);
+        return -1;
+    }
+    return index;
+}
+
+/* A folder and everything in it. */
+static int copy_tree(int src, int dir, const char *name, int depth)
+{
+    if (!matrixfs_is_directory(src))
+        return copy_file(src, dir, name) >= 0;
+
+    if (depth > 16)
+        return 0;
+
+    int made = matrixfs_create_directory(dir, name);
+    if (made < 0)
+        return 0;
+
+    int list[256];
+    int n = matrixfs_list(src, list, 256);
+
+    for (int i = 0; i < n; i++)
+    {
+        char child[FS_NAME_MAX];
+        str_copy(child, matrixfs_name(list[i]), sizeof(child));
+        if (!copy_tree(list[i], made, child, depth + 1))
+            return 0;
+    }
+
+    return 1;
+}
+
+/*
+ * Where "cp/mv SRC DEST" puts things: into DEST if it's a folder (same
+ * name), otherwise DEST is the new name (in its folder).
+ */
+static int destination(const char *dest, const char *src_name, char *leaf, int max)
+{
+    int index = lookup(dest);
+
+    if (index >= 0 && matrixfs_is_directory(index))
+    {
+        str_copy(leaf, src_name, max);
+        return index;
+    }
+
+    return split_path(dest, leaf, max);
+}
+
+static void cmd_cp(const char *src_path, const char *dest)
+{
+    int src = lookup(src_path);
+    char leaf[FS_NAME_MAX];
+
+    if (!src_path[0] || !dest[0])
+    {
+        print("Use: cp FILE DESTINATION   (a folder, or a new name)", C_ERR);
+        return;
+    }
+    if (src < 0 || src == FS_ROOT)
+    {
+        say("cp: nothing called ", src_path, C_ERR);
+        return;
+    }
+
+    int dir = destination(dest, matrixfs_name(src), leaf, sizeof(leaf));
+
+    if (dir < 0)
+        say("cp: no folder for ", dest, C_ERR);
+    else if (matrixfs_find(dir, leaf) >= 0)
+        say("cp: already exists: ", leaf, C_ERR);
+    else if (!copy_tree(src, dir, leaf, 0))
+        print("cp: couldn't copy (bad name, or the disk is full)", C_ERR);
+    else
+        say("Copied to ", leaf, C_OK);
+}
+
+static void cmd_mv(const char *src_path, const char *dest)
+{
+    int src = lookup(src_path);
+    char leaf[FS_NAME_MAX];
+
+    if (!src_path[0] || !dest[0])
+    {
+        print("Use: mv NAME DESTINATION   (a folder, or a new name)", C_ERR);
+        return;
+    }
+    if (src < 0 || src == FS_ROOT || matrixfs_is_protected(src))
+    {
+        say("mv: can't move ", src_path, C_ERR);
+        return;
+    }
+
+    int dir = destination(dest, matrixfs_name(src), leaf, sizeof(leaf));
+    int old_dir = matrixfs_parent(src);
+    char old_name[FS_NAME_MAX];
+    str_copy(old_name, matrixfs_name(src), sizeof(old_name));
+
+    if (dir < 0)
+    {
+        say("mv: no folder for ", dest, C_ERR);
+        return;
+    }
+
+    if (!str_eq(leaf, old_name) && !matrixfs_rename(src, leaf))
+    {
+        say("mv: can't use the name ", leaf, C_ERR);
+        return;
+    }
+
+    if (!matrixfs_move(src, dir))
+    {
+        matrixfs_rename(src, old_name);
+        print("mv: can't move it there (same name there, or into itself)", C_ERR);
+        return;
+    }
+
+    (void)old_dir;
+    say("Moved to ", leaf, C_OK);
+}
+
+static int tree_lines;
+
+static void tree(int dir, char *prefix, int depth)
+{
+    int list[256];
+    int n = matrixfs_list(dir, list, 256);
+
+    for (int i = 0; i < n && tree_lines < 200; i++)
+    {
+        char line[TERM_COLS + 1];
+        int last = i == n - 1;
+
+        str_copy(line, prefix, sizeof(line));
+        str_append(line, last ? "`-- " : "|-- ", sizeof(line));
+        str_append(line, matrixfs_name(list[i]), sizeof(line));
+        if (matrixfs_is_directory(list[i]))
+            str_append(line, "/", sizeof(line));
+        print(line, matrixfs_is_directory(list[i]) ? C_ACCENT : C_TEXT);
+        tree_lines++;
+
+        if (matrixfs_is_directory(list[i]) && depth < 8)
+        {
+            int len = str_len(prefix);
+            str_append(prefix, last ? "    " : "|   ", 64);
+            tree(list[i], prefix, depth + 1);
+            prefix[len] = 0;
+        }
+    }
+}
+
+static int found_count;
+
+static void find(int dir, const char *word, int depth)
+{
+    int list[256];
+    int n = matrixfs_list(dir, list, 256);
+
+    for (int i = 0; i < n && found_count < 100; i++)
+    {
+        if (contains_nocase(matrixfs_name(list[i]), word))
+        {
+            char path[200];
+            matrixfs_path(list[i], path, sizeof(path));
+            print(path, C_TEXT);
+            found_count++;
+        }
+
+        if (matrixfs_is_directory(list[i]) && depth < 16)
+            find(list[i], word, depth + 1);
+    }
+}
+
+/* Lines of a file, one at a time. */
+static int next_line(const char **at, char *line, int max)
+{
+    const char *p = *at;
+
+    if (!*p)
+        return 0;
+
+    int n = 0;
+    while (*p && *p != '\n')
+    {
+        if (n < max - 1)
+            line[n++] = *p;
+        p++;
+    }
+    line[n] = 0;
+    if (*p == '\n')
+        p++;
+    *at = p;
+    return 1;
+}
+
+static int text_file(const char *path, const char *command)
+{
+    int index = lookup(path);
+
+    if (!path[0] || index < 0 || matrixfs_is_directory(index))
+    {
+        char msg[64];
+        str_copy(msg, command, sizeof(msg));
+        str_append(msg, ": no file called ", sizeof(msg));
+        say(msg, path, C_ERR);
+        return -1;
+    }
+    return index;
+}
+
+static void cmd_head(const char *path, const char *count)
+{
+    int index = text_file(path, "head");
+    if (index < 0)
+        return;
+
+    int want = 10;
+    if (count[0])
+    {
+        want = 0;
+        for (const char *c = count; *c >= '0' && *c <= '9'; c++)
+            want = want * 10 + (*c - '0');
+    }
+
+    const char *at = matrixfs_read(index);
+    char line[256];
+
+    for (int i = 0; i < want && next_line(&at, line, sizeof(line)); i++)
+        print(line, C_TEXT);
+}
+
+static void cmd_wc(const char *path)
+{
+    int index = text_file(path, "wc");
+    if (index < 0)
+        return;
+
+    const char *text = matrixfs_read(index);
+    unsigned int lines = 0, words = 0;
+    int in_word = 0;
+
+    for (const char *c = text; *c; c++)
+    {
+        if (*c == '\n')
+            lines++;
+        int space = *c == ' ' || *c == '\n' || *c == '\t' || *c == '\r';
+        if (!space && !in_word)
+            words++;
+        in_word = !space;
+    }
+    if (text[0] && text[str_len(text) - 1] != '\n')
+        lines++;
+
+    num_line("Lines: ", lines, "");
+    num_line("Words: ", words, "");
+    num_line("Bytes: ", (unsigned int)matrixfs_size(index), "");
+}
+
+static void cmd_grep(const char *word, const char *path)
+{
+    if (!word[0] || !path[0])
+    {
+        print("Use: grep WORD FILE", C_ERR);
+        return;
+    }
+
+    int index = text_file(path, "grep");
+    if (index < 0)
+        return;
+
+    const char *at = matrixfs_read(index);
+    char line[256];
+    int shown = 0;
+
+    for (int n = 1; next_line(&at, line, sizeof(line)); n++)
+        if (contains_nocase(line, word))
+        {
+            char out[TERM_COLS + 1], num[12];
+            str_number(num, (unsigned int)n);
+            str_copy(out, num, sizeof(out));
+            str_append(out, ": ", sizeof(out));
+            str_append(out, line, sizeof(out));
+            print(out, C_TEXT);
+            shown++;
+        }
+
+    if (!shown)
+        print("(no lines with that)", C_DIM);
+}
+
+/* echo TEXT, echo TEXT > FILE (replace), echo TEXT >> FILE (add a line). */
+static void cmd_echo(const char *args)
+{
+    char text[INPUT_MAX + 1];
+    int i = 0, append = 0;
+    const char *target = 0;
+
+    for (; args[i]; i++)
+        if (args[i] == '>')
+        {
+            append = args[i + 1] == '>';
+            target = args + i + (append ? 2 : 1);
+            break;
+        }
+
+    str_copy(text, args, i + 1 < (int)sizeof(text) ? i + 1 : (int)sizeof(text));
+    int n = str_len(text);
+    while (n && text[n - 1] == ' ')
+        text[--n] = 0;
+
+    if (!target)
+    {
+        print(text, C_TEXT);
+        return;
+    }
+
+    char path[128];
+    next_word(target, path, sizeof(path));
+
+    int index = lookup(path);
+    if (index < 0)
+    {
+        char leaf[FS_NAME_MAX];
+        int dir = path[0] ? split_path(path, leaf, sizeof(leaf)) : -1;
+        if (dir >= 0)
+            index = matrixfs_create_file(dir, leaf, "");
+    }
+
+    if (index < 0 || matrixfs_is_directory(index))
+    {
+        print("echo: couldn't write that file", C_ERR);
+        return;
+    }
+
+    static char joined[16384];
+    joined[0] = 0;
+    if (append)
+    {
+        str_copy(joined, matrixfs_read(index), sizeof(joined));
+        if (joined[0] && joined[str_len(joined) - 1] != '\n')
+            str_append(joined, "\n", sizeof(joined));
+    }
+    str_append(joined, text, sizeof(joined));
+    str_append(joined, "\n", sizeof(joined));
+
+    if (!matrixfs_write(index, joined))
+        print("echo: the disk is full", C_ERR);
+}
+
+/* calc 2 * (3 + 4): whole numbers, + - * / % and brackets. */
+static const char *calc_at;
+static int calc_error;
+
+static long calc_expr(void);
+
+static void calc_space(void) { while (*calc_at == ' ') calc_at++; }
+
+static long calc_value(void)
+{
+    calc_space();
+
+    if (*calc_at == '(')
+    {
+        calc_at++;
+        long v = calc_expr();
+        calc_space();
+        if (*calc_at == ')')
+            calc_at++;
+        else
+            calc_error = 1;
+        return v;
+    }
+
+    if (*calc_at == '-')
+    {
+        calc_at++;
+        return -calc_value();
+    }
+
+    if (*calc_at < '0' || *calc_at > '9')
+    {
+        calc_error = 1;
+        return 0;
+    }
+
+    long v = 0;
+    while (*calc_at >= '0' && *calc_at <= '9')
+        v = v * 10 + (*calc_at++ - '0');
+    return v;
+}
+
+static long calc_term(void)
+{
+    long v = calc_value();
+
+    for (;;)
+    {
+        calc_space();
+        char op = *calc_at;
+        if (op != '*' && op != '/' && op != '%' && op != 'x')
+            return v;
+        calc_at++;
+        long r = calc_value();
+        if ((op == '/' || op == '%') && r == 0)
+        {
+            calc_error = 2;
+            return 0;
+        }
+        v = op == '/' ? v / r : op == '%' ? v % r : v * r;
+    }
+}
+
+static long calc_expr(void)
+{
+    long v = calc_term();
+
+    for (;;)
+    {
+        calc_space();
+        char op = *calc_at;
+        if (op != '+' && op != '-')
+            return v;
+        calc_at++;
+        long r = calc_term();
+        v = op == '+' ? v + r : v - r;
+    }
+}
+
+static void cmd_calc(const char *expr)
+{
+    calc_at = expr;
+    calc_error = 0;
+    long v = calc_expr();
+    calc_space();
+
+    if (!expr[0] || calc_error == 1 || *calc_at)
+    {
+        print("Use: calc 12 * (3 + 4)   (whole numbers: + - * / %)", C_ERR);
+        return;
+    }
+    if (calc_error == 2)
+    {
+        print("calc: can't divide by zero", C_ERR);
+        return;
+    }
+
+    char num[16], out[24];
+    str_number(num, (unsigned int)(v < 0 ? -v : v));
+    str_copy(out, v < 0 ? "-" : "", sizeof(out));
+    str_append(out, num, sizeof(out));
+    print(out, C_OK);
+}
+
+/* download URL [NAME]: saves it in /Downloads (shows how it's going). */
+static void cmd_download(const char *url, const char *name)
+{
+    if (!url[0])
+    {
+        print("Use: download URL [NAME]   (saved in /Downloads)", C_ERR);
+        return;
+    }
+
+    char full[300];
+    if (!contains_nocase(url, "://"))
+    {
+        str_copy(full, "http://", sizeof(full));
+        str_append(full, url, sizeof(full));
+    }
+    else
+        str_copy(full, url, sizeof(full));
+
+    /* The file's name: given, or the end of the address. */
+    char leaf[FS_NAME_MAX];
+    if (name[0])
+        str_copy(leaf, name, sizeof(leaf));
+    else
+    {
+        const char *last = full;
+        const char *p = full;
+        int slashes = 0;
+        for (; *p && *p != '?' && *p != '#'; p++)
+            if (*p == '/')
+            {
+                slashes++;
+                last = p + 1;
+            }
+        int n = (int)(p - last);
+        if (slashes < 3 || n <= 0)
+            str_copy(leaf, "download.html", sizeof(leaf));
+        else
+            str_copy(leaf, last, n + 1 < (int)sizeof(leaf) ? n + 1 : (int)sizeof(leaf));
+    }
+
+    int dir = matrixfs_find(FS_ROOT, "Downloads");
+    if (dir < 0)
+        dir = matrixfs_create_directory(FS_ROOT, "Downloads");
+    if (dir < 0)
+    {
+        print("download: no Downloads folder", C_ERR);
+        return;
+    }
+
+    say("Downloading ", full, C_DIM);
+    print("", C_TEXT);                              /* the progress line */
+    desktop_render_now();
+
+    int id = net_fetch(full, 0, 0);
+    struct app_fetch_info info;
+    unsigned int started = timer_ticks(), last_draw = 0;
+
+    for (;;)
+    {
+        net_poll();
+        net_fetch_result(id, &info, 0, 0);
+        if (info.state != FETCH_LOADING)
+            break;
+
+        if (timer_ticks() - started > 120 * TIMER_HZ)
+        {
+            info.state = FETCH_FAILED;
+            str_copy(info.error, "it took too long", sizeof(info.error));
+            break;
+        }
+
+        if (timer_ticks() - last_draw >= TIMER_HZ / 2)
+        {
+            char line[64], num[12];
+            str_copy(line, "  ", sizeof(line));
+            str_number(num, (unsigned int)info.length / 1024);
+            str_append(line, num, sizeof(line));
+            str_append(line, " KB so far...", sizeof(line));
+            str_copy(lines[line_count - 1], line, TERM_COLS + 1);
+            desktop_render_now();
+            last_draw = timer_ticks();
+        }
+
+        cpu_idle();
+    }
+
+    line_count--;                                   /* the progress line goes */
+
+    if (info.state != FETCH_DONE)
+    {
+        say("download: failed: ", info.error[0] ? info.error : "no answer", C_ERR);
+        return;
+    }
+    if (info.status != 200)
+    {
+        char num[12];
+        str_number(num, (unsigned int)info.status);
+        say("download: the site answered ", num, C_ERR);
+        return;
+    }
+
+    char *data = kmalloc((unsigned int)info.length + 1);
+    if (!data)
+    {
+        print("download: not enough memory", C_ERR);
+        return;
+    }
+    int n = net_fetch_result(id, &info, data, info.length);
+
+    /* Don't overwrite: "song.mp3" -> "song 2.mp3". */
+    char final[FS_NAME_MAX];
+    str_copy(final, leaf, sizeof(final));
+    for (int k = 2; matrixfs_find(dir, final) >= 0 && k < 100; k++)
+    {
+        char num[8], base[FS_NAME_MAX], ext[FS_NAME_MAX] = "";
+        int dot = -1;
+        for (int i = 0; leaf[i]; i++)
+            if (leaf[i] == '.')
+                dot = i;
+        str_copy(base, leaf, dot > 0 ? dot + 1 : (int)sizeof(base));
+        if (dot > 0)
+            str_copy(ext, leaf + dot, sizeof(ext));
+        str_number(num, (unsigned int)k);
+        str_copy(final, base, sizeof(final));
+        str_append(final, " ", sizeof(final));
+        str_append(final, num, sizeof(final));
+        str_append(final, ext, sizeof(final));
+    }
+
+    int index = matrixfs_create_file(dir, final, "");
+    if (index < 0 || (n > 0 && !matrixfs_write_bytes(index, data, (unsigned int)n)))
+    {
+        if (index >= 0)
+            matrixfs_delete(index);
+        print("download: couldn't save it (too big, or the disk is full)", C_ERR);
+    }
+    else
+    {
+        char line[TERM_COLS + 1], num[12];
+        str_copy(line, "Saved /Downloads/", sizeof(line));
+        str_append(line, final, sizeof(line));
+        str_append(line, " (", sizeof(line));
+        str_number(num, (unsigned int)n / 1024);
+        str_append(line, num, sizeof(line));
+        str_append(line, " KB)", sizeof(line));
+        print(line, C_OK);
+        sound_effect("notification");
+    }
+
+    kfree(data);
+}
+
+static void cmd_ps(void)
+{
+    int any = 0;
+
+    print("Windows and apps running:", C_DIM);
+    for (int i = 0; i < WIN_COUNT; i++)
+        if (windows[i].open)
+        {
+            char line[80];
+            str_copy(line, "  ", sizeof(line));
+            str_append(line, windows[i].title ? windows[i].title : "?", sizeof(line));
+            if (windows[i].minimized)
+                str_append(line, "  (minimized)", sizeof(line));
+            print(line, C_TEXT);
+            any = 1;
+        }
+
+    if (!any)
+        print("  (nothing open)", C_DIM);
+}
+
+static void cmd_kill(const char *name)
+{
+    for (int i = 0; i < app_count(); i++)
+        if (str_eq_nocase(app_name(i), name))
+        {
+            int pid = proc_for_app(i);
+            if (pid < 0)
+                say(app_name(i), " isn't running", C_ERR);
+            else
+            {
+                window_close(WIN_PROC(pid));
+                say("Closed ", app_name(i), C_OK);
+            }
+            return;
+        }
+
+    for (int i = 0; i < APP_COUNT; i++)
+        if (windows[i].title && str_eq_nocase(windows[i].title, name) && windows[i].open)
+        {
+            say("Closed ", windows[i].title, C_OK);
+            window_close(i);
+            return;
+        }
+
+    say("kill: nothing running called ", name, C_ERR);
+}
+
+static void cmd_history(void)
+{
+    int oldest = history_count > HISTORY ? history_count - HISTORY : 0;
+
+    for (int i = oldest; i < history_count; i++)
+    {
+        char line[TERM_COLS + 1], num[12];
+        str_number(num, (unsigned int)(i + 1));
+        str_copy(line, "  ", sizeof(line));
+        str_append(line, num, sizeof(line));
+        str_append(line, "  ", sizeof(line));
+        str_append(line, history[i % HISTORY], sizeof(line));
+        print(line, C_TEXT);
+    }
+}
+
+/* Tab: finish the command or file name being typed. */
+static const char *const command_names[] = {
+    "about", "apps", "calc", "cat", "cd", "clear", "cp", "date", "disk", "download",
+    "echo", "exit", "find", "grep", "head", "help", "history", "kill", "logout",
+    "ls", "mem", "mkdir", "mv", "net", "open", "ping", "play", "ps", "pwd", "rm",
+    "run", "sound", "touch", "tree", "uptime", "wallpaper", "wc", "whoami", "write",
+};
+
+static void complete(void)
+{
+    /* The word the cursor is at the end of. */
+    int start = input_cursor;
+    while (start > 0 && input[start - 1] != ' ')
+        start--;
+
+    char word[INPUT_MAX + 1];
+    str_copy(word, input + start, input_cursor - start + 1);
+
+    int first_word = 1;
+    for (int i = 0; i < start; i++)
+        if (input[i] != ' ')
+            first_word = 0;
+
+    char match[FS_NAME_MAX + 2] = "";
+    int matches = 0;
+    char options[TERM_COLS + 1] = "";
+
+    if (first_word)
+    {
+        for (unsigned int i = 0; i < sizeof(command_names) / sizeof(command_names[0]); i++)
+        {
+            char cut[32];
+            str_copy(cut, command_names[i], str_len(word) + 1);
+            if (str_eq_nocase(cut, word))
+            {
+                if (!matches)
+                    str_copy(match, command_names[i], sizeof(match));
+                else
+                {
+                    /* Keep the part they share. */
+                    int k = 0;
+                    while (match[k] && match[k] == command_names[i][k])
+                        k++;
+                    match[k] = 0;
+                }
+                matches++;
+                str_append(options, command_names[i], sizeof(options));
+                str_append(options, "  ", sizeof(options));
+            }
+        }
+        if (matches == 1)
+            str_append(match, " ", sizeof(match));
+    }
+    else
+    {
+        /* A path: complete the last part inside its folder. */
+        int slash = -1;
+        for (int i = 0; word[i]; i++)
+            if (word[i] == '/')
+                slash = i;
+
+        int dir = cwd;
+        if (slash == 0)
+            dir = FS_ROOT;
+        else if (slash > 0)
+        {
+            char folder[128];
+            str_copy(folder, word, slash + 1);
+            dir = matrixfs_resolve(cwd, folder);
+            if (dir < 0 || !matrixfs_is_directory(dir))
+                return;
+        }
+
+        const char *part = word + slash + 1;
+        int list[256];
+        int n = matrixfs_list(dir, list, 256);
+
+        for (int i = 0; i < n; i++)
+        {
+            const char *name = matrixfs_name(list[i]);
+            char cut[FS_NAME_MAX];
+            str_copy(cut, name, str_len(part) + 1);
+            if (!str_eq_nocase(cut, part))
+                continue;
+
+            if (!matches)
+                str_copy(match, name, sizeof(match));
+            else
+            {
+                int k = 0;
+                while (match[k] && lower(match[k]) == lower(name[k]))
+                    k++;
+                match[k] = 0;
+            }
+            matches++;
+            str_append(options, name, sizeof(options));
+            str_append(options, matrixfs_is_directory(list[i]) ? "/  " : "  ", sizeof(options));
+        }
+
+        if (matches == 1)
+        {
+            int index = matrixfs_find(dir, match);
+            str_append(match, matrixfs_is_directory(index) ? "/" : " ", sizeof(match));
+        }
+
+        /* Put the folder part back in front. */
+        char with_folder[INPUT_MAX + 1];
+        str_copy(with_folder, word, slash + 2);
+        str_append(with_folder, match, sizeof(with_folder));
+        str_copy(match, with_folder, sizeof(match));
+    }
+
+    if (!matches)
+        return;
+
+    if (matches > 1 && str_len(match) <= str_len(word))
+    {
+        print(options, C_DIM);                      /* show the choices */
+        return;
+    }
+
+    /* Replace the word with the completion. */
+    char rebuilt[INPUT_MAX + 1];
+    str_copy(rebuilt, input, start + 1);
+    str_append(rebuilt, match, sizeof(rebuilt));
+    int cursor = str_len(rebuilt);
+    str_append(rebuilt, input + input_cursor, sizeof(rebuilt));
+    str_copy(input, rebuilt, sizeof(input));
+    input_len = str_len(input);
+    input_cursor = cursor > input_len ? input_len : cursor;
+}
+
 static void run_command(void)
 {
     char prompt[200], command[24], name[128];
@@ -568,18 +1414,21 @@ static void run_command(void)
 
     if (str_eq_nocase(command, "help"))
     {
-        print("Files:    ls [FOLDER]   cd FOLDER | ..   pwd   cat FILE   touch FILE", C_TEXT);
-        print("          mkdir FOLDER   rm NAME   write FILE TEXT   open FILE", C_TEXT);
+        print("Files:    ls [FOLDER]   cd FOLDER | ..   pwd   tree [FOLDER]   find NAME", C_TEXT);
+        print("          cat FILE   head FILE [N]   wc FILE   grep WORD FILE", C_TEXT);
+        print("          touch FILE   mkdir FOLDER   rm NAME   cp FROM TO   mv FROM TO", C_TEXT);
+        print("          write FILE TEXT   echo TEXT [> FILE | >> FILE]   open FILE", C_TEXT);
         print("          Paths work too: cd Documents/Work   cat /System/About.txt", C_DIM);
         print("System:   mem   disk   date   uptime   whoami   wallpaper [NAME]", C_TEXT);
-        print("Network:  net   ping HOST", C_TEXT);
-        print("Apps:     apps   run NAME", C_TEXT);
-        print("Other:    about   clear   logout   exit", C_TEXT);
+        print("Network:  net   ping HOST   download URL [NAME]", C_TEXT);
+        print("Apps:     apps   run NAME   ps   kill NAME   play FILE   sound NAME", C_TEXT);
+        print("Other:    calc SUM   history   about   clear   logout   exit", C_TEXT);
+        print("Tab finishes names, Up / Down bring back commands.", C_DIM);
     }
     else if (str_eq_nocase(command, "about"))
     {
         char line[64], num[8];
-        print("MatrixOS 4.8 - MatrixBook desktop", C_ACCENT);
+        print("MatrixOS 4.9 - MatrixBook desktop", C_ACCENT);
         str_copy(line, "Display ", sizeof(line));
         str_number(num, (unsigned int)screen_width);
         str_append(line, num, sizeof(line));
@@ -732,6 +1581,68 @@ static void run_command(void)
             say("Starting ", app_name(found), C_OK);
         }
     }
+    else if (str_eq_nocase(command, "cp")) cmd_cp(name, rest);
+    else if (str_eq_nocase(command, "mv")) cmd_mv(name, rest);
+    else if (str_eq_nocase(command, "tree"))
+    {
+        int dir = name[0] ? lookup(name) : cwd;
+        char prefix[64] = "";
+
+        if (dir < 0 || !matrixfs_is_directory(dir))
+            say("tree: no folder called ", name, C_ERR);
+        else
+        {
+            char path[128];
+            matrixfs_path(dir, path, sizeof(path));
+            print(path, C_ACCENT);
+            tree_lines = 0;
+            tree(dir, prefix, 0);
+        }
+    }
+    else if (str_eq_nocase(command, "find"))
+    {
+        if (!name[0])
+            print("Use: find NAME   (part of a name is fine)", C_ERR);
+        else
+        {
+            found_count = 0;
+            find(cwd, name, 0);
+            if (!found_count)
+                print("(nothing found)", C_DIM);
+        }
+    }
+    else if (str_eq_nocase(command, "head")) cmd_head(name, rest);
+    else if (str_eq_nocase(command, "wc")) cmd_wc(name);
+    else if (str_eq_nocase(command, "grep")) cmd_grep(name, rest);
+    else if (str_eq_nocase(command, "echo")) cmd_echo(next_word(input, command, sizeof(command)));
+    else if (str_eq_nocase(command, "calc")) cmd_calc(next_word(input, command, sizeof(command)));
+    else if (str_eq_nocase(command, "download") || str_eq_nocase(command, "wget")) cmd_download(name, rest);
+    else if (str_eq_nocase(command, "ps")) cmd_ps();
+    else if (str_eq_nocase(command, "kill")) cmd_kill(name);
+    else if (str_eq_nocase(command, "history")) cmd_history();
+    else if (str_eq_nocase(command, "play"))
+    {
+        int index = lookup(name);
+        char full[256];
+
+        if (index < 0 || matrixfs_is_directory(index))
+            say("play: no file called ", name, C_ERR);
+        else
+        {
+            matrixfs_path(index, full, sizeof(full));
+            if (open_path(full) == 0)
+                say("Playing ", matrixfs_name(index), C_OK);
+            else
+                print("play: that isn't a song (WAV or MP3)", C_ERR);
+        }
+    }
+    else if (str_eq_nocase(command, "sound"))
+    {
+        if (!name[0])
+            print("Use: sound NAME   e.g. sound notification, sound error, sound login", C_ERR);
+        else if (!sound_effect(name))
+            print("sound: no such sound (or sounds are off / no sound card)", C_ERR);
+    }
     else if (str_eq_nocase(command, "clear")) line_count = 0;
     else if (str_eq_nocase(command, "logout")) desktop_logout();
     else if (str_eq_nocase(command, "exit")) window_close(APP_TERMINAL);
@@ -864,6 +1775,8 @@ void terminal_event(struct window *w, struct event *e)
             input_cursor = at;
         }
     }
+    else if (k == '\t')
+        complete();
     else if (k == KEY_COPY)
         clipboard_set(input, input_len);
     else

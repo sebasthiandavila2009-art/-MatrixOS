@@ -13,24 +13,32 @@
  * else is skipped (script and style contents too).
  *
  * Address bar: "example.com", "http://...", "home", "/Documents/page.html",
- * or some words to search the web. Enter to go.
+ * or some words to search the web (DuckDuckGo). Enter to go.
+ *
+ * 4.9: tabs (Ctrl+T, Ctrl+W, Ctrl+Tab), bookmarks (the star), history,
+ * downloads saved to /Downloads, simple CSS and tables, and the window can
+ * be resized and snapped.
  */
 #include "matrix.h"
 
 APP_WITH_MEMORY("Web", APP_ICON_WEB, 24);
 
-#define WIDTH     900
-#define HEIGHT    600
-#define BAR_H     58
+static int WIDTH = 900, HEIGHT = 600;    /* the window: it can be resized */
+#define TAB_H     36
+#define TOOL_H    58
+#define BAR_H     (TAB_H + TOOL_H)
+#define TOOL_CY   (TAB_H + TOOL_H / 2)
 #define MARGIN    40
 #define MAX_PAGE  (512 * 1024)
 #define MAX_BOXES 16000
 #define MAX_LINKS 2000
 #define POOL_SIZE 400000
 #define URL_MAX   512
-#define SEARCH    "https://www.google.com/search?q="
+#define SEARCH    "https://lite.duckduckgo.com/lite/?q="
 #define SIMPLIFY  "http://frogfind.com/read.php?a="
 #define HOME      "/System/Web/home.html"
+#define BOOKMARKS "/System/Web/bookmarks.txt"
+#define HISTORY   "/System/Web/history.txt"
 
 enum { BOX_TEXT, BOX_RULE, BOX_BULLET, BOX_BACK, BOX_INPUT, BOX_BUTTON, BOX_CHECK, BOX_SELECT, BOX_IMAGE };
 
@@ -134,6 +142,22 @@ static char path[URL_MAX] = HOME;   /* the page shown: a disk path or http:// ad
 static char history[32][URL_MAX];
 static int history_len = 0, history_pos = -1;
 
+/* Tabs: the one shown uses the variables above; the others are kept here. */
+#define MAX_TABS 8
+struct tab
+{
+    char path[URL_MAX];
+    char title[96];
+    char history[32][URL_MAX];
+    int history_len, history_pos;
+    int scroll;
+    char *html;                 /* its page, kept so switching back is instant */
+    int html_ok;
+};
+static struct tab tabs[MAX_TABS];
+static int tab_count = 1, tab_current = 0;
+static int bookmarked = 0;          /* is the page shown in the bookmarks? */
+
 static int editing = 0;
 static char address[URL_MAX];
 
@@ -145,6 +169,7 @@ static struct app_fetch_info fetch_info;
 
 static void resolve_link(const char *href, const char *from, char *out, int max);
 static int is_web(const char *p);
+static int is_bookmarked(const char *url);
 static void next_picture(void);
 static void file_page(const char *url, int keep);
 struct webimg;
@@ -198,10 +223,18 @@ static int hover(int x, int y, int w, int h)
 struct style
 {
     int font, bold, italic, underline, pre, code, link, heading;
+    u32 color;                  /* CSS colour, if has_color */
+    int has_color, link_colored;
+    int align;                  /* 0 left, 2 centre, 3 right */
+    u32 bg;                     /* the background it's on (for readable text) */
+    int big;                    /* CSS font-size: 1 larger, 2 heading size */
+    int hidden;                 /* display: none on something that may be left open (<p>, <li>) */
 };
 
 static int cursor_x, cursor_y, line_h, line_start;
 static int right_edge;
+static int block_left = MARGIN;     /* left side of the current block (a table cell, a quote) */
+static int cur_align;               /* how the current line lines up */
 static int list_depth, list_number[8], list_ordered[8];
 static int pending_space;
 static int back_box = -1;           /* background box of an open <pre> */
@@ -209,19 +242,29 @@ static int line_first_box, line_pad;    /* for lines with form boxes in them */
 
 static int font_for(struct style *s)
 {
-    if (s->heading == 1) return FONT_TITLE;
-    if (s->heading) return FONT_UI_BOLD;
+    if (s->heading == 1 || (s->big == 2 && !s->pre && !s->code)) return FONT_TITLE;
+    if (s->heading || s->big == 1) return FONT_UI_BOLD;
     if (s->pre || s->code) return FONT_MONO;
     return s->bold ? FONT_UI_BOLD : FONT_UI;
 }
 
 static int left_edge(void)
 {
-    return MARGIN + list_depth * 26;
+    return block_left + list_depth * 26;
 }
 
 static void new_line(void)
 {
+    /* Centred or right-aligned text: move the finished line over. */
+    if (cur_align >= 2 && cursor_x > line_start && cursor_x < right_edge)
+    {
+        int shift = cur_align == 2 ? (right_edge - cursor_x) / 2 : right_edge - cursor_x;
+
+        for (int i = line_first_box; i < box_count; i++)
+            if (boxes[i].type != BOX_BACK || boxes[i].h)
+                boxes[i].x = (short)(boxes[i].x + shift);
+    }
+
     if (cursor_x > line_start)
         cursor_y += line_h;
     cursor_x = line_start = left_edge();
@@ -257,13 +300,26 @@ static struct box *add_box(int type, int x, int y, int w, int h, u32 color)
     return b;
 }
 
+static u32 readable(u32 want, u32 bg);
+
 static u32 color_for(struct style *s)
 {
-    if (s->link >= 0) return theme.accent;
-    if (s->italic) return mix(theme.text, theme.accent, 110);
-    if (s->heading == 2) return theme.accent;
-    if (s->heading) return theme.text;
-    return s->code || s->pre ? mix(theme.text, 0xFF6EB4, 70) : theme.text;
+    u32 c;
+
+    if (s->link >= 0)
+        c = s->link_colored ? s->color : theme.accent;
+    else if (s->has_color)
+        c = s->color;
+    else if (s->italic)
+        c = mix(theme.text, theme.accent, 110);
+    else if (s->heading == 2)
+        c = theme.accent;
+    else if (s->heading)
+        c = theme.text;
+    else
+        c = s->code || s->pre ? mix(theme.text, 0xFF6EB4, 70) : theme.text;
+
+    return readable(c, s->bg);
 }
 
 static void add_word(const char *w, int n, struct style *s)
@@ -449,6 +505,9 @@ static void add_text(const char *t, int n, struct style *s)
     char buf[1024];
     int len = 0;
 
+    if (s->hidden)
+        return;
+
     if (n > 1000)
     {
         /* Long runs of text: lay them out a piece at a time. */
@@ -565,6 +624,535 @@ static int attribute_text(const char *tag, int n, const char *name, char *out, i
         return 0;
     decode(raw, str_len(raw), out, max - 4);
     return 1;
+}
+
+
+/* ---------- CSS (the simple parts) ---------- */
+
+/*
+ * Rules from <style> blocks, style sheets (<link rel=stylesheet>) and
+ * style="" attributes. Only simple selectors are used: tag, .class, #id
+ * and tag.class (rules with spaces, >, :hover and so on are skipped, so a
+ * rule meant for a few elements never lands on all of them). Understood:
+ * display: none, color, background(-color), font-weight, font-style,
+ * font-size (big or not), text-decoration, text-align, visibility: hidden.
+ */
+struct css_props
+{
+    signed char display;        /* 0 not set, 1 none, 2 block, 3 inline */
+    signed char bold, italic, underline;    /* 0 not set, 1 on, 2 off */
+    signed char align;          /* 0 not set, 1 left, 2 center, 3 right */
+    signed char big;            /* 0 not set, 1 larger, 2 heading size */
+    unsigned char has_color, has_bg;
+    u32 color, bg;
+};
+
+struct css_rule
+{
+    char tag[12];
+    char cls[2][28];
+    char id[28];
+    struct css_props p;
+};
+
+#define MAX_RULES  800
+#define CSS_MAX    (320 * 1024)
+#define MAX_SHEETS 6
+
+static struct css_rule rules[MAX_RULES];
+static int rule_count;
+static char css_text[CSS_MAX + 1];      /* style sheets that came from the internet */
+static int css_len;
+static char sheet_urls[MAX_SHEETS][IMG_URL];
+static int sheet_count, sheet_next, sheet_fetch_id = -1;
+static u32 page_bg;                     /* the page's background colour */
+
+static int hexval(int c)
+{
+    c = lower(c);
+    return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+}
+
+static int is_space(int c) { return c == ' ' || c == '\n' || c == '\t' || c == '\r' || c == '\f'; }
+
+/* A colour: #rgb, #rrggbb, rgb(...), or a name. 1 = understood (transparent = 0). */
+static int parse_color(const char *v, int n, u32 *out)
+{
+    while (n > 0 && is_space(*v)) { v++; n--; }
+    while (n > 0 && is_space(v[n - 1])) n--;
+
+    if (n >= 4 && v[0] == '#')
+    {
+        int digits = 0;
+        while (digits + 1 < n && hexval(v[digits + 1]) >= 0)
+            digits++;
+        if (digits == 3 || digits == 4)
+        {
+            *out = (u32)(hexval(v[1]) * 17) << 16 | (u32)(hexval(v[2]) * 17) << 8 | (u32)(hexval(v[3]) * 17);
+            return 1;
+        }
+        if (digits == 6 || digits == 8)
+        {
+            u32 c = 0;
+            for (int i = 1; i <= 6; i++)
+                c = c << 4 | (u32)hexval(v[i]);
+            *out = c;
+            return 1;
+        }
+        return 0;
+    }
+
+    if (n > 4 && (starts_with(v, "rgb(") || starts_with(v, "rgba(")))
+    {
+        int part[4] = { 0, 0, 0, 255 }, k = 0, i = v[3] == 'a' ? 5 : 4;
+        int percent = 0;
+        while (i < n && k < 4)
+        {
+            while (i < n && (is_space(v[i]) || v[i] == ',' || v[i] == '/'))
+                i++;
+            int val = 0, any = 0, frac = 0, fd = 0;
+            while (i < n && v[i] >= '0' && v[i] <= '9')
+                val = val * 10 + v[i++] - '0', any = 1;
+            if (i < n && v[i] == '.')
+                for (i++; i < n && v[i] >= '0' && v[i] <= '9'; i++)
+                    if (fd < 2) { frac = frac * 10 + v[i] - '0'; fd++; }
+            if (!any && !fd)
+                break;
+            percent = i < n && v[i] == '%';
+            if (percent)
+                i++;
+            if (k == 3)
+                val = percent ? val * 255 / 100 : (val * 100 + (fd == 1 ? frac * 10 : frac)) * 255 / 100;
+            else if (percent)
+                val = val * 255 / 100;
+            part[k++] = val > 255 ? 255 : val;
+        }
+        if (k < 3)
+            return 0;
+        if (part[3] < 40)
+            return 0;                   /* (nearly) see-through: as if not set */
+        *out = (u32)part[0] << 16 | (u32)part[1] << 8 | (u32)part[2];
+        return 1;
+    }
+
+    static const struct { const char *name; u32 rgb; } names[] = {
+        { "black", 0x000000 }, { "white", 0xFFFFFF }, { "red", 0xFF0000 }, { "green", 0x008000 },
+        { "blue", 0x0000FF }, { "gray", 0x808080 }, { "grey", 0x808080 }, { "silver", 0xC0C0C0 },
+        { "navy", 0x000080 }, { "maroon", 0x800000 }, { "purple", 0x800080 }, { "teal", 0x008080 },
+        { "olive", 0x808000 }, { "orange", 0xFFA500 }, { "yellow", 0xFFFF00 }, { "lime", 0x00FF00 },
+        { "aqua", 0x00FFFF }, { "fuchsia", 0xFF00FF }, { "darkgray", 0xA9A9A9 }, { "darkgrey", 0xA9A9A9 },
+        { "lightgray", 0xD3D3D3 }, { "lightgrey", 0xD3D3D3 }, { "whitesmoke", 0xF5F5F5 },
+        { "darkblue", 0x00008B }, { "darkred", 0x8B0000 }, { "darkgreen", 0x006400 },
+        { "gold", 0xFFD700 }, { "pink", 0xFFC0CB }, { "brown", 0xA52A2A }, { "beige", 0xF5F5DC },
+        { "ivory", 0xFFFFF0 }, { "linen", 0xFAF0E6 }, { "snow", 0xFFFAFA }, { "dimgray", 0x696969 },
+        { "steelblue", 0x4682B4 }, { "royalblue", 0x4169E1 }, { "crimson", 0xDC143C },
+    };
+    for (unsigned int i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+        if (str_len(names[i].name) == n && starts_with(v, names[i].name))
+        {
+            *out = names[i].rgb;
+            return 1;
+        }
+    return 0;
+}
+
+/* "16px", "1.5em", "x-large" -> 2 heading size, 1 larger, 0 normal. */
+static int font_size_class(const char *v, int n)
+{
+    if (starts_with(v, "xx-large") || starts_with(v, "x-large") || starts_with(v, "xxx-large"))
+        return 2;
+    if (starts_with(v, "large") || starts_with(v, "larger"))
+        return 1;
+
+    int whole = 0, frac = 0, i = 0;
+    while (i < n && v[i] >= '0' && v[i] <= '9')
+        whole = whole * 10 + v[i++] - '0';
+    if (i < n && v[i] == '.')
+        for (i++; i < n && v[i] >= '0' && v[i] <= '9'; i++)
+            if (frac < 10) frac = frac * 10 + v[i] - '0';
+    int tenths = whole * 10 + (frac >= 10 ? frac / 10 : frac);
+
+    if (starts_with(v + i, "px"))
+        return whole >= 26 ? 2 : whole >= 19 ? 1 : 0;
+    if (starts_with(v + i, "pt"))
+        return whole >= 20 ? 2 : whole >= 14 ? 1 : 0;
+    if (starts_with(v + i, "em") || starts_with(v + i, "rem") || v[i] == '%')
+    {
+        if (v[i] == '%')
+            tenths = whole / 10;
+        return tenths >= 16 ? 2 : tenths >= 12 ? 1 : 0;
+    }
+    return 0;
+}
+
+/* "color: red; display: none" -> props. */
+static void parse_decls(const char *d, int n, struct css_props *p)
+{
+    int i = 0;
+
+    while (i < n)
+    {
+        while (i < n && (is_space(d[i]) || d[i] == ';'))
+            i++;
+        int ns = i;
+        while (i < n && d[i] != ':' && d[i] != ';')
+            i++;
+        int ne = i;
+        if (i >= n || d[i] != ':')
+        {
+            while (i < n && d[i] != ';') i++;
+            continue;
+        }
+        i++;
+        while (i < n && is_space(d[i]))
+            i++;
+        int vs = i;
+        int paren = 0;
+        while (i < n && (d[i] != ';' || paren))
+        {
+            if (d[i] == '(') paren++;
+            if (d[i] == ')' && paren) paren--;
+            i++;
+        }
+        int ve = i;
+        while (ne > ns && is_space(d[ne - 1])) ne--;
+        while (ve > vs && is_space(d[ve - 1])) ve--;
+
+        /* Drop "!important". */
+        for (int k = vs; k < ve; k++)
+            if (d[k] == '!')
+            {
+                ve = k;
+                while (ve > vs && is_space(d[ve - 1])) ve--;
+                break;
+            }
+
+        const char *name = d + ns, *v = d + vs;
+        int nl = ne - ns, vl = ve - vs;
+        #define PROP(s) (nl == str_len(s) && starts_with(name, s))
+
+        if (PROP("display"))
+            p->display = starts_with(v, "none") ? 1 : (starts_with(v, "inline") ? 3 :
+                         (starts_with(v, "block") || starts_with(v, "flex") || starts_with(v, "grid") ||
+                          starts_with(v, "list-item") || starts_with(v, "table")) ? 2 : p->display);
+        else if (PROP("visibility"))
+        {
+            if (starts_with(v, "hidden"))
+                p->display = 1;
+        }
+        else if (PROP("color"))
+        {
+            u32 c;
+            if (parse_color(v, vl, &c)) { p->color = c; p->has_color = 1; }
+        }
+        else if (PROP("background-color") || PROP("background"))
+        {
+            /* The colour among the values (background: url(x) #fff no-repeat). */
+            u32 c;
+            int k = 0;
+            while (k < vl)
+            {
+                while (k < vl && is_space(v[k])) k++;
+                int s0 = k, par = 0;
+                while (k < vl && (!is_space(v[k]) || par))
+                {
+                    if (v[k] == '(') par++;
+                    if (v[k] == ')' && par) par--;
+                    k++;
+                }
+                if (k > s0 && parse_color(v + s0, k - s0, &c))
+                {
+                    p->bg = c;
+                    p->has_bg = 1;
+                    break;
+                }
+                if (k - s0 >= 11 && starts_with(v + s0, "transparent"))
+                    break;
+            }
+        }
+        else if (PROP("font-weight"))
+            p->bold = (starts_with(v, "bold") || (v[0] >= '6' && v[0] <= '9' && vl == 3)) ? 1 : 2;
+        else if (PROP("font-style"))
+            p->italic = starts_with(v, "italic") || starts_with(v, "oblique") ? 1 : 2;
+        else if (PROP("text-decoration") || PROP("text-decoration-line"))
+            p->underline = contains(v, "underline") && !starts_with(v, "none") ? 1 : 2;
+        else if (PROP("text-align"))
+            p->align = starts_with(v, "center") ? 2 : starts_with(v, "right") || starts_with(v, "end") ? 3 : 1;
+        else if (PROP("font-size"))
+        {
+            int big = font_size_class(v, vl);
+            p->big = big ? (signed char)big : 3;          /* 3: explicitly normal */
+        }
+        else if (PROP("font"))
+        {
+            /* font: bold 20px sans-serif */
+            if (contains(v, "bold"))
+                p->bold = 1;
+            for (int k = 0; k < vl; k++)
+                if (v[k] >= '0' && v[k] <= '9' && (k == 0 || is_space(v[k - 1])))
+                {
+                    int big = font_size_class(v + k, vl - k);
+                    if (big) p->big = (signed char)big;
+                    break;
+                }
+        }
+        #undef PROP
+    }
+}
+
+/* Later settings win. */
+static void merge_props(struct css_props *to, const struct css_props *from)
+{
+    if (from->display) to->display = from->display;
+    if (from->bold) to->bold = from->bold;
+    if (from->italic) to->italic = from->italic;
+    if (from->underline) to->underline = from->underline;
+    if (from->align) to->align = from->align;
+    if (from->big) to->big = from->big;
+    if (from->has_color) { to->has_color = 1; to->color = from->color; }
+    if (from->has_bg) { to->has_bg = 1; to->bg = from->bg; }
+}
+
+/* One simple selector ("div.note", ".x", "#main", "p") -> a rule; 0 if it isn't simple. */
+static int parse_selector(const char *s, int n, struct css_rule *r)
+{
+    while (n > 0 && is_space(*s)) { s++; n--; }
+    while (n > 0 && is_space(s[n - 1])) n--;
+    if (n <= 0)
+        return 0;
+
+    r->tag[0] = r->cls[0][0] = r->cls[1][0] = r->id[0] = 0;
+    int i = 0, classes = 0;
+
+    while (i < n)
+    {
+        char kind = 't';
+        if (s[i] == '.' || s[i] == '#')
+            kind = s[i++];
+        else if (i > 0)
+            return 0;
+
+        int st = i;
+        while (i < n && ((s[i] >= 'a' && s[i] <= 'z') || (s[i] >= 'A' && s[i] <= 'Z') ||
+                         (s[i] >= '0' && s[i] <= '9') || s[i] == '-' || s[i] == '_'))
+            i++;
+        int len = i - st;
+        if (len <= 0)
+        {
+            if (kind == 't' && s[i] == '*' && n == 1)
+                return 0;               /* "*": everything; not worth it */
+            return 0;
+        }
+
+        char *to = kind == 't' ? r->tag : kind == '#' ? r->id : classes < 2 ? r->cls[classes++] : 0;
+        int max = kind == 't' ? 12 : 28;
+        if (!to || len >= max)
+            return 0;
+        for (int k = 0; k < len; k++)
+            to[k] = (char)lower(s[st + k]);
+        to[len] = 0;
+    }
+
+    /* html, body: the page background lives there. */
+    return 1;
+}
+
+static void parse_css(const char *t, int n)
+{
+    int i = 0;
+
+    while (i < n && rule_count < MAX_RULES)
+    {
+        while (i < n && is_space(t[i]))
+            i++;
+        if (i >= n)
+            break;
+
+        if (t[i] == '/' && i + 1 < n && t[i + 1] == '*')
+        {
+            i += 2;
+            while (i + 1 < n && !(t[i] == '*' && t[i + 1] == '/'))
+                i++;
+            i += 2;
+            continue;
+        }
+
+        if (t[i] == '<' || t[i] == '-' || t[i] == '}')
+        {
+            i++;                        /* <!-- -->, stray braces */
+            continue;
+        }
+
+        if (t[i] == '@')
+        {
+            /* @media, @font-face ...: skip the whole block (or the statement). */
+            while (i < n && t[i] != '{' && t[i] != ';')
+                i++;
+            if (i < n && t[i] == '{')
+            {
+                int nest = 0;
+                for (; i < n; i++)
+                {
+                    if (t[i] == '{') nest++;
+                    else if (t[i] == '}' && --nest == 0) { i++; break; }
+                }
+            }
+            else
+                i++;
+            continue;
+        }
+
+        int sel = i;
+        while (i < n && t[i] != '{' && t[i] != '}')
+            i++;
+        if (i >= n || t[i] == '}')
+        {
+            i++;
+            continue;
+        }
+        int sel_end = i++;
+        int dec = i;
+        while (i < n && t[i] != '}')
+            i++;
+        int dec_end = i++;
+
+        struct css_props props = { 0 };
+        parse_decls(t + dec, dec_end - dec, &props);
+        if (!props.display && !props.bold && !props.italic && !props.underline && !props.align &&
+            !props.big && !props.has_color && !props.has_bg)
+            continue;
+
+        /* "a, b, c { }": each selector on its own. */
+        int s0 = sel;
+        for (int k = sel; k <= sel_end && rule_count < MAX_RULES; k++)
+            if (k == sel_end || t[k] == ',')
+            {
+                struct css_rule *r = &rules[rule_count];
+                if (parse_selector(t + s0, k - s0, r))
+                {
+                    r->p = props;
+                    rule_count++;
+                }
+                s0 = k + 1;
+            }
+    }
+}
+
+/* All the CSS for this page: style sheets, then <style> blocks. */
+static void collect_css(void)
+{
+    rule_count = 0;
+    parse_css(css_text, css_len);
+
+    for (const char *p = page; *p; p++)
+        if (*p == '<' && starts_with(p + 1, "style"))
+        {
+            while (*p && *p != '>')
+                p++;
+            if (!*p)
+                break;
+            const char *start = ++p;
+            while (*p && !starts_with(p, "</style"))
+                p++;
+            parse_css(start, (int)(p - start));
+            if (!*p)
+                break;
+        }
+}
+
+/* Is word one of the classes in "a b c"? */
+static int has_class(const char *list, const char *word)
+{
+    int k = str_len(word);
+
+    for (const char *p = list; *p; )
+    {
+        while (*p && is_space(*p))
+            p++;
+        const char *s = p;
+        while (*p && !is_space(*p))
+            p++;
+        if (p - s == k)
+        {
+            int same = 1;
+            for (int i = 0; i < k; i++)
+                if (lower(s[i]) != word[i])
+                    same = 0;
+            if (same)
+                return 1;
+        }
+    }
+    return 0;
+}
+
+/* What CSS says about this element (tag name, then the tag's text for its attributes). */
+static void element_props(const char *name, int name_len, const char *tag, int n, struct css_props *out)
+{
+    char cls[160], id[40], st[512];
+    int have_cls = attribute(tag, n, "class", cls, sizeof(cls));
+    int have_id = attribute(tag, n, "id", id, sizeof(id));
+
+    for (int i = 0; id[i] && have_id; i++)
+        id[i] = (char)lower(id[i]);
+
+    for (int r = 0; r < rule_count; r++)
+    {
+        struct css_rule *rule = &rules[r];
+
+        if (rule->tag[0] && (str_len(rule->tag) != name_len || !starts_with(name, rule->tag)))
+            continue;
+        if (rule->id[0] && (!have_id || !str_eq(rule->id, id)))
+            continue;
+        if (rule->cls[0][0] && (!have_cls || !has_class(cls, rule->cls[0])))
+            continue;
+        if (rule->cls[1][0] && (!have_cls || !has_class(cls, rule->cls[1])))
+            continue;
+        merge_props(out, &rule->p);
+    }
+
+    /* Old-style attributes. */
+    char v[40];
+    u32 c;
+    if (attribute(tag, n, "bgcolor", v, sizeof(v)) && parse_color(v, str_len(v), &c))
+    {
+        out->bg = c;
+        out->has_bg = 1;
+    }
+    if (name_len == 4 && starts_with(name, "font") && attribute(tag, n, "color", v, sizeof(v)) &&
+        parse_color(v, str_len(v), &c))
+    {
+        out->color = c;
+        out->has_color = 1;
+    }
+    if (attribute(tag, n, "align", v, sizeof(v)) && name_len != 3 && name_len != 5)  /* not img / table */
+        out->align = starts_with(v, "center") || starts_with(v, "middle") ? 2 : starts_with(v, "right") ? 3 : 1;
+    if (has_attr(tag, n, "hidden") && !(name_len == 5 && starts_with(name, "input")))
+        out->display = 1;
+
+    /* style="...": last, so it wins. */
+    if (attribute(tag, n, "style", st, sizeof(st)))
+    {
+        struct css_props inl = { 0 };
+        parse_decls(st, str_len(st), &inl);
+        merge_props(out, &inl);
+    }
+}
+
+/* How bright a colour looks, 0..255. */
+static int brightness(u32 c)
+{
+    return (int)(((c >> 16) & 255) * 299 + ((c >> 8) & 255) * 587 + (c & 255) * 114) / 1000;
+}
+
+/* A text colour that can be read on bg: the one asked for, unless it's too close. */
+static u32 readable(u32 want, u32 bg)
+{
+    int a = brightness(want), b = brightness(bg);
+    int diff = a > b ? a - b : b - a;
+
+    if (diff >= 70)
+        return want;
+    return b > 140 ? 0x1A1F29 : 0xE8ECF4;
 }
 
 /* Put a box of w x h into the line of text, like a word. */
@@ -941,6 +1529,9 @@ static void image_tag(const char *tag, int n, struct style *st)
 {
     char src[IMG_URL], alt[96];
 
+    if (st->hidden)
+        return;
+
     if ((!attribute(tag, n, "src", src, sizeof(src)) || !src[0] || starts_with(src, "data:image/gif") ||
          starts_with(src, "data:image/svg")) && !attribute(tag, n, "data-src", src, sizeof(src)))
         src[0] = 0;
@@ -1014,10 +1605,481 @@ static void image_tag(const char *tag, int n, struct style *st)
     }
 }
 
+/* ---------- elements: styles that last until the element ends ---------- */
+
+#define MAX_FRAMES 96
+
+struct frame
+{
+    char tag[12];
+    struct style saved;         /* the style before the element */
+    int back_box, back_y;       /* its background box (being stretched), -1 = none */
+    int made_block;             /* display: block on something inline */
+    int saved_left, saved_right, edges;
+};
+
+static struct frame frames[MAX_FRAMES];
+static int frame_count;
+
+static int name_is(const char *name, int nl, const char *word)
+{
+    int k = str_len(word);
+    if (k != nl)
+        return 0;
+    for (int i = 0; i < k; i++)
+        if (lower(name[i]) != word[i])
+            return 0;
+    return 1;
+}
+
+static int is_void(const char *name, int nl)
+{
+    static const char *const v[] = { "img", "br", "hr", "input", "meta", "link", "wbr", "source", "col",
+                                     "area", "base", "embed", "param", "track", "keygen" };
+    for (unsigned int i = 0; i < sizeof(v) / sizeof(v[0]); i++)
+        if (name_is(name, nl, v[i]))
+            return 1;
+    return 0;
+}
+
+/* Elements whose contents this browser handles itself (or skips). */
+static int no_frame(const char *name, int nl)
+{
+    static const char *const v[] = { "script", "style", "title", "select", "textarea", "option",
+                                     "svg", "noscript", "template", "iframe", "head", "!--" };
+    if (name[0] == '!' || name[0] == '?')
+        return 1;
+    for (unsigned int i = 0; i < sizeof(v) / sizeof(v[0]); i++)
+        if (name_is(name, nl, v[i]))
+            return 1;
+    return 0;
+}
+
+static int is_block(const char *name, int nl)
+{
+    static const char *const v[] = { "div", "p", "section", "article", "header", "footer", "nav", "main",
+                                     "aside", "ul", "ol", "li", "h1", "h2", "h3", "h4", "h5", "h6", "table",
+                                     "tr", "td", "th", "form", "blockquote", "pre", "center", "figure",
+                                     "dd", "dt", "dl", "body", "html", "address", "details", "summary",
+                                     "fieldset", "caption", "figcaption" };
+    for (unsigned int i = 0; i < sizeof(v) / sizeof(v[0]); i++)
+        if (name_is(name, nl, v[i]))
+            return 1;
+    return 0;
+}
+
+/* Tags that may be left open: hiding one of those can't skip to its end safely. */
+static int may_stay_open(const char *name, int nl)
+{
+    return name_is(name, nl, "p") || name_is(name, nl, "li") || name_is(name, nl, "td") ||
+           name_is(name, nl, "th") || name_is(name, nl, "tr") || name_is(name, nl, "dt") ||
+           name_is(name, nl, "dd") || name_is(name, nl, "body") || name_is(name, nl, "html") ||
+           name_is(name, nl, "tbody") || name_is(name, nl, "thead");
+}
+
+/* Jump past the end of a hidden element (counting ones of the same name inside it). */
+static const char *skip_element(const char *name, int nl, const char *p)
+{
+    int nest = 1;
+
+    for (; *p; p++)
+    {
+        if (*p != '<')
+            continue;
+        int closing = p[1] == '/';
+        const char *q = p + 1 + closing;
+        int same = 1;
+        for (int i = 0; i < nl; i++)
+            if (lower(q[i]) != lower(name[i]))
+                same = 0;
+        if (!same || !(q[nl] == '>' || is_space(q[nl]) || q[nl] == '/'))
+            continue;
+        if (!closing)
+            nest++;
+        else if (--nest == 0)
+        {
+            while (*p && *p != '>')
+                p++;
+            return *p ? p + 1 : p;
+        }
+    }
+    return p;
+}
+
+static void finish_frame(struct frame *f, struct style *s)
+{
+    if (f->back_box >= 0 && f->back_box < box_count)
+    {
+        new_line();
+        int h = cursor_y - f->back_y + 4;
+        boxes[f->back_box].h = (short)(h > 0 ? h : 1);
+        cursor_y += 6;
+    }
+    if (f->made_block)
+        new_line();
+    *s = f->saved;
+    if (f->edges)
+    {
+        new_line();
+        block_left = f->saved_left;
+        right_edge = f->saved_right;
+        cursor_x = line_start = left_edge();
+    }
+    cur_align = s->align;
+}
+
+/* An element ends: back to the style from before it (and before anything left open inside it). */
+static void pop_frames(const char *name, int nl, struct style *s)
+{
+    for (int i = frame_count - 1; i >= 0 && i >= frame_count - 24; i--)
+        if (name_is(name, nl, frames[i].tag))
+        {
+            while (frame_count > i)
+                finish_frame(&frames[--frame_count], s);
+            return;
+        }
+}
+
+/* <p> inside <p>, <li> after <li>...: the first one ends there. */
+static void auto_close(const char *name, int nl, struct style *s)
+{
+    if (!frame_count)
+        return;
+
+    const char *top = frames[frame_count - 1].tag;
+
+    if ((name_is(name, nl, "p") || name_is(name, nl, "dt") || name_is(name, nl, "dd")) &&
+        str_eq(top, name_is(name, nl, "p") ? "p" : top) &&
+        (str_eq(top, "p") || str_eq(top, "dt") || str_eq(top, "dd")))
+        finish_frame(&frames[--frame_count], s);
+    else if (name_is(name, nl, "li"))
+    {
+        for (int i = frame_count - 1; i >= 0 && i >= frame_count - 4; i--)
+        {
+            if (str_eq(frames[i].tag, "li"))
+            {
+                while (frame_count > i)
+                    finish_frame(&frames[--frame_count], s);
+                return;
+            }
+            if (str_eq(frames[i].tag, "ul") || str_eq(frames[i].tag, "ol"))
+                return;
+        }
+    }
+    else if (name_is(name, nl, "td") || name_is(name, nl, "th") || name_is(name, nl, "tr"))
+    {
+        int want_row = name_is(name, nl, "tr");
+        for (int i = frame_count - 1; i >= 0 && i >= frame_count - 6; i--)
+        {
+            const char *t = frames[i].tag;
+            if (str_eq(t, "table") || str_eq(t, "tbody") || str_eq(t, "thead"))
+                return;
+            if ((!want_row && (str_eq(t, "td") || str_eq(t, "th"))) || (want_row && str_eq(t, "tr")))
+            {
+                while (frame_count > i)
+                    finish_frame(&frames[--frame_count], s);
+                return;
+            }
+            if (want_row && (str_eq(t, "td") || str_eq(t, "th")))
+                continue;
+        }
+    }
+}
+
+/* An element starts: its CSS takes effect until it ends. */
+static void push_frame(const char *name, int nl, const struct style *before, const struct css_props *cp,
+                       struct style *s)
+{
+    if (frame_count >= MAX_FRAMES)
+        return;
+
+    struct frame *f = &frames[frame_count++];
+    int k = nl < 11 ? nl : 11;
+    for (int i = 0; i < k; i++)
+        f->tag[i] = (char)lower(name[i]);
+    f->tag[k] = 0;
+    f->saved = *before;
+    f->back_box = -1;
+    f->made_block = 0;
+    f->edges = 0;
+
+    int block = is_block(name, nl);
+
+    if (cp->display == 2 && !block)
+    {
+        new_line();
+        f->made_block = 1;
+        block = 1;
+    }
+
+    if (cp->bold) s->bold = cp->bold == 1;
+    if (cp->italic) s->italic = cp->italic == 1;
+    if (cp->underline) s->underline = cp->underline == 1;
+    if (cp->align) s->align = cp->align == 1 ? 0 : cp->align;
+    if (cp->big) s->big = cp->big == 3 ? 0 : cp->big;
+    if (cp->has_color)
+    {
+        s->color = cp->color;
+        s->has_color = 1;
+        if (s->link >= 0)
+            s->link_colored = 1;
+    }
+
+    if (cp->has_bg && cp->bg != s->bg)
+    {
+        if (name_is(name, nl, "body") || name_is(name, nl, "html"))
+        {
+            page_bg = cp->bg;
+            s->bg = cp->bg;
+        }
+        else if (block)
+        {
+            /* A box behind the element, stretched to its end later. */
+            int x = left_edge() - 6, w = right_edge - left_edge() + 12;
+            struct box *b = add_box(BOX_BACK, x, cursor_y - 4, w, 0, cp->bg);
+            if (b)
+            {
+                f->back_box = box_count - 1;
+                f->back_y = cursor_y - 4;
+                s->bg = cp->bg;
+            }
+        }
+    }
+
+    /* Quotes: indented. */
+    if (name_is(name, nl, "blockquote"))
+    {
+        f->edges = 1;
+        f->saved_left = block_left;
+        f->saved_right = right_edge;
+        new_line();
+        block_left += 30;
+        cursor_x = line_start = left_edge();
+    }
+
+    cur_align = s->align;
+}
+
+
+/* ---------- tables: cells side by side ---------- */
+
+#define MAX_TABLES 6
+#define MAX_COLS   16
+
+struct table_ctx
+{
+    int left, right, cols;
+    int col_x[MAX_COLS + 1];
+    int row_y, row_max, col, in_row, in_cell;
+    int saved_left, saved_right, saved_depth;
+};
+
+static struct table_ctx tables[MAX_TABLES];
+static int table_depth;
+
+/* "40%" / "120" / "120px" -> width in pixels (of `room`), 0 = not given. */
+static int width_value(const char *v, int room)
+{
+    int n = 0, k = 0;
+    while (v[k] == ' ')
+        k++;
+    for (; v[k] >= '0' && v[k] <= '9' && n < 100000; k++)
+        n = n * 10 + v[k] - '0';
+    if (v[k] == '%')
+        return n > 100 ? room : room * n / 100;
+    return n;
+}
+
+/* Look at the table's first row: how many columns, and how wide. */
+static void plan_columns(struct table_ctx *t, const char *p)
+{
+    int widths[MAX_COLS], spans = 0, nest = 0, room = t->right - t->left;
+
+    for (int i = 0; i < MAX_COLS; i++)
+        widths[i] = 0;
+
+    for (; *p; p++)
+    {
+        if (*p != '<')
+            continue;
+        if (starts_with(p, "<table"))
+            nest++;
+        else if (starts_with(p, "</table"))
+        {
+            if (nest-- == 0)
+                break;
+        }
+        else if (nest == 0 && (starts_with(p, "</tr") || (spans && starts_with(p, "<tr"))))
+            break;
+        else if (nest == 0 && (starts_with(p, "<td") || starts_with(p, "<th")) &&
+                 (p[3] == ' ' || p[3] == '>'))
+        {
+            const char *tag = p + 1;
+            int n = 0;
+            while (tag[n] && tag[n] != '>')
+                n++;
+            char v[16];
+            int span = attribute(tag, n, "colspan", v, sizeof(v)) ? width_value(v, 0) : 1;
+            if (span < 1) span = 1;
+            if (span > MAX_COLS) span = MAX_COLS;
+            int w = attribute(tag, n, "width", v, sizeof(v)) ? width_value(v, room) : 0;
+            for (int k = 0; k < span && spans < MAX_COLS; k++)
+                widths[spans++] = w / span;
+        }
+    }
+
+    t->cols = spans ? spans : 1;
+
+    /* Columns with a width keep it (if it fits); the rest share what's left. */
+    int fixed = 0, flexible = 0;
+    for (int i = 0; i < t->cols; i++)
+        if (widths[i] > 0) fixed += widths[i]; else flexible++;
+    if (fixed > room * 9 / 10)
+    {
+        for (int i = 0; i < t->cols; i++)
+            widths[i] = widths[i] * (room * 9 / 10) / (fixed ? fixed : 1);
+        fixed = room * 9 / 10;
+    }
+    int share = flexible ? (room - fixed) / flexible : 0;
+
+    int x = t->left;
+    for (int i = 0; i < t->cols; i++)
+    {
+        t->col_x[i] = x;
+        x += widths[i] > 0 ? widths[i] : share;
+    }
+    t->col_x[t->cols] = flexible ? t->right : x;
+}
+
+static void finish_cell(struct table_ctx *t)
+{
+    if (!t->in_cell)
+        return;
+    new_line();
+    if (cursor_y > t->row_max)
+        t->row_max = cursor_y;
+    t->in_cell = 0;
+}
+
+static void finish_row(struct table_ctx *t)
+{
+    finish_cell(t);
+    if (t->in_row)
+    {
+        cursor_y = t->row_max + 2;
+        t->in_row = 0;
+    }
+    block_left = t->left;
+    right_edge = t->right;
+    cursor_x = line_start = left_edge();
+}
+
+static void table_open(const char *tag, int n, const char *p)
+{
+    new_line();
+    if (table_depth >= MAX_TABLES)
+        return;
+
+    struct table_ctx *t = &tables[table_depth++];
+    char v[16];
+
+    t->saved_left = block_left;
+    t->saved_right = right_edge;
+    t->saved_depth = list_depth;
+    t->left = left_edge();
+    t->right = right_edge;
+
+    if (attribute(tag, n, "width", v, sizeof(v)))
+    {
+        int w = width_value(v, t->right - t->left);
+        if (w > 60 && w < t->right - t->left)
+        {
+            if (attribute(tag, n, "align", v, sizeof(v)) && starts_with(v, "center"))
+                t->left += (t->right - t->left - w) / 2;
+            t->right = t->left + w;
+        }
+    }
+
+    list_depth = 0;
+    block_left = t->left;
+    right_edge = t->right;
+    t->in_row = t->in_cell = 0;
+    t->row_y = t->row_max = cursor_y;
+    t->col = 0;
+    plan_columns(t, p);
+}
+
+static void table_row(void)
+{
+    struct table_ctx *t = &tables[table_depth - 1];
+    finish_row(t);
+    t->in_row = 1;
+    t->row_y = t->row_max = cursor_y;
+    t->col = 0;
+}
+
+static void table_cell(const char *tag, int n)
+{
+    struct table_ctx *t = &tables[table_depth - 1];
+
+    if (!t->in_row)
+        table_row();
+    finish_cell(t);
+
+    char v[16];
+    int span = attribute(tag, n, "colspan", v, sizeof(v)) ? width_value(v, 0) : 1;
+    if (span < 1) span = 1;
+
+    int c0 = t->col, c1 = c0 + span;
+    if (c0 >= t->cols)
+        c0 = t->cols - 1;
+    if (c1 > t->cols)
+        c1 = t->cols;
+    if (c1 <= c0)
+        c1 = c0 + 1;
+
+    block_left = t->col_x[c0] + 4;
+    right_edge = t->col_x[c1] - 6;
+    if (right_edge < block_left + 24)
+        right_edge = block_left + 24;
+
+    cursor_y = t->row_y;
+    cursor_x = line_start = left_edge();
+    line_h = font_height(FONT_UI) + 4;
+    pending_space = 0;
+    line_first_box = box_count;
+    line_pad = 0;
+    t->in_cell = 1;
+    t->col = c1;
+}
+
+static void table_close(void)
+{
+    if (!table_depth)
+        return;
+
+    struct table_ctx *t = &tables[--table_depth];
+    finish_row(t);
+    block_left = t->saved_left;
+    right_edge = t->saved_right;
+    list_depth = t->saved_depth;
+    cursor_x = line_start = left_edge();
+    new_line();
+    cursor_y += 6;
+}
+
 static void layout(void)
 {
-    struct style s = { FONT_UI, 0, 0, 0, 0, 0, -1, 0 };
+    struct style s = { FONT_UI, 0, 0, 0, 0, 0, -1, 0, 0, 0, 0, 0, 0, 0, 0 };
     const char *p = page;
+
+    collect_css();
+    page_bg = theme.window;
+    s.bg = page_bg;
+    frame_count = 0;
+    table_depth = 0;
+    block_left = MARGIN;
+    cur_align = 0;
 
     box_count = 0;
     pool_used = 0;
@@ -1061,7 +2123,30 @@ static void layout(void)
         const char *name = closing ? tag + 1 : tag;
 
         #define IS(t) (starts_with(name, t) && (name[str_len(t)] == '>' || name[str_len(t)] == ' ' || \
-                       name[str_len(t)] == '/' || name + str_len(t) == tag + n))
+                       name[str_len(t)] == '/' || name[str_len(t)] == '\n' || name + str_len(t) == tag + n))
+
+        /* The element's name, and what its CSS says. */
+        int nl = 0;
+        while (name + nl < tag + n && !is_space(name[nl]) && name[nl] != '/' && name[nl] != '>')
+            nl++;
+        int framed = nl > 0 && !is_void(name, nl) && !no_frame(name, nl) && tag[n - 1] != '/';
+        struct css_props cp = { 0 };
+
+        if (framed && !closing)
+        {
+            auto_close(name, nl, &s);
+            element_props(name, nl, tag, n, &cp);
+
+            /* display: none - not shown at all. */
+            if (cp.display == 1 && !may_stay_open(name, nl))
+            {
+                p = skip_element(name, nl, p);
+                continue;
+            }
+        }
+        struct style before = s;
+        if (framed && !closing && cp.display == 1)
+            s.hidden = 1;                   /* until it ends */
 
         if (IS("title"))
         {
@@ -1098,7 +2183,7 @@ static void layout(void)
                 gap(level == 1 ? 10 : 4);
                 if (level == 1)
                 {
-                    add_box(BOX_RULE, MARGIN, cursor_y - 4, WIDTH - 2 * MARGIN, 1, theme.divider);
+                    add_box(BOX_RULE, left_edge(), cursor_y - 4, right_edge - left_edge(), 1, theme.divider);
                     cursor_y += 8;
                 }
             }
@@ -1115,7 +2200,7 @@ static void layout(void)
         else if (IS("hr"))
         {
             gap(8);
-            add_box(BOX_RULE, MARGIN, cursor_y, WIDTH - 2 * MARGIN, 1, theme.divider);
+            add_box(BOX_RULE, left_edge(), cursor_y, right_edge - left_edge(), 1, theme.divider);
             cursor_y += 12;
         }
         else if (IS("b") || IS("strong"))
@@ -1131,8 +2216,8 @@ static void layout(void)
             if (!closing)
             {
                 gap(6);
-                struct box *b = add_box(BOX_BACK, MARGIN + list_depth * 26, cursor_y - 6,
-                                        WIDTH - 2 * MARGIN - list_depth * 26, 0,
+                struct box *b = add_box(BOX_BACK, left_edge(), cursor_y - 6,
+                                        right_edge - left_edge(), 0,
                                         theme.light ? 0xF0F3F8 : 0x161B25);
                 back_box = b ? box_count - 1 : -1;
                 s.pre = 1;
@@ -1232,13 +2317,70 @@ static void layout(void)
         }
         else if (IS("img"))
             image_tag(tag, n, &s);
+        else if (IS("table"))
+        {
+            if (!closing)
+                table_open(tag, n, p);
+            else
+                table_close();
+        }
+        else if (IS("tr"))
+        {
+            if (table_depth)
+            {
+                if (!closing)
+                    table_row();
+                else
+                    finish_row(&tables[table_depth - 1]);
+            }
+            else
+                new_line();
+        }
         else if (IS("td") || IS("th"))
-            pending_space = cursor_x > line_start;
+        {
+            if (table_depth)
+            {
+                if (!closing)
+                {
+                    table_cell(tag, n);
+                    if (IS("th"))
+                        s.bold = 1;
+                }
+                else
+                    finish_cell(&tables[table_depth - 1]);
+            }
+            else
+                pending_space = cursor_x > line_start;
+        }
+        else if (IS("link"))
+        {
+            /* A style sheet: fetched after the page, then the page is laid out again. */
+            char rel[32], href[IMG_URL], media[32];
+            if (fields_fresh && sheet_count < MAX_SHEETS && attribute(tag, n, "rel", rel, sizeof(rel)) &&
+                contains(rel, "stylesheet") && attribute(tag, n, "href", href, sizeof(href)) && href[0] &&
+                !(attribute(tag, n, "media", media, sizeof(media)) && contains(media, "print")))
+                resolve_link(href, path, sheet_urls[sheet_count++], IMG_URL);
+        }
         else if (IS("div") || IS("section") || IS("header") || IS("footer") || IS("center") ||
-                 IS("tr") || IS("table") || IS("article") || IS("nav") || IS("main") ||
-                 IS("blockquote") || IS("dd") || IS("figure") || IS("aside"))
+                 IS("article") || IS("nav") || IS("main") || IS("caption") ||
+                 IS("blockquote") || IS("dd") || IS("figure") || IS("aside") || IS("dl") ||
+                 IS("address") || IS("details") || IS("summary") || IS("figcaption"))
             new_line();
+
+        if (IS("center") && !closing)
+            cp.align = 2;
+
+        /* The element's own style, until it ends. */
+        if (framed && !closing)
+            push_frame(name, nl, &before, &cp, &s);
+        else if (framed && closing)
+            pop_frames(name, nl, &s);
     }
+
+    while (frame_count)
+        finish_frame(&frames[--frame_count], &s);
+    while (table_depth)
+        table_close();
 
     new_line();
     content_h = cursor_y + 30;
@@ -1452,6 +2594,10 @@ static void remember(const char *where)
 static void shown(const char *where, int keep)
 {
     str_copy(path, where, sizeof(path));
+    css_len = 0;
+    css_text[0] = 0;
+    sheet_count = sheet_next = 0;
+    sheet_fetch_id = -1;
     scroll = 0;
     fields_fresh = 1;
     focus = -1;
@@ -1462,6 +2608,7 @@ static void shown(const char *where, int keep)
 
     if (keep)
         remember(where);
+    bookmarked = is_bookmarked(where);
 }
 
 /* Escape text for putting inside an HTML page we make ourselves. */
@@ -1508,11 +2655,30 @@ static void error_page(const char *heading, const char *message, const char *url
                    "<a href=\"file:/System/Web/home.html\">start page</a>.</p>", MAX_PAGE);
 }
 
+static int internal_page(const char *where);
+static int is_bookmarked(const char *url);
+static void record_history(const char *url, const char *name);
+
 static void load_post(const char *where, int keep, const char *post)
 {
     char target[URL_MAX];
 
     str_copy(target, where, sizeof(target));
+
+    /* Pages made here: bookmarks, history, downloads. */
+    if (starts_with(target, "matrix:"))
+    {
+        loading = 0;
+        img_loading = -1;
+        mem_release(page_memory);
+        download = 0;
+        page_secure = -1;
+        if (!internal_page(target))
+            error_page("Page not found", "MatrixOS doesn't have that page.", 0);
+        shown(target, keep);
+        return;
+    }
+
     tidy(target);
     loading = 0;
     img_loading = -1;               /* a new fetch replaces a picture being fetched */
@@ -1530,6 +2696,14 @@ static void load_post(const char *where, int keep, const char *post)
     for (int i = 0; target[i]; i++)         /* a page on the disk: no ?query */
         if (target[i] == '?')
             target[i] = 0;
+
+    /* A song, a note...: open it in its own app, and stay on this page. */
+    if (!pic_name(target) && !contains(target, ".htm") && file_info(target) >= 0 &&
+        open_file(target) == 0)
+    {
+        system_sound("app_open");
+        return;
+    }
 
     mem_release(page_memory);
     download = 0;
@@ -1696,6 +2870,8 @@ static void finish_load(void)
     }
 
     shown(fetch_info.url[0] ? fetch_info.url : loading_url, loading_remember);
+    if (fetch_info.state == FETCH_DONE && fetch_info.status < 400)
+        record_history(path, title);
     next_picture();
 }
 
@@ -1748,10 +2924,12 @@ static void build_file_page(int saved)
     }
     else if (saved == 1)
     {
-        str_append(page, "<b>Saved</b> to /Downloads/", MAX_PAGE);
+        str_append(page, "<b>Downloaded</b> to /Downloads/", MAX_PAGE);
         add_escaped(page, download_name, MAX_PAGE);
-        if (is_pic)
-            str_append(page, " - open it in Photos", MAX_PAGE);
+        str_append(page, "</p><p><a href=\"file:/Downloads/", MAX_PAGE);
+        add_escaped(page, download_name, MAX_PAGE);
+        str_append(page, is_pic ? "\">Open it in Photos</a>" : "\">Open it</a>", MAX_PAGE);
+        str_append(page, " &nbsp;&middot;&nbsp; <a href=\"matrix:downloads\">All downloads</a>", MAX_PAGE);
     }
     else if (saved < 0)
         str_append(page, "<b>Couldn't save it</b> (the disk may be full).", MAX_PAGE);
@@ -1765,6 +2943,42 @@ static void build_file_page(int saved)
         add_escaped(page, path, MAX_PAGE);
         str_append(page, "\">", MAX_PAGE);
     }
+}
+
+/* Save the file shown to /Downloads ("song.mp3", or "song 2.mp3" if that's taken). 1 = saved. */
+static int save_download(void)
+{
+    char where[128], base[64], ext[24] = "";
+    int dot = -1;
+
+    folder_create("/Downloads");
+    for (int i = 0; download_name[i]; i++)
+        if (download_name[i] == '.')
+            dot = i;
+    str_copy(base, download_name, dot > 0 && dot < 63 ? dot + 1 : (int)sizeof(base));
+    if (dot > 0)
+        str_copy(ext, download_name + dot, sizeof(ext));
+
+    for (int k = 1; k < 100; k++)
+    {
+        char num[8];
+        str_copy(where, "/Downloads/", sizeof(where));
+        str_append(where, base, sizeof(where));
+        if (k > 1)
+        {
+            str_number(num, k);
+            str_append(where, " ", sizeof(where));
+            str_append(where, num, sizeof(where));
+        }
+        str_append(where, ext, sizeof(where));
+        if (file_info(where) < 0)
+            break;
+    }
+
+    if (file_write(where, download, download_length) != 0)
+        return 0;
+    str_copy(download_name, where + 11, sizeof(download_name));
+    return 1;
 }
 
 /* A picture or other file instead of a web page: show it, and offer to save it. */
@@ -1796,7 +3010,16 @@ static void file_page(const char *url, int keep)
     download_length = length;
     name_from_url(url, download_name, sizeof(download_name));
     str_copy(path, url, sizeof(path));
-    build_file_page(is_web(url) ? 0 : 2);
+
+    /* A file from the internet that isn't a picture: downloaded straight away. */
+    if (is_web(url) && pic_kind(download, (u32)download_length) == PIC_UNKNOWN)
+    {
+        int ok = save_download();
+        system_sound(ok ? "notification" : "error");
+        build_file_page(ok ? 1 : -1);
+    }
+    else
+        build_file_page(is_web(url) ? 0 : 2);
 
     shown(url, keep);
 
@@ -1890,8 +3113,27 @@ static void relayout(void)
 /* Start on the next picture still to load (one internet fetch at a time). */
 static void next_picture(void)
 {
-    if (loading || img_loading >= 0)
+    if (loading || img_loading >= 0 || sheet_fetch_id >= 0)
         return;
+
+    /* Style sheets first: they change how everything looks. */
+    while (sheet_next < sheet_count)
+    {
+        const char *url = sheet_urls[sheet_next];
+        if (is_web(url))
+        {
+            sheet_fetch_id = net_fetch(url);
+            return;
+        }
+        int n = file_read(url, css_text + css_len, CSS_MAX - css_len);
+        if (n > 0)
+        {
+            css_len += n;
+            css_text[css_len] = 0;
+            relayout_needed++;
+        }
+        sheet_next++;
+    }
 
     for (int i = 0; i < image_count_on_page; i++)
     {
@@ -1946,6 +3188,32 @@ static void next_picture(void)
         relayout();
 }
 
+/* A style sheet arrived from the internet. */
+static void sheet_arrived(void)
+{
+    struct app_fetch_info info;
+
+    net_result(sheet_fetch_id, &info, 0, 0);
+    if (info.state == FETCH_LOADING)
+        return;
+
+    if (info.state == FETCH_DONE && info.status < 400 && css_len < CSS_MAX - 2)
+    {
+        int n = net_result(sheet_fetch_id, &info, css_text + css_len, CSS_MAX - 1 - css_len);
+        if (n > 0)
+        {
+            css_len += n;
+            css_text[css_len++] = '\n';
+            css_text[css_len] = 0;
+            relayout();
+        }
+    }
+
+    sheet_fetch_id = -1;
+    sheet_next++;
+    next_picture();
+}
+
 /* A picture arrived from the internet. */
 static void picture_arrived(void)
 {
@@ -1983,6 +3251,370 @@ static void picture_arrived(void)
 }
 
 
+/* ---------- bookmarks and history ---------- */
+
+static char list_buf[16384];
+
+/* Is url in the bookmarks file? */
+static int is_bookmarked(const char *url)
+{
+    int n = file_read(BOOKMARKS, list_buf, sizeof(list_buf) - 1);
+    if (n <= 0)
+        return 0;
+    list_buf[n] = 0;
+
+    int k = str_len(url);
+    for (char *line = list_buf; *line; )
+    {
+        int same = 1;
+        for (int i = 0; i < k; i++)
+            if (line[i] != url[i])
+            {
+                same = 0;
+                break;
+            }
+        if (same && (line[k] == '|' || line[k] == '\n' || !line[k]))
+            return 1;
+        while (*line && *line != '\n')
+            line++;
+        if (*line)
+            line++;
+    }
+    return 0;
+}
+
+/* Take url out of a "url|title" list (n = how many lines to keep at most). */
+static int remove_line(char *buf, const char *url, int keep_lines)
+{
+    char *out = buf, *line = buf;
+    int k = str_len(url), lines = 0, removed = 0;
+
+    while (*line)
+    {
+        char *end = line;
+        while (*end && *end != '\n')
+            end++;
+        int same = end - line >= k;
+        for (int i = 0; same && i < k; i++)
+            if (line[i] != url[i])
+                same = 0;
+        if (same && (line[k] == '|' || line + k == end))
+            removed = 1;
+        else if (lines < keep_lines)
+        {
+            while (line < end)
+                *out++ = *line++;
+            *out++ = '\n';
+            lines++;
+        }
+        line = *end ? end + 1 : end;
+    }
+    *out = 0;
+    return removed;
+}
+
+static void line_for(char *out, int max, const char *url, const char *name)
+{
+    str_copy(out, url, max);
+    str_append(out, "|", max);
+    for (int i = 0; name[i]; i++)
+        if (name[i] == '|' || name[i] == '\n')
+            ((char *)name)[i] = ' ';
+    str_append(out, name[0] ? name : url, max);
+    str_append(out, "\n", max);
+}
+
+static void toggle_bookmark(void)
+{
+    if (starts_with(path, "matrix:"))
+        return;
+
+    int n = file_read(BOOKMARKS, list_buf, sizeof(list_buf) - 1);
+    list_buf[n > 0 ? n : 0] = 0;
+
+    if (remove_line(list_buf, path, 500))
+        bookmarked = 0;
+    else
+    {
+        char line[URL_MAX + 100];
+        line_for(line, sizeof(line), path, title);
+        str_append(list_buf, line, sizeof(list_buf));
+        bookmarked = 1;
+        system_sound("button_click");
+    }
+    file_write(BOOKMARKS, list_buf, str_len(list_buf));
+}
+
+/* Every page you open goes at the top of the history (the last 150). */
+static void record_history(const char *url, const char *name)
+{
+    if (starts_with(url, "matrix:"))
+        return;
+
+    static char hist[24000];
+    int n = file_read(HISTORY, hist + 0, sizeof(hist) - 1);
+    hist[n > 0 ? n : 0] = 0;
+    remove_line(hist, url, 149);
+
+    char line[URL_MAX + 100];
+    line_for(line, sizeof(line), url, name);
+
+    /* New line first. */
+    int add = str_len(line), have = str_len(hist);
+    if (add + have >= (int)sizeof(hist) - 1)
+        have = (int)sizeof(hist) - 2 - add;
+    for (int i = have; i >= 0; i--)
+        hist[i + add] = hist[i];
+    for (int i = 0; i < add; i++)
+        hist[i] = line[i];
+    file_write(HISTORY, hist, str_len(hist));
+}
+
+/* matrix:bookmarks, matrix:history, matrix:downloads: pages made here. */
+static void list_page(const char *heading, const char *file, const char *empty, int can_clear)
+{
+    str_copy(page, "<title>", MAX_PAGE);
+    str_append(page, heading, MAX_PAGE);
+    str_append(page, "</title><h1>", MAX_PAGE);
+    str_append(page, heading, MAX_PAGE);
+    str_append(page, "</h1>", MAX_PAGE);
+
+    int n = file_read(file, list_buf, sizeof(list_buf) - 1);
+    list_buf[n > 0 ? n : 0] = 0;
+
+    if (n <= 0)
+    {
+        str_append(page, "<p>", MAX_PAGE);
+        str_append(page, empty, MAX_PAGE);
+        str_append(page, "</p>", MAX_PAGE);
+        return;
+    }
+
+    str_append(page, "<ul>", MAX_PAGE);
+    for (char *line = list_buf; *line; )
+    {
+        char *end = line, *bar = 0;
+        while (*end && *end != '\n')
+        {
+            if (*end == '|' && !bar)
+                bar = end;
+            end++;
+        }
+        char saved = *end;
+        *end = 0;
+        if (bar)
+            *bar = 0;
+
+        str_append(page, "<li><a href=\"", MAX_PAGE);
+        if (line[0] == '/')
+            str_append(page, "file:", MAX_PAGE);
+        add_escaped(page, line, MAX_PAGE);
+        str_append(page, "\">", MAX_PAGE);
+        add_escaped(page, bar ? bar + 1 : line, MAX_PAGE);
+        str_append(page, "</a> <font color=\"#8A98B8\">", MAX_PAGE);
+        add_escaped(page, line, MAX_PAGE);
+        str_append(page, "</font></li>", MAX_PAGE);
+
+        *end = saved;
+        line = saved ? end + 1 : end;
+    }
+    str_append(page, "</ul>", MAX_PAGE);
+
+    if (can_clear)
+        str_append(page, "<p><a href=\"matrix:clear-history\">Clear the history</a></p>", MAX_PAGE);
+}
+
+static void downloads_page(void)
+{
+    char name[64];
+
+    str_copy(page, "<title>Downloads</title><h1>Downloads</h1>"
+                   "<p>Files you download are saved in /Downloads. Click one to open it.</p><ul>", MAX_PAGE);
+    int any = 0;
+    for (int i = 0; ; i++)
+    {
+        int kind = file_list("/Downloads", i, name);
+        if (!kind)
+            break;
+        if (kind != 1)
+            continue;
+
+        char full[96], num[16];
+        str_copy(full, "/Downloads/", sizeof(full));
+        str_append(full, name, sizeof(full));
+        str_append(page, "<li><a href=\"file:", MAX_PAGE);
+        add_escaped(page, full, MAX_PAGE);
+        str_append(page, "\">", MAX_PAGE);
+        add_escaped(page, name, MAX_PAGE);
+        str_append(page, "</a> <font color=\"#8A98B8\">", MAX_PAGE);
+        str_number(num, (file_info(full) + 1023) / 1024);
+        str_append(page, num, MAX_PAGE);
+        str_append(page, " KB</font></li>", MAX_PAGE);
+        any = 1;
+    }
+    str_append(page, "</ul>", MAX_PAGE);
+    if (!any)
+        str_append(page, "<p>Nothing downloaded yet.</p>", MAX_PAGE);
+}
+
+/* An internal page: 1 if `where` was one. */
+static int internal_page(const char *where)
+{
+    if (str_eq(where, "matrix:bookmarks"))
+        list_page("Bookmarks", BOOKMARKS, "No bookmarks yet. Click the star in the address bar to keep a page here.", 0);
+    else if (str_eq(where, "matrix:history"))
+        list_page("History", HISTORY, "Nothing yet: pages you open show up here.", 1);
+    else if (str_eq(where, "matrix:downloads"))
+        downloads_page();
+    else if (str_eq(where, "matrix:clear-history"))
+    {
+        file_write(HISTORY, "", 0);
+        list_page("History", HISTORY, "The history is clear.", 0);
+    }
+    else
+        return 0;
+    return 1;
+}
+
+/* DuckDuckGo's result links go through a redirect: use the real address inside. */
+static int unwrap_redirect(char *url, int max)
+{
+    if (!contains(url, "duckduckgo.com/l/") || !contains(url, "uddg="))
+        return 0;
+
+    char *v = url;
+    while (*v && !starts_with(v, "uddg="))
+        v++;
+    v += 5;
+
+    char out[URL_MAX];
+    int o = 0;
+    for (; *v && *v != '&' && o < (int)sizeof(out) - 1; v++)
+    {
+        if (*v == '%' && hexval(v[1]) >= 0 && hexval(v[2]) >= 0)
+        {
+            out[o++] = (char)(hexval(v[1]) * 16 + hexval(v[2]));
+            v += 2;
+        }
+        else
+            out[o++] = *v == '+' ? ' ' : *v;
+    }
+    out[o] = 0;
+    if (!is_web(out))
+        return 0;
+    str_copy(url, out, max);
+    return 1;
+}
+
+
+/* ---------- tabs ---------- */
+
+/* Keep what the shown tab is doing, before showing another. */
+static void save_tab(void)
+{
+    struct tab *t = &tabs[tab_current];
+
+    str_copy(t->path, loading ? loading_url : path, URL_MAX);
+    str_copy(t->title, title, sizeof(t->title));
+    for (int i = 0; i < history_len; i++)
+        str_copy(t->history[i], history[i], URL_MAX);
+    t->history_len = history_len;
+    t->history_pos = history_pos;
+    t->scroll = scroll;
+    t->html_ok = !loading && t->html;
+    if (t->html_ok)
+        str_copy(t->html, page, MAX_PAGE + 1);
+}
+
+static void show_tab(int i)
+{
+    struct tab *t = &tabs[i];
+
+    tab_current = i;
+    loading = 0;
+    img_loading = -1;
+    editing = 0;
+    focus = -1;
+
+    for (int k = 0; k < t->history_len; k++)
+        str_copy(history[k], t->history[k], URL_MAX);
+    history_len = t->history_len;
+    history_pos = t->history_pos;
+
+    if (t->html_ok)
+    {
+        mem_release(page_memory);
+        download = 0;
+        page_secure = -1;
+        str_copy(page, t->html, MAX_PAGE + 1);
+        shown(t->path, 0);
+        scroll = t->scroll;
+        relayout();
+        next_picture();
+    }
+    else
+        load(t->path[0] ? t->path : HOME, 0);
+
+    bookmarked = is_bookmarked(path);
+}
+
+static void new_tab(const char *where)
+{
+    if (tab_count >= MAX_TABS)
+    {
+        system_sound("error");
+        return;
+    }
+    save_tab();
+    struct tab *t = &tabs[tab_count];
+    t->path[0] = 0;
+    t->title[0] = 0;
+    t->history_len = 0;
+    t->history_pos = -1;
+    t->scroll = 0;
+    t->html_ok = 0;
+    tab_current = tab_count++;
+    history_len = 0;
+    history_pos = -1;
+    loading = 0;
+    load(where, 1);
+}
+
+static void close_tab(int i)
+{
+    if (tab_count == 1)
+    {
+        /* The last tab: back to a fresh start page. */
+        history_len = 0;
+        history_pos = -1;
+        load(HOME, 1);
+        return;
+    }
+
+    if (i == tab_current)
+        loading = 0;
+    else
+        save_tab();
+
+    /* The html buffers move with their tabs (they're kept in place, swapped round). */
+    char *keep = tabs[i].html;
+    for (int k = i; k < tab_count - 1; k++)
+        tabs[k] = tabs[k + 1];
+    tabs[tab_count - 1].html = keep;
+    tab_count--;
+
+    if (i == tab_current)
+        show_tab(i < tab_count ? i : tab_count - 1);
+    else if (i < tab_current)
+        tab_current--;
+}
+
+static int tab_width(void)
+{
+    int w = (WIDTH - 60) / (tab_count ? tab_count : 1);
+    return w > 220 ? 220 : w;
+}
+
 /* ---------- drawing ---------- */
 
 static void chevron(int cx, int cy, int dir, u32 color)
@@ -1991,24 +3623,81 @@ static void chevron(int cx, int cy, int dir, u32 color)
     line(cx - 4 * dir, cy, cx + 4 * dir, cy + 8, 3, color, 255);
 }
 
+static void star(int cx, int cy, int r, u32 ink, int filled)
+{
+    /* Five points out, five in, going round. */
+    static const int ox[5] = { 0, 951, 588, -588, -951 }, oy[5] = { -1000, -309, 809, 809, -309 };
+    static const int ix[5] = { 588, 951, 0, -951, -588 }, iy[5] = { -809, 309, 1000, 309, -809 };
+    int x[10], y[10], inner = r * 42 / 100;
+
+    for (int k = 0; k < 5; k++)
+    {
+        x[k * 2] = cx + ox[k] * r / 1000;
+        y[k * 2] = cy + oy[k] * r / 1000;
+        x[k * 2 + 1] = cx + ix[k] * inner / 1000;
+        y[k * 2 + 1] = cy + iy[k] * inner / 1000;
+    }
+
+    if (filled)
+    {
+        for (int k = 0; k < 10; k += 2)
+            line(cx, cy, x[k], y[k], 3, ink, 255);
+        circle(cx, cy, inner + 1, ink, 255);
+    }
+    for (int i = 0; i < 10; i++)
+        line(x[i], y[i], x[(i + 1) % 10], y[(i + 1) % 10], 2, ink, 255);
+}
+
 static void toolbar_button(int x, int kind, int enabled)
 {
-    int cy = BAR_H / 2;
+    int cy = TOOL_CY;
     u32 ink = enabled ? theme.text : theme.text_faint;
+    u32 bar_bg = theme.light ? 0xF3F5F9 : mix(theme.window, 0x000000, 50);
 
     if (enabled && hover(x, cy - 17, 34, 34))
         circle(x + 17, cy, 17, theme.hover, 60);
 
-    if (kind < 2)
-        chevron(x + 17, cy, kind == 0 ? 1 : -1, ink);
-    else
+    int cx = x + 17;
+
+    switch (kind)
     {
+    case 0: case 1:
+        chevron(cx, cy, kind == 0 ? 1 : -1, ink);
+        break;
+    case 2:
         /* A little house. */
         line(x + 9, cy, x + 17, cy - 8, 2, ink, 255);
         line(x + 17, cy - 8, x + 25, cy, 2, ink, 255);
         fill(x + 11, cy, 2, 9, ink, 255);
         fill(x + 22, cy, 2, 9, ink, 255);
         fill(x + 11, cy + 8, 13, 2, ink, 255);
+        break;
+    case 3:
+        /* Reload: a ring with a gap and an arrow head. */
+        circle(cx, cy, 8, ink, 255);
+        circle(cx, cy, 6, bar_bg, 255);
+        fill(cx + 1, cy - 9, 9, 7, bar_bg, 255);
+        line(cx + 1, cy - 7, cx + 6, cy - 11, 2, ink, 255);
+        line(cx + 1, cy - 7, cx + 6, cy - 3, 2, ink, 255);
+        break;
+    case 4:
+        /* Bookmarks: a star. */
+        star(cx, cy + 1, 9, ink, 0);
+        break;
+    case 5:
+        /* History: a clock. */
+        circle(cx, cy, 9, ink, 255);
+        circle(cx, cy, 7, bar_bg, 255);
+        line(cx, cy, cx, cy - 5, 2, ink, 255);
+        line(cx, cy, cx + 4, cy + 2, 2, ink, 255);
+        break;
+    case 6:
+        /* Downloads: an arrow into a tray. */
+        line(cx, cy - 9, cx, cy + 3, 2, ink, 255);
+        line(cx - 5, cy - 2, cx, cy + 3, 2, ink, 255);
+        line(cx + 5, cy - 2, cx, cy + 3, 2, ink, 255);
+        fill(cx - 8, cy + 7, 16, 2, ink, 255);
+        break;
     }
 }
 
@@ -2163,7 +3852,7 @@ static void draw_field(struct box *b, int y)
 
 static void draw(void)
 {
-    fill(0, 0, WIDTH, HEIGHT, theme.window, 255);
+    fill(0, 0, WIDTH, HEIGHT, page_bg, 255);
 
     /* Page. */
     int hovered_link = -1;
@@ -2240,21 +3929,86 @@ static void draw(void)
         round_rect(WIDTH - 9, at + 2, 5, bar - 4, 2, theme.text_faint, 140);
     }
 
-    /* Toolbar (drawn last so the page scrolls under it). */
-    fill(0, 0, WIDTH, BAR_H, theme.light ? 0xF3F5F9 : mix(theme.window, 0x000000, 50), 255);
+    /* Tabs and toolbar (drawn last so the page scrolls under them). */
+    u32 bar_bg = theme.light ? 0xF3F5F9 : mix(theme.window, 0x000000, 50);
+    u32 strip_bg = theme.light ? 0xE4E8EF : mix(theme.window, 0x000000, 110);
+
+    fill(0, 0, WIDTH, TAB_H, strip_bg, 255);
+    fill(0, TAB_H, WIDTH, TOOL_H, bar_bg, 255);
     fill(0, BAR_H - 1, WIDTH, 1, theme.divider, 255);
 
-    toolbar_button(12, 0, history_pos > 0);
-    toolbar_button(48, 1, history_pos < history_len - 1);
-    toolbar_button(84, 2, 1);
+    int tw = tab_width();
+    for (int i = 0; i < tab_count; i++)
+    {
+        int tx = 8 + i * tw, on = i == tab_current;
+        int th = TAB_H - 6;
 
-    int ax = 132, aw = WIDTH - ax - 20, ay = 11, ah = BAR_H - 22;
+        if (on)
+        {
+            round_rect(tx, 6, tw - 4, th + 10, 10, bar_bg, 255);
+        }
+        else if (hover(tx, 6, tw - 4, th))
+            round_rect(tx, 6, tw - 4, th - 2, 10, theme.hover, 40);
+
+        /* Its title (the page shown uses the live one). */
+        char label[64];
+        const char *name = on ? (loading ? "Loading..." : title[0] ? title : path) :
+                           (tabs[i].title[0] ? tabs[i].title : tabs[i].path);
+        str_copy(label, name, sizeof(label));
+        while (str_len(label) > 3 && text_width(label, FONT_SMALL) > tw - 44)
+        {
+            int n = str_len(label);
+            label[n - 4] = '.'; label[n - 3] = '.'; label[n - 2] = '.'; label[n - 1] = 0;
+        }
+        text(tx + 12, 6 + (th - font_height(FONT_SMALL)) / 2, label, on ? theme.text : theme.text_dim, FONT_SMALL);
+
+        /* Close (x). */
+        int xx = tx + tw - 20, xy = 6 + th / 2;
+        if (on || hover(tx, 6, tw - 4, th))
+        {
+            if (hover(xx - 8, xy - 8, 16, 16))
+                circle(xx, xy, 8, theme.hover, 90);
+            line(xx - 3, xy - 3, xx + 3, xy + 3, 2, theme.text_dim, 255);
+            line(xx + 3, xy - 3, xx - 3, xy + 3, 2, theme.text_dim, 255);
+        }
+    }
+
+    /* New tab (+). */
+    int px2 = 8 + tab_count * tw + 6, py2 = 6 + (TAB_H - 6) / 2;
+    if (tab_count < MAX_TABS)
+    {
+        if (hover(px2 - 2, py2 - 12, 24, 24))
+            circle(px2 + 10, py2, 12, theme.hover, 60);
+        fill(px2 + 4, py2 - 1, 13, 2, theme.text_dim, 255);
+        fill(px2 + 10, py2 - 7, 2, 13, theme.text_dim, 255);
+    }
+
+    toolbar_button(10, 0, history_pos > 0);
+    toolbar_button(44, 1, history_pos < history_len - 1);
+    toolbar_button(78, 3, 1);
+    toolbar_button(112, 2, 1);
+
+    int ax = 156, aw = WIDTH - ax - 20 - 3 * 38, ay = TAB_H + 11, ah = TOOL_H - 22;
+
+    toolbar_button(ax + aw + 8, 4, 1);
+    toolbar_button(ax + aw + 46, 5, 1);
+    toolbar_button(ax + aw + 84, 6, 1);
 
     round_rect(ax, ay, aw, ah, ah / 2, theme.field, 255);
     if (editing)
     {
         round_rect(ax - 2, ay - 2, aw + 4, ah + 4, ah / 2 + 2, theme.accent, 120);
         round_rect(ax, ay, aw, ah, ah / 2, theme.field, 255);
+    }
+
+    /* The star: keep this page in the bookmarks. */
+    if (!editing && !starts_with(path, "matrix:"))
+    {
+        int sx = ax + aw - 22, sy = ay + ah / 2;
+        if (hover(sx - 13, sy - 13, 26, 26))
+            circle(sx, sy, 13, theme.hover, 60);
+        star(sx, sy + 1, 8, bookmarked ? 0xFFC23D : theme.text_dim, bookmarked);
+        aw -= 30;
     }
 
     int ty = ay + (ah - font_height(FONT_UI)) / 2;
@@ -2264,7 +4018,7 @@ static void draw(void)
         int end = text(ax + 18, ty, address, theme.text, FONT_UI);
 
         if (!address[0])
-            text(ax + 22, ty, "Type a page, like home or /Documents/page.html", theme.text_faint, FONT_UI);
+            text(ax + 22, ty, "Search, or type an address", theme.text_faint, FONT_UI);
         fill(end + 1, ty, 2, font_height(FONT_UI), theme.accent, 255);
     }
     else if (loading)
@@ -2289,6 +4043,7 @@ static void draw(void)
         /* A moving bar under the toolbar. */
         int t = (int)(ticks() / 2 % 100);
         fill(t * WIDTH / 100 - 120, BAR_H - 3, 240, 3, theme.accent, 255);
+        (void)bar_bg;
     }
     else
     {
@@ -2349,17 +4104,53 @@ static void scroll_by(int dy)
 
 static void click(int x, int y)
 {
-    int cy = BAR_H / 2;
+    int cy = TOOL_CY;
+
+    if (y < TAB_H)
+    {
+        int tw = tab_width();
+        int i = (x - 8) / tw;
+
+        editing = 0;
+        if (x >= 8 && i < tab_count)
+        {
+            int xx = 8 + i * tw + tw - 20;
+            if (inside(x, y, xx - 9, 6 + (TAB_H - 6) / 2 - 9, 18, 18))
+                close_tab(i);
+            else if (i != tab_current)
+            {
+                save_tab();
+                show_tab(i);
+            }
+        }
+        else if (x >= 8 + tab_count * tw && x < 8 + tab_count * tw + 36)
+        {
+            new_tab(HOME);
+        }
+        return;
+    }
 
     if (y < BAR_H)
     {
-        if (inside(x, y, 12, cy - 17, 34, 34))
+        int ax = 156, aw = WIDTH - ax - 20 - 3 * 38;
+
+        if (inside(x, y, 10, cy - 17, 34, 34))
             go_back(-1);
-        else if (inside(x, y, 48, cy - 17, 34, 34))
+        else if (inside(x, y, 44, cy - 17, 34, 34))
             go_back(1);
-        else if (inside(x, y, 84, cy - 17, 34, 34))
+        else if (inside(x, y, 78, cy - 17, 34, 34))
+            load(path, 0);                          /* reload */
+        else if (inside(x, y, 112, cy - 17, 34, 34))
             load(HOME, 1);
-        else if (x >= 132)
+        else if (inside(x, y, ax + aw + 8, cy - 17, 34, 34))
+            load("matrix:bookmarks", 1);
+        else if (inside(x, y, ax + aw + 46, cy - 17, 34, 34))
+            load("matrix:history", 1);
+        else if (inside(x, y, ax + aw + 84, cy - 17, 34, 34))
+            load("matrix:downloads", 1);
+        else if (!editing && !starts_with(path, "matrix:") && inside(x, y, ax + aw - 36, cy - 14, 30, 28))
+            toggle_bookmark();
+        else if (x >= ax && x < ax + aw)
         {
             /* Like other browsers: clicking the address starts a new one. */
             editing = 1;
@@ -2427,11 +4218,7 @@ static void click(int x, int y)
 
             if (str_eq(pool + links[b->link], "matrix:save") && download)
             {
-                char where[96];
-                folder_create("/Downloads");
-                str_copy(where, "/Downloads/", sizeof(where));
-                str_append(where, download_name, sizeof(where));
-                int saved = file_write(where, download, download_length) == 0;
+                int saved = save_download();
                 system_sound(saved ? "notification" : "error");
                 build_file_page(saved ? 1 : -1);
                 relayout();
@@ -2439,6 +4226,7 @@ static void click(int x, int y)
             }
 
             resolve_link(pool + links[b->link], path, href, sizeof(href));
+            unwrap_redirect(href, sizeof(href));
             load(href, 1);
             return;
         }
@@ -2504,6 +4292,36 @@ static void field_key(int k)
 
 static void key(int k)
 {
+    /* Tabs and the address bar, whatever has the focus. */
+    if (k == KEY_NEW_TAB)
+    {
+        new_tab(HOME);
+        editing = 1;
+        address[0] = 0;
+        return;
+    }
+    if (k == KEY_CLOSE_TAB)
+    {
+        close_tab(tab_current);
+        return;
+    }
+    if (k == KEY_NEXT_TAB)
+    {
+        if (tab_count > 1)
+        {
+            save_tab();
+            show_tab((tab_current + 1) % tab_count);
+        }
+        return;
+    }
+    if (k == KEY_FOCUS_BAR)
+    {
+        editing = 1;
+        str_copy(address, starts_with(path, "matrix:") ? "" : path, sizeof(address));
+        focus = -1;
+        return;
+    }
+
     if (focus >= 0 && focus < field_count && !editing)
     {
         field_key(k);
@@ -2577,7 +4395,12 @@ static void key(int k)
 int main(void)
 {
     window(WIDTH, HEIGHT, "Web");
+    window_resizable(560, 360);
     get_theme(&theme);
+
+    /* Room to keep each tab's page. */
+    for (int i = 0; i < MAX_TABS; i++)
+        tabs[i].html = mem_alloc(MAX_PAGE + 1);
     page_memory = mem_mark();
 
     /* Opened with a page (double-clicked in Files)? Show that. */
@@ -2596,6 +4419,14 @@ int main(void)
         case EVENT_APP_REDRAW:
             get_theme(&theme);
             layout();               /* colours live in the boxes */
+            draw();
+            break;
+
+        case EVENT_APP_RESIZE:
+            WIDTH = e.x;
+            HEIGHT = e.y;
+            window(WIDTH, HEIGHT, "Web");
+            relayout();
             draw();
             break;
 
@@ -2623,6 +4454,8 @@ int main(void)
         case EVENT_APP_NET:
             if (loading && e.key == loading_id)
                 finish_load();
+            else if (sheet_fetch_id >= 0 && e.key == sheet_fetch_id)
+                sheet_arrived();
             else if (img_loading >= 0 && e.key == img_fetch_id)
                 picture_arrived();
             draw();

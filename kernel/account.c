@@ -11,7 +11,8 @@
  */
 #include "../include/matrixos.h"
 
-#define ACCOUNT_SECTOR   1020
+#define ACCOUNT_SECTOR   13304          /* (until 4.9 it was 1020, which the kernel grew into) */
+#define OLD_ACCOUNT_SECTOR 1020
 #define ACCOUNT_VERSION  1
 #define HASH_ROUNDS      2000      /* makes guessing passwords slow */
 
@@ -94,6 +95,16 @@ int account_load(void)
 
     if (!ata_read(ACCOUNT_SECTOR, 1, &record))
         return 0;
+
+    /* Moved here in 4.9: bring the account over from where it was. */
+    if (record.magic[0] != 'M' || record.magic[1] != 'X' ||
+        record.magic[2] != 'A' || record.magic[3] != 'C')
+    {
+        if (ata_read(OLD_ACCOUNT_SECTOR, 1, &record) &&
+            record.magic[0] == 'M' && record.magic[1] == 'X' &&
+            record.magic[2] == 'A' && record.magic[3] == 'C')
+            ata_write(ACCOUNT_SECTOR, 1, &record);
+    }
 
     if (record.magic[0] != 'M' || record.magic[1] != 'X' ||
         record.magic[2] != 'A' || record.magic[3] != 'C' ||

@@ -6,6 +6,8 @@
  *   0x1B user data      0x2B user code          (ring 3, apps)
  *   0x20 TSS            tells the CPU which stack to use when an app
  *                       calls into the kernel or gets interrupted
+ *   0x30 / 0x38         16-bit code / data, for stepping down to real
+ *                       mode to call the BIOS (USB stick disks)
  *
  * Paging
  *   All 4GB is identity-mapped with 4MB pages, kernel-only. Apps are
@@ -35,7 +37,7 @@ struct gdt_pointer
 
 struct tss tss;     /* used by the harness too: keep the name */
 
-static struct gdt_entry gdt[6];
+static struct gdt_entry gdt[8];
 static struct gdt_pointer gdt_ptr;
 
 /* Kernel stack used while an app is in a system call or interrupted. */
@@ -66,6 +68,8 @@ void cpu_init(void)
     set_gdt(2, 0, 0xFFFFF, 0x92, 0xC);       /* kernel data */
     set_gdt(3, 0, 0xFFFFF, 0xF2, 0xC);       /* user data   */
     set_gdt(5, 0, 0xFFFFF, 0xFA, 0xC);       /* user code   */
+    set_gdt(6, 0, 0xFFFF, 0x9A, 0x0);        /* 16-bit code, for BIOS calls (boot/bios.asm) */
+    set_gdt(7, 0, 0xFFFF, 0x92, 0x0);        /* 16-bit data */
 
     unsigned char *t = (unsigned char *)&tss;
     for (unsigned int i = 0; i < sizeof(tss); i++)

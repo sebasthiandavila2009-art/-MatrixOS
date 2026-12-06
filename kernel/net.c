@@ -1096,7 +1096,7 @@ static void tcp_timer(void)
 
 /* ---------- HTTP ---------- */
 
-#define FETCH_LIMIT (2 * 1024 * 1024)
+#define FETCH_LIMIT (4352 * 1024)      /* as big as a file can be */
 
 enum { F_IDLE, F_WAIT_NET, F_DNS, F_CONNECTING, F_DONE, F_ERROR };
 
@@ -1266,7 +1266,7 @@ static void fetch_connect(void)
 
     const char *parts[] = {
         post ? "POST " : "GET ", fetch.path, " HTTP/1.1\r\nHost: ", fetch.host,
-        "\r\nUser-Agent: Lynx/2.9.0 MatrixOS/1.8\r\nAccept: text/html, text/plain, */*\r\n"
+        "\r\nUser-Agent: Lynx/2.9.0 MatrixOS/1.9\r\nAccept: text/html, text/plain, */*\r\n"
         "Accept-Language: en\r\nAccept-Encoding: identity\r\nConnection: close\r\n",
         post ? "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: " : "",
         post ? length : "", post ? "\r\n" : "",

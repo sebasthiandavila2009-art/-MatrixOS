@@ -69,6 +69,21 @@ void draw_app_icon(int kind, int x, int y, int size)
     case ICON_WEB:    draw_centered(&art_web, x, y, size); break;
     case ICON_NOTES:  draw_centered(&art_notes, x, y, size); break;
 
+    case ICON_SNAKE:
+    {
+        /* A green snake curling around a red apple. */
+        int u = size / 10;
+        int cx = x + size / 2, cy = y + size / 2;
+        gfx_line(x + 2 * u, cy + 2 * u, cx - u, cy + 2 * u, u * 2 - 1, 0x2FBF63, 255);
+        gfx_line(cx - u, cy + 2 * u, cx - u, cy - 2 * u, u * 2 - 1, 0x36D06E, 255);
+        gfx_line(cx - u, cy - 2 * u, x + size - 3 * u, cy - 2 * u, u * 2 - 1, 0x3FE07A, 255);
+        gfx_circle(x + size - 3 * u, cy - 2 * u, u + 1, 0x4CF08A, 255);
+        gfx_circle(x + size - 3 * u + u / 2, cy - 2 * u - u / 3, u / 3 + 1, 0xFFFFFF, 255);
+        gfx_circle(x + size - 3 * u, cy + 2 * u, u + u / 2, 0xE8364A, 255);
+        gfx_circle(x + size - 3 * u + u / 2, cy + 2 * u - u - 1, u / 2, 0x36C86A, 255);
+        break;
+    }
+
     case ICON_SETTINGS:
         gfx_mask(x + (size - glyph_gear_big.w) / 2, y + (size - glyph_gear_big.h) / 2,
                  &glyph_gear_big, light ? 0x2A3242 : 0xC9D2E3, 255);
@@ -102,6 +117,7 @@ int icon_for_app(int app_index)
     case APP_ICON_MUSIC:      return ICON_MUSIC;
     case APP_ICON_WEB:        return ICON_WEB;
     case APP_ICON_NOTES:      return ICON_NOTES;
+    case APP_ICON_SNAKE:      return ICON_SNAKE;
     default:                  return ICON_GENERIC;
     }
 }
@@ -117,4 +133,20 @@ const struct image *app_small_art(int id)
     case APP_ICON_NOTES:  return &art_notes_small;
     default:              return &art_calculator_small;
     }
+}
+
+/* The little picture in a window's title bar. */
+void draw_app_small(int id, int x, int y)
+{
+    if (id == APP_ICON_SNAKE)
+    {
+        gfx_line(x + 3, y + 15, x + 10, y + 15, 4, 0x2FBF63, 255);
+        gfx_line(x + 10, y + 15, x + 10, y + 7, 4, 0x36D06E, 255);
+        gfx_line(x + 10, y + 7, x + 17, y + 7, 4, 0x3FE07A, 255);
+        gfx_circle(x + 17, y + 7, 3, 0x4CF08A, 255);
+        gfx_circle(x + 17, y + 16, 4, 0xE8364A, 255);
+        return;
+    }
+
+    gfx_image(x, y, app_small_art(id));
 }

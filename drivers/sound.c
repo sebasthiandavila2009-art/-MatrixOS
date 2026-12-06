@@ -3,12 +3,13 @@
  *
  * Two kinds of hardware:
  *
- *   - Sound Blaster 16 (QEMU: -device sb16): real audio, 16-bit mono at
- *     22050 samples a second, by DMA (channel 5). Two things are mixed:
+ *   - Sound Blaster 16 (QEMU: -device sb16): real audio, 16-bit stereo at
+ *     44100 samples a second, by DMA (channel 5). Three things are mixed:
  *     a small synthesizer (up to SOUND_VOICES notes at once, so tunes can
  *     have a melody and a bass line, each a soft triangle-ish wave with a
  *     short fade in and out so notes don't click), and recorded system
- *     sounds (assets/sounds.bin, kept on the disk), up to 4 at once.
+ *     sounds (assets/sounds.bin, kept on the disk), up to 4 at once, and
+ *     a stream of samples from an app (music: WAV, MP3).
  *   - PC speaker: the beeper every PC has. One note at a time, square
  *     wave, used when there's no Sound Blaster.
  *
@@ -34,8 +35,8 @@
 #define SB_IRQ        5
 #define SB_DMA16      5                     /* 16-bit DMA channel */
 
-#define RATE          22050
-#define HALF          1024                  /* samples per IRQ (~46ms) */
+#define RATE          44100
+#define HALF          4096                  /* 16-bit words per IRQ: 2048 stereo frames (~46ms) */
 
 /* DMA can only reach the first 16MB, and 16-bit DMA can't cross a 128KB
    line: keep the buffer in the kernel's own (low) memory, on a 128KB line. */
@@ -137,11 +138,19 @@ static int wave(unsigned int phase)
     return (tri * 3 + sq) / 4;
 }
 
-static void render(short *out, int count)
+/* Music from an app: a ring of stereo frames at RATE. */
+#define STREAM_FRAMES (RATE * 3)
+static short *stream = 0;                   /* STREAM_FRAMES * 2 */
+static volatile unsigned int stream_read = 0, stream_write = 0;   /* frames, ever-growing */
+static int stream_owner = 0;
+static unsigned int stream_pos = 0;         /* resampling: 16.16 position */
+static short stream_last[2];
+
+static void render(short *out, int frames)
 {
     int volume = settings_get(SET_VOLUME);              /* 0..10 */
 
-    for (int i = 0; i < count; i++)
+    for (int i = 0; i < frames; i++)
     {
         int mix = 0;
 
@@ -152,11 +161,11 @@ static void render(short *out, int count)
             if (s->gate && s->hz)
             {
                 if (s->level < 4096)
-                    s->level += 64;                     /* ~3ms fade in */
+                    s->level += 32;                     /* ~3ms fade in */
             }
             else if (s->level > 0)
             {
-                s->level -= 24;                         /* ~8ms fade out */
+                s->level -= 12;                         /* ~8ms fade out */
                 if (s->level < 0)
                     s->level = 0;
             }
@@ -171,21 +180,34 @@ static void render(short *out, int count)
         /* Notes: four voices at full level could reach 4x, so keep them down. */
         int sample = mix * volume * 256 / 22;
 
-        /* Recorded sounds, as they are (scaled by the volume). */
+        /* Recorded sounds (22050 a second: each sample twice). */
         int recorded = 0;
         for (int e = 0; e < EFFECT_VOICES; e++)
             if (playing[e].samples)
             {
-                recorded += playing[e].samples[playing[e].position++];
-                if (playing[e].position >= playing[e].count)
+                recorded += playing[e].samples[playing[e].position >> 1];
+                if ((++playing[e].position >> 1) >= playing[e].count)
                     playing[e].samples = 0;
             }
         sample += recorded * volume / 11;
 
-        if (sample > 32767) sample = 32767;
-        if (sample < -32768) sample = -32768;
+        int left = sample, right = sample;
 
-        out[i] = (short)sample;
+        if (stream && stream_read != stream_write)
+        {
+            const short *f = &stream[(stream_read % STREAM_FRAMES) * 2];
+            left += f[0] * volume / 10;
+            right += f[1] * volume / 10;
+            stream_read++;
+        }
+
+        if (left > 32767) left = 32767;
+        if (left < -32768) left = -32768;
+        if (right > 32767) right = 32767;
+        if (right < -32768) right = -32768;
+
+        out[i * 2] = (short)left;
+        out[i * 2 + 1] = (short)right;
     }
 }
 
@@ -207,7 +229,7 @@ static void sb_irq(void)
         return;
     }
 
-    render(dma_buffer + next_half * HALF, HALF);
+    render(dma_buffer + next_half * HALF, HALF / 2);
     next_half ^= 1;
 }
 
@@ -253,7 +275,7 @@ static void sb_start(void)
 
     quiet_ticks = 0;
     next_half = 0;
-    render(dma_buffer, HALF * 2);                       /* the first sound, both halves */
+    render(dma_buffer, HALF);                           /* the first sound, both halves */
 
     /* DMA channel 5 (16-bit): auto-repeat, memory -> card. Addresses and
        lengths are in 16-bit words. */
@@ -272,7 +294,7 @@ static void sb_start(void)
     dsp_write((RATE >> 8) & 0xFF);
     dsp_write(RATE & 0xFF);
     dsp_write(0xB6);                                    /* 16-bit, auto-init, output */
-    dsp_write(0x10);                                    /* mono, signed */
+    dsp_write(0x30);                                    /* stereo, signed */
     dsp_write((HALF - 1) & 0xFF);                       /* IRQ every half */
     dsp_write(((HALF - 1) >> 8) & 0xFF);
 
@@ -379,6 +401,9 @@ int sound_play(int voice, const struct app_note *notes, int count, int owner)
 
 void sound_stop_owner(int owner)
 {
+    if (stream_owner == owner)
+        sound_stream_stop(owner);
+
     for (int v = 0; v < SOUND_VOICES; v++)
         if (voices[v].owner == owner && voices[v].count)
             sound_play(v, 0, 0, owner);
@@ -425,7 +450,7 @@ void sound_tick(void)
             struct app_note n = s->notes[s->position++];
 
             s->hz = n.hz;
-            s->step = n.hz * 194783u;       /* 2^32 / 22050 per Hz */
+            s->step = n.hz * 97392u;        /* 2^32 / 44100 per Hz */
             s->gate = n.hz != 0;
             s->remaining = n.ticks ? n.ticks : 1;
             s->length = s->remaining;
@@ -449,6 +474,8 @@ void sound_tick(void)
     for (int e = 0; e < EFFECT_VOICES; e++)
         if (playing[e].samples)
             busy = 1;
+    if (stream_read != stream_write)
+        busy = 1;
     quiet_ticks = busy ? 0 : quiet_ticks + 1;
 
     /* The PC speaker can only play one note: the highest (the melody). */
@@ -519,4 +546,102 @@ void sound_chime(int which)
         sound_play(3, test, 2, 0);
         break;
     }
+}
+
+
+/* ---------- music from apps ---------- */
+
+/*
+ * Queue 16-bit samples (mono or stereo, any rate up to 96000, at most
+ * 32768 frames a call): they're
+ * turned into 44100 stereo here. 1 = taken, 0 = not enough room yet
+ * (try again a little later), -1 = can't play.
+ */
+int sound_stream(const short *in, int count, int rate, int channels, int owner)
+{
+    if (!sb16 || count < 0 || count > 32768 || rate < 4000 || rate > 96000 ||
+        (channels != 1 && channels != 2))
+        return -1;
+
+    if (!stream && !(stream = kmalloc(STREAM_FRAMES * 4)))
+        return -1;
+
+    if (stream_owner != owner)
+    {
+        /* Someone else's music stops. */
+        unsigned int flags = irq_off();
+        stream_read = stream_write = 0;
+        irq_restore(flags);
+        stream_owner = owner;
+        stream_pos = 0;
+        stream_last[0] = stream_last[1] = 0;
+    }
+
+    unsigned int step = (((unsigned int)rate << 15) / RATE) << 1;     /* input frames per output, 16.16 */
+    unsigned int out_frames = (unsigned int)count / (unsigned int)rate * RATE
+                            + (unsigned int)count % (unsigned int)rate * RATE / (unsigned int)rate + 4;
+
+    if (stream_write - stream_read + out_frames > STREAM_FRAMES - 16)
+        return 0;
+
+    unsigned int pos = stream_pos;          /* 16.16, in input frames; -1 = stream_last */
+    unsigned int w = stream_write;
+
+    for (;;)
+    {
+        int index = (int)(pos >> 16);
+
+        if (index >= count)
+            break;
+
+        int frac = (int)(pos & 0xFFFF) >> 1;     /* 0..32767 */
+        int l0, r0, l1, r1;
+
+        if (channels == 2)
+        {
+            l1 = in[index * 2]; r1 = in[index * 2 + 1];
+            l0 = index ? in[index * 2 - 2] : stream_last[0];
+            r0 = index ? in[index * 2 - 1] : stream_last[1];
+        }
+        else
+        {
+            l1 = r1 = in[index];
+            l0 = r0 = index ? in[index - 1] : stream_last[0];
+        }
+
+        /* Linear: between the frame before and this one. */
+        short *f = &stream[(w % STREAM_FRAMES) * 2];
+        f[0] = (short)(l0 + (((l1 - l0) * frac) >> 15));
+        f[1] = (short)(r0 + (((r1 - r0) * frac) >> 15));
+        w++;
+        pos += step;
+    }
+
+    stream_pos = pos - ((unsigned int)count << 16);
+    if (count)
+    {
+        stream_last[0] = channels == 2 ? in[count * 2 - 2] : in[count - 1];
+        stream_last[1] = channels == 2 ? in[count * 2 - 1] : in[count - 1];
+    }
+
+    stream_write = w;                       /* now the interrupt can play them */
+    quiet_ticks = 0;
+    sb_start();
+    return 1;
+}
+
+int sound_stream_left(int owner)
+{
+    if (owner != stream_owner)
+        return 0;
+    return (int)(stream_write - stream_read);
+}
+
+void sound_stream_stop(int owner)
+{
+    if (owner != stream_owner)
+        return;
+    unsigned int flags = irq_off();
+    stream_read = stream_write;
+    irq_restore(flags);
 }

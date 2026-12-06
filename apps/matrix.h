@@ -163,6 +163,17 @@ static inline int folder_create(const char *path) { return syscall5(SYS_FOLDER_C
 /* Open a file in the app made for it (like double-clicking it in Files). */
 static inline int open_file(const char *path) { return syscall5(SYS_OPEN, (u32)path, 0, 0, 0, 0); }
 
+/* 4.9: a window the desktop can resize and snap. It sends EVENT_APP_RESIZE
+   (x = width, y = height); call window() with that size and redraw. */
+static inline void window_resizable(int min_w, int min_h) { syscall5(SYS_WINDOW_RESIZABLE, min_w, min_h, 0, 0, 0); }
+static inline int file_move(const char *path, const char *folder) { return syscall5(SYS_FILE_MOVE, (u32)path, (u32)folder, 0, 0, 0); }
+/* Music: 16-bit samples (mono or stereo L,R), up to 32768 frames a call.
+   1 = queued, 0 = no room yet (try again in a moment), -1 = no sound card. */
+static inline int audio_play(const short *samples, int frames, int rate, int channels)
+{ return syscall5(SYS_AUDIO_PLAY, (u32)samples, frames, (u32)rate | ((u32)channels << 24), 0, 0); }
+static inline int audio_left(void) { return syscall5(SYS_AUDIO_STATUS, 0, 0, 0, 0, 0); }   /* frames still to play (at 44100) */
+static inline void audio_stop(void) { syscall5(SYS_AUDIO_STOP, 0, 0, 0, 0, 0); }
+
 /* ---------- helpers (matrix.c) ---------- */
 
 void text_centered(int cx, int y, const char *s, u32 rgb, int font);

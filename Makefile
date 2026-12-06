@@ -31,7 +31,7 @@ C_SOURCES = kernel/kernel.c kernel/matrixfs.c kernel/lib.c \
 C_OBJECTS = $(patsubst %.c,$(BUILD)/%.o,$(C_SOURCES))
 
 # entry.o must be first: stage 2 jumps to the kernel's first byte.
-ASM_OBJECTS = $(BUILD)/kernel/entry.o $(BUILD)/kernel/interrupts.o
+ASM_OBJECTS = $(BUILD)/kernel/entry.o $(BUILD)/kernel/interrupts.o $(BUILD)/kernel/biosblob.o
 
 STAGE2_SECTORS = 4
 
@@ -43,7 +43,7 @@ STAGE2_SECTORS = 4
 # ---------- apps ----------
 # Each app is a separate program, linked to run at 0x40000000 and written
 # to its own 128KB slot on the disk (sector 13312 + slot * 256).
-APPS = calculator clock photos music web notes
+APPS = calculator clock photos music web notes snake
 APP_SLOT_SECTOR = 13312
 APP_BINS = $(patsubst %,$(BUILD)/apps/%.app,$(APPS))
 
@@ -51,13 +51,24 @@ $(BUILD)/apps/start.o: apps/start.asm
 	@mkdir -p $(dir $@)
 	$(ASM) -f elf32 $< -o $@
 
+# Web is the biggest app: built for size, so it fits its 128KB slot.
+$(BUILD)/apps/web.o: CFLAGS := $(filter-out -O2,$(CFLAGS)) -Os
+
 $(BUILD)/apps/%.o: apps/%.c apps/matrix.h include/matrix_abi.h
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 # The app library: every app links it, and only takes the parts it uses.
-LIB_SOURCES = matrix textedit image
+LIB_SOURCES = matrix textedit image mp3 mem
 LIB_OBJECTS = $(patsubst %,$(BUILD)/lib/%.o,$(LIB_SOURCES))
+
+# The MP3 decoder (minimp3) uses floating point: built with the x87 maths
+# unit on (the kernel switches its registers between apps).
+APP_FPU_CFLAGS = $(filter-out -mno-80387,$(CFLAGS)) -w
+
+$(BUILD)/lib/mp3.o: apps/lib/mp3.c apps/lib/mp3.h apps/lib/minimp3/minimp3.h
+	@mkdir -p $(dir $@)
+	$(CC) $(APP_FPU_CFLAGS) -Iapps/lib/minimp3 -c $< -o $@
 
 $(BUILD)/lib/%.o: apps/lib/%.c apps/matrix.h include/matrix_abi.h
 	@mkdir -p $(dir $@)
@@ -95,6 +106,13 @@ $(BUILD)/kernel.bin: $(BUILD)/kernel.elf
 	$(LD) -flavor gnu -m elf_i386 -T linker.ld -nostdlib --oformat binary \
 		-o $@ $(ASM_OBJECTS) $(C_OBJECTS)
 
+# The BIOS bridge: real-mode code the kernel copies to 0x6000 (USB sticks on real PCs).
+$(BUILD)/bios.bin: boot/bios.asm
+	@mkdir -p $(dir $@)
+	$(ASM) -f bin $< -o $@
+
+$(BUILD)/kernel/biosblob.o: $(BUILD)/bios.bin
+
 $(BUILD)/stage2.bin: boot/stage2.asm
 	@mkdir -p $(dir $@)
 	$(ASM) -f bin $< -o $@
@@ -109,10 +127,12 @@ $(BUILD)/boot.bin: boot/boot.asm $(BUILD)/kernel.bin
 # The image is a 16MB hard disk:
 #   sector 0          boot sector
 #   sectors 1-4       stage 2
-#   sectors 5-1000    kernel
+#   sectors 5-...     kernel (up to ~570KB: it's loaded below 640KB)
 #   sector 1020       user account        sector 1021  settings
 #   sectors 1024+     old MatrixFS 1 (copied into MatrixFS 2 on first boot)
 #   sectors 2048+     wallpaper pack (assets/wallpapers.bin)
+#   sector 13304      your account (until 4.9: sector 1020)
+#   sector 13305      settings (until 4.9: sector 1021)
 #   sectors 13312+    apps, 256 sectors (128KB) each (up to 8)
 #   sectors 15360+    trusted root certificates for https (assets/roots.bin, up to 128KB)
 #   sectors 15616+    system sounds (assets/sounds.bin, up to 384KB)

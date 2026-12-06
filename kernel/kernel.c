@@ -1,5 +1,5 @@
 // MatrixOS Kernel
-// Version 4.8 - faster graphics (redraws only what changed), widgets, system sounds, lock screen, screenshots
+// Version 4.9 - window snapping and Alt+Tab, MP3 music, Snake, Web tabs and CSS, USB sticks on real PCs
 //
 // kernel_main() sets up the hardware and services in order, then runs
 // the boot splash, the login screen and the desktop. The pieces live in:
@@ -89,6 +89,7 @@ void kernel_main(void)
     theme_apply();          /* colours from the Appearance settings */
     boot_step("Finding apps...");
     apps_init();            /* find the apps on the disk */
+    fpu_init();             /* floating point for apps that use it */
     boot_step("Starting sound...");
     sound_init();           /* Sound Blaster 16 or the PC speaker */
     boot_step("Starting the network...");

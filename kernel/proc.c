@@ -21,8 +21,8 @@
 #define APP_SLOTS        8
 #define QUEUE_SIZE       32
 #define MAX_RUN_TICKS    (TIMER_HZ * 3)      /* "not responding" limit */
-#define MAX_WINDOW_W     1000
-#define MAX_WINDOW_H     640
+#define MAX_WINDOW_W     1920
+#define MAX_WINDOW_H     1080
 
 enum { PROC_FREE, PROC_READY, PROC_WAITING, PROC_RUNNING };
 
@@ -48,6 +48,7 @@ struct proc
     int queue_head, queue_tail;
 
     int window_w, window_h;
+    int resizable, min_w, min_h;    /* SYS_WINDOW_RESIZABLE */
     char title[32];
     unsigned int *surface;          /* window contents (kernel memory) */
     int dirty;
@@ -56,6 +57,9 @@ struct proc
     unsigned int timer_next;
 
     char arg[256];                  /* what it was opened with (a file) */
+
+    unsigned char fpu[108];         /* its maths unit (x87) registers, FNSAVE */
+    int fpu_used;
 };
 
 static struct app_entry apps[MAX_APPS];
@@ -154,8 +158,62 @@ int proc_alive(int pid)
     return pid >= 0 && pid < MAX_PROCS && procs[pid].state != PROC_FREE;
 }
 
+/*
+ * The x87 maths unit (for apps that use floating point, like the MP3
+ * decoder). The kernel never uses it, so it's switched lazily: when a
+ * different app runs, the CPU is told (CR0.TS) to trap on its first
+ * maths instruction (#NM), and only then are the registers swapped.
+ */
+static int fpu_owner = -1;
+
+static void fpu_trap_on(int on)
+{
+    unsigned int cr0;
+    __asm__ volatile ("movl %%cr0, %0" : "=r"(cr0));
+    cr0 = on ? cr0 | 8 : cr0 & ~8u;
+    __asm__ volatile ("movl %0, %%cr0" : : "r"(cr0) : "memory");
+}
+
+void fpu_init(void)
+{
+    unsigned int cr0;
+    __asm__ volatile ("movl %%cr0, %0" : "=r"(cr0));
+    cr0 &= ~4u;                                 /* EM off: there is a maths unit */
+    cr0 |= 2u | 0x20u;                          /* MP, NE */
+    __asm__ volatile ("movl %0, %%cr0" : : "r"(cr0) : "memory");
+    __asm__ volatile ("clts; fninit");
+    fpu_owner = -1;
+    fpu_trap_on(1);
+}
+
+/* #NM from an app: give it the maths unit. */
+void proc_fpu_trap(void)
+{
+    __asm__ volatile ("clts");
+
+    if (fpu_owner >= 0 && fpu_owner != current && procs[fpu_owner].state != PROC_FREE)
+        __asm__ volatile ("fnsave %0" : "=m"(procs[fpu_owner].fpu));
+
+    if (current >= 0)
+    {
+        struct proc *p = &procs[current];
+
+        if (p->fpu_used)
+            __asm__ volatile ("frstor %0" : : "m"(p->fpu));
+        else
+        {
+            __asm__ volatile ("fninit");
+            p->fpu_used = 1;
+        }
+        fpu_owner = current;
+    }
+}
+
 static void release(struct proc *p)
 {
+    if (fpu_owner == (int)(p - procs))
+        fpu_owner = -1;
+
     sound_stop_owner((int)(p - procs) + 1);
     net_fetch_cancel((int)(p - procs) + 1);
 
@@ -267,6 +325,8 @@ int proc_launch_arg(int app_index, const char *arg)
     p->size = size;
     p->queue_head = p->queue_tail = 0;
     p->surface = 0;
+    p->resizable = 0;
+    p->fpu_used = 0;
     p->window_w = p->window_h = 0;
     p->dirty = 0;
     p->wait_ptr = 0;
@@ -288,6 +348,41 @@ int proc_launch_arg(int app_index, const char *arg)
 /* ========================================
    Events
    ======================================== */
+
+/* Can the app's window be resized (and how small)? */
+int proc_resizable(int pid, int *min_w, int *min_h)
+{
+    if (!proc_alive(pid) || !procs[pid].resizable)
+        return 0;
+    *min_w = procs[pid].min_w;
+    *min_h = procs[pid].min_h;
+    return 1;
+}
+
+/* The desktop wants the app's window this size (the app answers with SYS_WINDOW). */
+void proc_resize(int pid, int w, int h)
+{
+    if (!proc_alive(pid) || !procs[pid].resizable)
+        return;
+    if (w > MAX_WINDOW_W) w = MAX_WINDOW_W;
+    if (h > MAX_WINDOW_H) h = MAX_WINDOW_H;
+    if (w < procs[pid].min_w) w = procs[pid].min_w;
+    if (h < procs[pid].min_h) h = procs[pid].min_h;
+
+    struct proc *p = &procs[pid];
+
+    /* Replace a resize that hasn't been handled yet. */
+    for (int i = p->queue_head; i != p->queue_tail; i = (i + 1) % QUEUE_SIZE)
+        if (p->queue[i].type == EVENT_APP_RESIZE)
+        {
+            p->queue[i].x = w;
+            p->queue[i].y = h;
+            return;
+        }
+
+    struct app_event e = { EVENT_APP_RESIZE, w, h, 0, 0 };
+    proc_send_event(pid, &e);
+}
 
 void proc_send_event(int pid, const struct app_event *e)
 {
@@ -371,6 +466,7 @@ static void run(int pid)
     run_started = timer_ticks();
 
     paging_map_app(p->memory, p->size);
+    fpu_trap_on(fpu_owner != pid);              /* its own maths registers come when used */
 
     /* app_enter "returns" here through app_leave(). */
     __asm__ volatile ("cli");
@@ -943,6 +1039,35 @@ void syscall_dispatch(struct interrupt_frame *f)
 
     case SYS_SYSTEM_SOUND:
         result = user_string(a, text, sizeof(text)) ? sound_effect(text) : 0;
+        break;
+
+    case SYS_WINDOW_RESIZABLE:
+        p->resizable = 1;
+        p->min_w = a < 200 ? 200 : a > 900 ? 900 : (int)a;
+        p->min_h = b < 120 ? 120 : b > 600 ? 600 : (int)b;
+        break;
+
+    case SYS_FILE_MOVE:
+    {
+        char folder[256];
+        int index = user_string(a, text, sizeof(text)) ? matrixfs_resolve(FS_ROOT, text) : -1;
+        int dir = user_string(b, folder, sizeof(folder)) ? matrixfs_resolve(FS_ROOT, folder) : -1;
+
+        result = index > 0 && dir >= 0 && matrixfs_move(index, dir) ? 0 : -1;
+        break;
+    }
+
+    case SYS_AUDIO_PLAY:
+        result = user_range(a, b * 2 * ((c >> 24) == 2 ? 2 : 1))
+               ? sound_stream((const short *)a, (int)b, (int)(c & 0xFFFFFF), (int)(c >> 24), current + 1) : 0;
+        break;
+
+    case SYS_AUDIO_STATUS:
+        result = sound_stream_left(current + 1);
+        break;
+
+    case SYS_AUDIO_STOP:
+        sound_stream_stop(current + 1);
         break;
 
     case SYS_NET_SECURITY:

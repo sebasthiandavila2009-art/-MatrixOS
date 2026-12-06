@@ -35,6 +35,7 @@ enum app_icon
 {
     APP_ICON_GENERIC, APP_ICON_CALCULATOR, APP_ICON_CLOCK, APP_ICON_PHOTOS,
     APP_ICON_MUSIC, APP_ICON_WEB, APP_ICON_NOTES,
+    APP_ICON_SNAKE,         /* 4.9 */
 };
 
 /* System calls. */
@@ -87,6 +88,16 @@ enum
                            (sw x sh) scaled into the box, see-through parts blended */
     SYS_NET_SECURITY,   /* (id, reason, size) -> 1 site confirmed, 0 not (reason why), -1 not https */
     SYS_SYSTEM_SOUND,   /* (name) e.g. "notification", "error" -> 1 played */
+
+    /* Added in MatrixOS 4.9 */
+    SYS_WINDOW_RESIZABLE, /* (min w, min h) the window can be resized and snapped:
+                             EVENT_APP_RESIZE says the new size (x = w, y = h);
+                             the app calls SYS_WINDOW with it and redraws */
+    SYS_FILE_MOVE,      /* (path, folder path) -> 0, -1 */
+    SYS_AUDIO_PLAY,     /* (samples, frames <= 32768, rate | channels << 24) 16-bit signed PCM
+                           -> 1 queued, 0 no room yet (try again soon), -1 can't play */
+    SYS_AUDIO_STATUS,   /* () -> samples still to play (per channel), 0 = done */
+    SYS_AUDIO_STOP,     /* () */
 };
 
 /* Fetching a web page (http:// only for now). */
@@ -136,6 +147,14 @@ struct app_net_info
 #define KEY_PASTE       0x16
 #define KEY_CUT         0x18
 #define KEY_SAVE        0x10        /* Ctrl + S */
+/* Added in MatrixOS 4.9 */
+#define KEY_NEW_TAB     0x04        /* Ctrl + T */
+#define KEY_CLOSE_TAB   0x06        /* Ctrl + W */
+#define KEY_FOCUS_BAR   0x0C        /* Ctrl + L (the address bar) */
+#define KEY_NEXT_TAB    0x17        /* Ctrl + Tab */
+#define KEY_ALT_TAB     0x15        /* Alt + Tab: switch windows (the desktop handles it) */
+#define KEY_ALT_UP      0x07        /* Alt let go (ends the window switcher) */
+#define KEY_BACK        0x08 + 0x100 /* (unused: Backspace is '\b') */
 
 /* One note for SYS_SOUND_PLAY: a frequency (0 = rest) and how long. */
 struct app_note
@@ -166,6 +185,7 @@ enum
     EVENT_APP_WHEEL,
     EVENT_APP_TIMER,        /* from SYS_TIMER */
     EVENT_APP_NET,          /* a fetch finished: key = its id */
+    EVENT_APP_RESIZE,       /* (4.9) the desktop resized the window: x = width, y = height */
 };
 
 struct app_event

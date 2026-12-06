@@ -143,7 +143,11 @@ struct window
     int x, y, w, h;
     const char *title;
     int minimized;              /* open, but tucked away in the dock */
+    int snap;                   /* SNAP_*: filling the screen or one half */
+    int rx, ry, rw, rh;         /* where it was before it snapped */
 };
+
+enum { SNAP_NONE, SNAP_LEFT, SNAP_RIGHT, SNAP_MAX };
 
 /* Built-in apps first, then one window per running app (process). */
 #define WIN_COUNT (APP_COUNT + MAX_PROCS)

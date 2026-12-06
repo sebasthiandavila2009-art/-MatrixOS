@@ -8,7 +8,8 @@
  */
 #include "../include/matrixos.h"
 
-#define SETTINGS_SECTOR  1021
+#define SETTINGS_SECTOR  13305          /* (until 4.9 it was 1021) */
+#define OLD_SETTINGS_SECTOR 1021
 #define SETTINGS_VERSION 4
 
 struct settings_record
@@ -73,6 +74,14 @@ void settings_load(void)
 
     if (!ata_present() || !ata_read(SETTINGS_SECTOR, 1, &disk))
         return;
+
+    /* Moved here in 4.9: bring the settings over from where they were. */
+    if (disk.magic[0] != 'M' || disk.magic[1] != 'X' || disk.magic[2] != 'S' || disk.magic[3] != 'T')
+    {
+        if (ata_read(OLD_SETTINGS_SECTOR, 1, &disk) &&
+            disk.magic[0] == 'M' && disk.magic[1] == 'X' && disk.magic[2] == 'S' && disk.magic[3] == 'T')
+            ata_write(SETTINGS_SECTOR, 1, &disk);
+    }
 
     if (disk.magic[0] != 'M' || disk.magic[1] != 'X' ||
         disk.magic[2] != 'S' || disk.magic[3] != 'T')

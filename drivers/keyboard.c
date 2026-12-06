@@ -18,6 +18,7 @@ static volatile unsigned int buffer_tail = 0;
 
 static int shift_down = 0;
 static int ctrl_down = 0;
+static int alt_down = 0;
 static int caps_lock = 0;
 static int extended = 0;
 
@@ -145,6 +146,20 @@ char keyboard_get_char(void)
                 continue;
             }
 
+            if (key == 0x38)                    /* right Alt (AltGr) */
+            {
+                if (released && alt_down)
+                {
+                    alt_down = 0;
+                    return KEY_ALT_UP;
+                }
+                alt_down = !released;
+                continue;
+            }
+
+            if (key == 0x2A || key == 0x36)     /* fake Shift around some keys */
+                continue;
+
             if (released)
                 continue;
 
@@ -171,6 +186,17 @@ char keyboard_get_char(void)
             continue;
         }
 
+        if (key == 0x38)                         /* left Alt */
+        {
+            if (released && alt_down)
+            {
+                alt_down = 0;
+                return KEY_ALT_UP;
+            }
+            alt_down = !released;
+            continue;
+        }
+
         if (key == 0x2A || key == 0x36)          /* left / right Shift */
         {
             shift_down = !released;
@@ -189,11 +215,18 @@ char keyboard_get_char(void)
         if (key >= sizeof(normal_map))
             continue;
 
+        if (alt_down && key == 0x0F)             /* Alt + Tab */
+            return KEY_ALT_TAB;
+
         if (ctrl_down)
         {
             /* Ctrl shortcuts: only the editing ones mean something. */
             switch (normal_map[key])
             {
+            case 't': return KEY_NEW_TAB;
+            case 'w': return KEY_CLOSE_TAB;
+            case 'l': return KEY_FOCUS_BAR;
+            case '\t': return KEY_NEXT_TAB;
             case 'a': return KEY_SELECT_ALL;
             case 'c': return KEY_COPY;
             case 'v': return KEY_PASTE;
