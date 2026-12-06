@@ -1,10 +1,16 @@
 /*
  * MatrixOS desktop
  *
- * Draws the desktop (wallpaper, top bar, sidebar, widgets, desktop
- * icons, dock) and runs the window manager: opening, focusing,
- * dragging (by the title bar), minimizing (to the dock) and closing
- * app windows, and sending mouse and keyboard events to the right place.
+ * Draws the desktop (wallpaper, top bar, sidebar, widgets, dock) and runs
+ * the window manager: opening, focusing, dragging (by the title bar),
+ * minimizing (to the dock) and closing app windows, and sending mouse and
+ * keyboard events to the right place.
+ *
+ * Drawing is done in two layers: the background (wallpaper, widgets,
+ * dock...) is kept in its own picture and only redrawn when something on
+ * it changes; windows go on top of it. Only the part of the screen that
+ * changed (the "damage") is redrawn and sent to the screen, so moving the
+ * mouse or typing in a window doesn't redraw everything.
  */
 #include "../include/ui.h"
 
@@ -21,11 +27,52 @@ static int z_order[WIN_COUNT];
 /* Message shown at the top of the screen for a few seconds. */
 static char banner[96];
 static unsigned int banner_until = 0;
+static int banner_error = 1;
 static int theme_seen = -1;
 static int z_count = 0;
 
-static int needs_redraw = 1;
 static int logout_requested = 0;
+static int last_frame_reset = 0;
+
+/* The background layer, and the part of the screen to redraw next. */
+static unsigned int *background = 0;
+static int background_w = 0, background_h = 0;
+static int background_dirty = 1;
+static int dmg_x0, dmg_y0, dmg_x1, dmg_y1;
+
+static void damage(int x, int y, int w, int h)
+{
+    if (w <= 0 || h <= 0)
+        return;
+    if (dmg_x1 <= dmg_x0)
+    {
+        dmg_x0 = x; dmg_y0 = y; dmg_x1 = x + w; dmg_y1 = y + h;
+        return;
+    }
+    if (x < dmg_x0) dmg_x0 = x;
+    if (y < dmg_y0) dmg_y0 = y;
+    if (x + w > dmg_x1) dmg_x1 = x + w;
+    if (y + h > dmg_y1) dmg_y1 = y + h;
+}
+
+/* Something on the background changed: redraw it, and the whole screen. */
+static void redraw_all(void)
+{
+    background_dirty = 1;
+    damage(0, 0, screen_width, screen_height);
+}
+
+/* A part of the background changed. */
+static void redraw_background(int x, int y, int w, int h)
+{
+    background_dirty = 1;
+    damage(x, y, w, h);
+}
+
+static int needs_render(void)
+{
+    return dmg_x1 > dmg_x0;
+}
 
 static int dragging = -1;
 static int drag_dx, drag_dy;
@@ -40,13 +87,26 @@ static int clock_minute_shown = -1;
 /* Layout, worked out from the screen size in layout(). */
 static int sidebar_x, sidebar_y, sidebar_w, sidebar_h;
 static int widgets_x, widgets_w;
-static int welcome_y, calendar_y, wallpaper_card_y;
+
+/* Home-screen widgets: each can be removed, and added back with "Edit widgets". */
+enum { WIDGET_WELCOME, WIDGET_CALENDAR, WIDGET_WALLPAPER, WIDGET_CLOCK, WIDGET_SYSTEM, WIDGET_COUNT };
+static const char *const widget_names[WIDGET_COUNT] = { "Welcome", "Calendar", "Wallpaper", "Clock", "System" };
+static const int widget_heights[WIDGET_COUNT] = { 118, 214, 74, 176, 150 };
+static int widget_x[WIDGET_COUNT], widget_y[WIDGET_COUNT];      /* -1 = not shown */
+static int edit_x, edit_y;                  /* the "Edit widgets" button */
+static int picker_open = 0;                 /* the list of widgets to show */
+static int picker_x, picker_y;              /* where it opened (it stays put) */
+#define EDIT_W     132
+#define EDIT_H     32
+#define PICKER_W   240
+#define PICKER_ROW 40
 static int dock_x, dock_y, dock_w, dock_h;
 static int hub_btn_x, search_x, search_w, apps_x;
-static int icons_x;
+static int lock_x = -1000, lock_w = 0;      /* your name in the top bar: click to lock */
 
 static void layout(void);
 static void render(void);
+static void lock_screen(void);
 
 #define SIDEBAR_ITEMS 5
 #define SIDEBAR_STEP  58
@@ -55,7 +115,6 @@ static void render(void);
 #define DOCK_BUILTIN  3
 #define DOCK_MAX      (DOCK_BUILTIN + MAX_APPS)
 #define INSTALLED(i)  (100 + (i))        /* dock id for installed app i */
-#define DESKTOP_ICONS 5
 
 static const int dock_builtin[DOCK_BUILTIN] = { APP_FILES, APP_TERMINAL, APP_SETTINGS };
 
@@ -110,6 +169,17 @@ static int item_minimized(int item)
     return windows[item].minimized;
 }
 
+/* A message at the top for a few seconds, with a sound. */
+static void show_banner(const char *text, const char *sound)
+{
+    str_copy(banner, text, sizeof(banner));
+    banner_until = timer_ticks() + TIMER_HZ * 4;
+    banner_error = sound && sound[0] == 'e';
+    damage(0, 0, screen_width, 80);
+    if (sound)
+        sound_effect(sound);
+}
+
 /* Open a built-in app, or launch / focus an installed one. */
 void launch_item(int item)
 {
@@ -131,10 +201,7 @@ void launch_item(int item)
     }
 
     if (proc_launch(item - 100) < 0)
-    {
-        str_copy(banner, "Couldn't start the app (not enough memory or too many apps open)", sizeof(banner));
-        banner_until = timer_ticks() + TIMER_HZ * 4;
-    }
+        show_banner("Couldn't start the app (not enough memory or too many apps open)", "error");
 }
 
 
@@ -156,7 +223,7 @@ void desktop_screen_changed(void)
     if (mouse_x >= screen_width) mouse_x = screen_width - 1;
     if (mouse_y >= screen_height) mouse_y = screen_height - 1;
 
-    needs_redraw = 1;
+    redraw_all();
 }
 
 /* Draw everything right now (for long jobs like ping, between steps). */
@@ -167,7 +234,16 @@ void desktop_render_now(void)
 
 void desktop_request_redraw(void)
 {
-    needs_redraw = 1;
+    redraw_all();
+}
+
+/* Just one window changed (e.g. a built-in app redrew itself). */
+static void damage_window(int app)
+{
+    struct window *w = &windows[app];
+
+    if (app >= 0 && app < WIN_COUNT && w->open && !w->minimized)
+        damage(w->x - 2, w->y - 2, w->w + 10, w->h + 14);     /* with its shadow */
 }
 
 void desktop_logout(void)
@@ -215,6 +291,9 @@ void window_open(int app)
 
     w->minimized = 0;
 
+    if (app == APP_HUB)
+        w->h = hub_height();
+
     if (!w->open)
     {
         /* Cascade new windows a little so they don't sit exactly on top. */
@@ -228,6 +307,7 @@ void window_open(int app)
         if (w->y < 10) w->y = 10;
 
         w->open = 1;
+        sound_effect("app_open");
 
         if (app == APP_TERMINAL)
             terminal_reset();
@@ -235,7 +315,7 @@ void window_open(int app)
 
     z_raise(app);
     search_focused = 0;
-    needs_redraw = 1;
+    redraw_all();
 }
 
 void window_close(int app)
@@ -244,6 +324,9 @@ void window_close(int app)
     if (app >= APP_COUNT)
         proc_kill(app - APP_COUNT);
 
+    if (windows[app].open)
+        sound_effect("app_close");
+
     windows[app].open = 0;
     windows[app].minimized = 0;
     z_remove(app);
@@ -251,7 +334,7 @@ void window_close(int app)
     if (dragging == app)
         dragging = -1;
 
-    needs_redraw = 1;
+    redraw_all();
 }
 
 void window_minimize(int app)
@@ -265,7 +348,7 @@ void window_minimize(int app)
     if (dragging == app)
         dragging = -1;
 
-    needs_redraw = 1;
+    redraw_all();
 }
 
 static int minimize_button_hit(struct window *w)
@@ -406,9 +489,6 @@ static void layout(void)
 
     widgets_x = sidebar_x + sidebar_w + 18;
     widgets_w = 240;
-    welcome_y = 96;
-    calendar_y = welcome_y + 118 + 14;
-    wallpaper_card_y = calendar_y + 214 + 14;
 
     dock_h = 76;
     search_w = 250;
@@ -425,7 +505,31 @@ static void layout(void)
     search.w = search_w;
     search.h = 44;
 
-    icons_x = screen_width - 112;
+    /* Widgets: down a column, then another column when there's no room. */
+    int shown = settings_get(SET_WIDGETS), x = widgets_x, y = 96, bottom = dock_y - 24;
+
+    for (int i = 0; i < WIDGET_COUNT; i++)
+    {
+        widget_x[i] = widget_y[i] = -1;
+        if (!(shown >> i & 1))
+            continue;
+        if (y + widget_heights[i] > bottom && y > 96)
+        {
+            x += widgets_w + 16;
+            y = 96;
+        }
+        widget_x[i] = x;
+        widget_y[i] = y;
+        y += widget_heights[i] + 14;
+    }
+
+    if (y + EDIT_H > bottom)
+    {
+        x += widgets_w + 16;
+        y = 96;
+    }
+    edit_x = x;
+    edit_y = y;
 }
 
 
@@ -465,7 +569,13 @@ static void draw_top_bar(void)
     int y = 20;
     int ty = y + (36 - font_ui.height) / 2;
 
+    /* The name part of the pill locks the screen. */
+    lock_x = x;
+    lock_w = 16 + 22 + 8 + name_w + 14;
+
     ui_glass(x, y, w, 36, 18);
+    if (mouse_in(lock_x, y, lock_w, 36))
+        ui_hover(x, y, lock_w, 36, 18, 30);
 
     char initial[2];
     str_initial(initial, name);
@@ -542,7 +652,7 @@ static int sidebar_hit(void)
 
 static void draw_welcome_card(void)
 {
-    int x = widgets_x, y = welcome_y, w = widgets_w, h = 118;
+    int x = widget_x[WIDGET_WELCOME], y = widget_y[WIDGET_WELCOME], w = widgets_w, h = 118;
     char line[48], num[12];
 
     ui_glass(x, y, w, h, 20);
@@ -567,7 +677,7 @@ static void draw_welcome_card(void)
 
 static void draw_calendar_card(void)
 {
-    int x = widgets_x, y = calendar_y, w = widgets_w, h = 214;
+    int x = widget_x[WIDGET_CALENDAR], y = widget_y[WIDGET_CALENDAR], w = widgets_w, h = 214;
     char title[24], num[4];
 
     ui_glass(x, y, w, h, 20);
@@ -613,7 +723,7 @@ static void draw_calendar_card(void)
 
 static void draw_wallpaper_card(void)
 {
-    int x = widgets_x, y = wallpaper_card_y, w = widgets_w, h = 74;
+    int x = widget_x[WIDGET_WALLPAPER], y = widget_y[WIDGET_WALLPAPER], w = widgets_w, h = 74;
     int hover = mouse_in(x, y, w, h);
 
     ui_glass(x, y, w, h, 20);
@@ -651,53 +761,208 @@ static void draw_center_logo(void)
     gfx_text_centered(&font_brand_large, cx, y + logo_huge.h + 24, "MATRIX OS", 0xE6ECF8, 12);
 }
 
-/* Desktop icons: the top-level folders from MatrixFS. */
-static int desktop_entries[DESKTOP_ICONS];
-static int desktop_entry_count = 0;
-
-static void draw_desktop_icons(void)
+/* sin(step * 6 degrees) * 1000, for clock hands (60 steps around). */
+static int sin1000(int step)
 {
-    int all[32];
-    int n = matrixfs_list(FS_ROOT, all, 32);
+    static const short quarter[16] = {
+        0, 105, 208, 309, 407, 500, 588, 669, 743, 809, 866, 914, 951, 978, 995, 1000
+    };
+    step = ((step % 60) + 60) % 60;
+    if (step <= 15) return quarter[step];
+    if (step <= 30) return quarter[30 - step];
+    if (step <= 45) return -quarter[step - 30];
+    return -quarter[60 - step];
+}
 
-    desktop_entry_count = 0;
+static int cos1000(int step) { return sin1000(step + 15); }
 
-    /* Folders first. */
-    for (int pass = 0; pass < 2; pass++)
-        for (int i = 0; i < n && desktop_entry_count < DESKTOP_ICONS; i++)
-            if (matrixfs_is_directory(all[i]) == (pass == 0))
-                desktop_entries[desktop_entry_count++] = all[i];
+/* An analog clock with the time and date under it. */
+static void draw_clock_card(void)
+{
+    int x = widget_x[WIDGET_CLOCK], y = widget_y[WIDGET_CLOCK], w = widgets_w, h = 176;
+    int hour, minute, second;
+    char time_text[16], date_text[40], num[8];
 
-    for (int i = 0; i < desktop_entry_count; i++)
+    ui_glass(x, y, w, h, 20);
+    rtc_read(&hour, &minute, &second);
+
+    /* The face. */
+    int cx = x + 74, cy = y + h / 2, r = 56;
+    gfx_circle(cx, cy, r, theme.light ? 0xFFFFFF : 0x0B1222, theme.light ? 255 : 200);
+    gfx_round_outline(cx - r, cy - r, 2 * r, 2 * r, r, ACCENT, 160);
+    for (int i = 0; i < 12; i++)
     {
-        int entry = desktop_entries[i];
-        int y = 96 + i * 104;
-        int hover = mouse_in(icons_x, y, 90, 96);
+        int ox = sin1000(i * 5) * (r - 7) / 1000, oy = -cos1000(i * 5) * (r - 7) / 1000;
+        int ix = sin1000(i * 5) * (r - (i % 3 ? 11 : 15)) / 1000, iy = -cos1000(i * 5) * (r - (i % 3 ? 11 : 15)) / 1000;
+        gfx_line(cx + ix, cy + iy, cx + ox, cy + oy, i % 3 ? 1 : 2, TEXT_DIM, 255);
+    }
 
-        if (hover)
-            gfx_round_rect(icons_x, y - 4, 90, 98, 14, 0xFFFFFF, 22);
+    int hstep = (hour % 12) * 5 + minute / 12;
+    gfx_line(cx, cy, cx + sin1000(hstep) * (r - 26) / 1000, cy - cos1000(hstep) * (r - 26) / 1000, 4, TEXT, 255);
+    gfx_line(cx, cy, cx + sin1000(minute) * (r - 14) / 1000, cy - cos1000(minute) * (r - 14) / 1000, 3, TEXT, 255);
+    if (settings_get(SET_SECONDS))
+        gfx_line(cx, cy, cx + sin1000(second) * (r - 10) / 1000, cy - cos1000(second) * (r - 10) / 1000, 1, ACCENT, 255);
+    gfx_circle(cx, cy, 4, ACCENT, 255);
 
-        if (matrixfs_is_directory(entry))
-            gfx_image(icons_x + (90 - icon_folder.w) / 2, y, &icon_folder);
-        else
-        {
-            gfx_round_rect(icons_x + 26, y + 6, 38, 48, 6, 0xEEF2FF, 255);
-            gfx_fill(icons_x + 34, y + 22, 22, 3, 0x8A9AB8);
-            gfx_fill(icons_x + 34, y + 30, 22, 3, 0x8A9AB8);
-            gfx_fill(icons_x + 34, y + 38, 14, 3, 0x8A9AB8);
-        }
+    /* Digital time and the date. */
+    format_clock(time_text, hour, minute, 0);
+    if (settings_get(SET_SECONDS))
+    {
+        /* No seconds here (the hand shows them): drop ":00". */
+        int colons = 0;
+        for (int i = 0; time_text[i]; i++)
+            if (time_text[i] == ':' && ++colons == 2)
+            {
+                int k = i;
+                while (time_text[k + 3])
+                {
+                    time_text[k] = time_text[k + 3];
+                    k++;
+                }
+                time_text[k] = 0;
+                break;
+            }
+    }
+    gfx_text(&font_title, x + 146, y + 52, time_text, TEXT);
+    str_copy(date_text, weekday_short[day_of_week(today_year, today_month, today_day)], 40);
+    gfx_text(&font_ui_bold, x + 146, y + 92, date_text, ACCENT);
+    str_copy(date_text, month_short[today_month - 1], 40);
+    str_append(date_text, " ", 40);
+    str_number(num, (unsigned int)today_day);
+    str_append(date_text, num, 40);
+    gfx_text(&font_small, x + 146, y + 116, date_text, TEXT_DIM);
+}
 
-        gfx_text_centered(&font_ui, icons_x + 45, y + 62, matrixfs_name(entry), WHITE, 0);
+/* A bar with a label and how full it is. */
+static void meter(int x, int y, int w, const char *label, const char *value, unsigned int used, unsigned int total)
+{
+    gfx_text(&font_small, x, y, label, TEXT_DIM);
+    gfx_text(&font_small, x + w - gfx_text_width(&font_small, value), y, value, TEXT);
+    gfx_round_rect(x, y + 20, w, 6, 3, theme.divider, 255);
+    int fill = total ? (int)((unsigned long long)used * (unsigned int)w / total) : 0;
+    if (fill > w) fill = w;
+    if (fill > 0)
+        gfx_round_rect(x, y + 20, fill < 6 ? 6 : fill, 6, 3, ACCENT, 255);
+}
+
+/* Memory, storage and the internet. */
+static void draw_system_card(void)
+{
+    int x = widget_x[WIDGET_SYSTEM], y = widget_y[WIDGET_SYSTEM], w = widgets_w, h = 150;
+    char value[40], num[12];
+
+    ui_glass(x, y, w, h, 20);
+    gfx_text(&font_ui_bold, x + 20, y + 16, "System", TEXT);
+
+    unsigned int used, free_bytes;
+    memory_heap_stats(&used, &free_bytes);
+    str_number(num, used / (1024 * 1024));
+    str_copy(value, num, sizeof(value));
+    str_append(value, " of ", sizeof(value));
+    str_number(num, (used + free_bytes) / (1024 * 1024));
+    str_append(value, num, sizeof(value));
+    str_append(value, " MB", sizeof(value));
+    meter(x + 20, y + 46, w - 40, "Memory", value, used, used + free_bytes);
+
+    int files, max_files;
+    unsigned int bytes_used, bytes_total;
+    matrixfs_stats(&files, &max_files, &bytes_used, &bytes_total);
+    str_number(num, bytes_used >= 1024 * 1024 ? bytes_used / (1024 * 1024) : (bytes_used + 1023) / 1024);
+    str_copy(value, num, sizeof(value));
+    str_append(value, bytes_used >= 1024 * 1024 ? " MB of " : " KB of ", sizeof(value));
+    str_number(num, bytes_total / (1024 * 1024));
+    str_append(value, num, sizeof(value));
+    str_append(value, " MB", sizeof(value));
+    meter(x + 20, y + 82, w - 40, "Storage", value, bytes_used, bytes_total);
+
+    struct app_net_info net;
+    net_info(&net);
+    gfx_circle(x + 24, y + 128, 4, net.connected ? SUCCESS : net.card ? WARNING : TEXT_FAINT, 255);
+    gfx_text(&font_small, x + 34, y + 121,
+             net.connected ? "Connected to the internet" : net.card ? "Connecting..." : "No network card", TEXT_DIM);
+}
+
+/* Hovering a widget shows a small round button on its corner to remove it. */
+static int widget_remove_hit(int i)
+{
+    int dx = mouse_x - (widget_x[i] + 2), dy = mouse_y - (widget_y[i] + 2);
+    return widget_x[i] >= 0 && dx * dx + dy * dy <= 12 * 12;
+}
+
+static int widget_hovered(void)
+{
+    for (int i = 0; i < WIDGET_COUNT; i++)
+        if (widget_x[i] >= 0 && (mouse_in(widget_x[i] - 10, widget_y[i] - 10, widgets_w + 10, widget_heights[i] + 10) ||
+                                 widget_remove_hit(i)))
+            return i;
+    return -1;
+}
+
+static void draw_widgets(void)
+{
+    if (widget_x[WIDGET_WELCOME] >= 0) draw_welcome_card();
+    if (widget_x[WIDGET_CALENDAR] >= 0) draw_calendar_card();
+    if (widget_x[WIDGET_WALLPAPER] >= 0) draw_wallpaper_card();
+    if (widget_x[WIDGET_CLOCK] >= 0) draw_clock_card();
+    if (widget_x[WIDGET_SYSTEM] >= 0) draw_system_card();
+
+    int hovered = picker_open ? -1 : widget_hovered();
+    if (hovered >= 0)
+    {
+        int bx = widget_x[hovered] + 2, by = widget_y[hovered] + 2;
+        int over = widget_remove_hit(hovered);
+        gfx_circle(bx, by, 11, over ? DANGER : theme.window, 255);
+        gfx_round_outline(bx - 11, by - 11, 22, 22, 11, over ? DANGER : theme.edge, 200);
+        gfx_fill(bx - 5, by - 1, 10, 2, over ? WHITE : TEXT);         /* a minus */
+    }
+
+    /* "Edit widgets": faint until the mouse is near. */
+    int near = mouse_in(edit_x, edit_y, EDIT_W, EDIT_H) || picker_open;
+    gfx_round_rect(edit_x, edit_y, EDIT_W, EDIT_H, EDIT_H / 2, theme.panel, near ? 230 : 120);
+    gfx_round_outline(edit_x, edit_y, EDIT_W, EDIT_H, EDIT_H / 2, near ? ACCENT : theme.edge, near ? 200 : theme.edge_alpha);
+    gfx_fill(edit_x + 16, edit_y + EDIT_H / 2 - 1, 10, 2, near ? TEXT : TEXT_DIM);
+    gfx_fill(edit_x + 20, edit_y + EDIT_H / 2 - 5, 2, 10, near ? TEXT : TEXT_DIM);
+    gfx_text(&font_small, edit_x + 34, edit_y + (EDIT_H - font_small.height) / 2, "Edit widgets",
+             near ? TEXT : TEXT_DIM);
+
+    if (!picker_open)
+        return;
+
+    /* The list: tick a widget to show it. */
+    int px = picker_x, py = picker_y;
+    int ph = WIDGET_COUNT * PICKER_ROW + 54, shown = settings_get(SET_WIDGETS);
+
+    ui_glass_strong(px, py, PICKER_W, ph, 16);
+    gfx_text(&font_ui_bold, px + 18, py + 16, "Widgets", TEXT);
+    for (int i = 0; i < WIDGET_COUNT; i++)
+    {
+        int ry = py + 44 + i * PICKER_ROW, on = shown >> i & 1;
+        if (mouse_in(px + 8, ry, PICKER_W - 16, PICKER_ROW - 4))
+            ui_hover(px + 8, ry, PICKER_W - 16, PICKER_ROW - 4, 10, 30);
+        gfx_text(&font_ui, px + 20, ry + (PICKER_ROW - 4 - font_ui.height) / 2, widget_names[i], TEXT);
+        ui_toggle(px + PICKER_W - 64, ry + 4, on);
     }
 }
 
-static int desktop_icon_hit(void)
+static int picker_hit(int *row)
 {
-    for (int i = 0; i < desktop_entry_count; i++)
-        if (mouse_in(icons_x, 96 + i * 104, 90, 96))
-            return desktop_entries[i];
+    int px = picker_x, py = picker_y;
+    *row = -1;
+    if (!mouse_in(px, py, PICKER_W, WIDGET_COUNT * PICKER_ROW + 54))
+        return 0;
+    for (int i = 0; i < WIDGET_COUNT; i++)
+        if (mouse_in(px + 8, py + 44 + i * PICKER_ROW, PICKER_W - 16, PICKER_ROW - 4))
+            *row = i;
+    return 1;
+}
 
-    return -1;
+static void set_widget(int i, int on)
+{
+    int shown = settings_get(SET_WIDGETS);
+    shown = on ? shown | (1 << i) : shown & ~(1 << i);
+    settings_set(SET_WIDGETS, shown);
+    layout();
+    redraw_all();
 }
 
 static void draw_dock(void)
@@ -769,21 +1034,61 @@ static int dock_app_hit(void)
     return -1;
 }
 
-static void render(void)
+/* The background layer: everything under the windows. */
+static void draw_background(void)
 {
+    if (!background || background_w != screen_width || background_h != screen_height)
+    {
+        kfree(background);
+        background = kmalloc((unsigned int)(screen_width * screen_height * 4));
+        background_w = screen_width;
+        background_h = screen_height;
+        if (!background)
+            return;
+    }
+
+    gfx_target(background, screen_width, screen_height);
     gfx_copy_screen(wallpaper_pixels());
 
     draw_center_logo();
     draw_top_bar();
     draw_sidebar();
-    draw_welcome_card();
-    draw_calendar_card();
-    draw_wallpaper_card();
-    draw_desktop_icons();
+    draw_widgets();
     draw_dock();
 
+    gfx_target_screen();
+    background_dirty = 0;
+}
+
+static void render(void)
+{
+    if (background_dirty || !background)
+        draw_background();
+
+    if (!needs_render())
+        damage(0, 0, screen_width, screen_height);
+
+    int x = dmg_x0 < 0 ? 0 : dmg_x0, y = dmg_y0 < 0 ? 0 : dmg_y0;
+    int w = (dmg_x1 > screen_width ? screen_width : dmg_x1) - x;
+    int h = (dmg_y1 > screen_height ? screen_height : dmg_y1) - y;
+    dmg_x0 = dmg_y0 = dmg_x1 = dmg_y1 = 0;
+
+    if (w <= 0 || h <= 0)
+        return;
+
+    /* Only this part of the screen: the background, then the windows that reach it. */
+    gfx_target_screen();
+    gfx_set_base_clip(x, y, w, h);
+
+    if (background)
+        gfx_restore(background);
+
     for (int i = 0; i < z_count; i++)
-        draw_window(z_order[i]);
+    {
+        struct window *win = &windows[z_order[i]];
+        if (gfx_visible(win->x - 2, win->y - 2, win->w + 10, win->h + 14))
+            draw_window(z_order[i]);
+    }
 
     /* Message banner (e.g. an app that crashed). */
     if (banner_until && timer_ticks() < banner_until)
@@ -792,12 +1097,12 @@ static void render(void)
         int bx = (screen_width - bw) / 2;
 
         ui_glass_strong(bx, 18, bw, 40, 20);
-        gfx_circle(bx + 22, 38, 5, DANGER, 255);
+        gfx_circle(bx + 22, 38, 5, banner_error ? DANGER : ACCENT, 255);
         gfx_text(&font_ui, bx + 36, 38 - font_ui.height / 2, banner, TEXT);
     }
 
-    graphics_present();
-    needs_redraw = 0;
+    gfx_clear_base_clip();
+    graphics_present_rect(x, y, w, h);
 }
 
 
@@ -880,10 +1185,59 @@ static int window_at_mouse(void)
 
 static void desktop_press(void)
 {
+    /* The widget list is open: tick widgets on and off, or click away to close it. */
+    if (picker_open)
+    {
+        int row;
+        if (picker_hit(&row))
+        {
+            if (row >= 0)
+            {
+                sound_effect("button_click");
+                set_widget(row, !(settings_get(SET_WIDGETS) >> row & 1));
+            }
+            return;
+        }
+        picker_open = 0;
+        redraw_all();
+        if (mouse_in(edit_x, edit_y, EDIT_W, EDIT_H))
+            return;
+    }
+
+    if (mouse_in(lock_x, 20, lock_w, 36))
+    {
+        lock_screen();
+        return;
+    }
+
+    if (mouse_in(edit_x, edit_y, EDIT_W, EDIT_H))
+    {
+        sound_effect("button_click");
+        picker_open = 1;
+        picker_x = edit_x + EDIT_W + 10;
+        picker_y = edit_y + EDIT_H - (WIDGET_COUNT * PICKER_ROW + 54);
+        if (picker_y < 90)
+            picker_y = 90;
+        if (picker_x + PICKER_W > screen_width - 10)
+            picker_x = screen_width - 10 - PICKER_W;
+        redraw_all();
+        return;
+    }
+
+    for (int i = 0; i < WIDGET_COUNT; i++)
+        if (widget_remove_hit(i))
+        {
+            sound_effect("button_click");
+            set_widget(i, 0);
+            return;
+        }
+
     int item = sidebar_hit();
 
     if (item >= 0)
     {
+        if (item == 0)
+            sound_effect("button_click");
         switch (item)
         {
         case 0:     /* home: close everything */
@@ -909,7 +1263,7 @@ static void desktop_press(void)
     {
         search_focused = 1;
         field_click(&search, mouse_x);
-        needs_redraw = 1;
+        redraw_all();
         return;
     }
 
@@ -921,55 +1275,148 @@ static void desktop_press(void)
         return;
     }
 
-    int entry = desktop_icon_hit();
-
-    if (entry >= 0)
-    {
-        if (matrixfs_is_directory(entry))
-            files_open_folder(entry);
-        else
-            files_open_folder(FS_ROOT);
-        window_open(APP_FILES);
-        return;
-    }
-
     /* Calendar arrows. */
-    if (mouse_in(widgets_x + 12, calendar_y + 12, 26, 26))
+    int cal_x = widget_x[WIDGET_CALENDAR], cal_y = widget_y[WIDGET_CALENDAR];
+
+    if (cal_x >= 0 && mouse_in(cal_x + 12, cal_y + 12, 26, 26))
     {
         if (--calendar_month < 1) { calendar_month = 12; calendar_year--; }
-        needs_redraw = 1;
+        sound_effect("button_click");
+        redraw_all();
         return;
     }
 
-    if (mouse_in(widgets_x + widgets_w - 38, calendar_y + 12, 26, 26))
+    if (cal_x >= 0 && mouse_in(cal_x + widgets_w - 38, cal_y + 12, 26, 26))
     {
         if (++calendar_month > 12) { calendar_month = 1; calendar_year++; }
-        needs_redraw = 1;
+        sound_effect("button_click");
+        redraw_all();
         return;
     }
 
-    if (mouse_in(widgets_x, wallpaper_card_y, widgets_w, 74))
+    if (widget_x[WIDGET_WALLPAPER] >= 0 && mouse_in(widget_x[WIDGET_WALLPAPER], widget_y[WIDGET_WALLPAPER], widgets_w, 74))
     {
         window_open(APP_SETTINGS);
+        return;
+    }
+
+    if (widget_x[WIDGET_SYSTEM] >= 0 && mouse_in(widget_x[WIDGET_SYSTEM], widget_y[WIDGET_SYSTEM], widgets_w, 150))
+    {
+        window_open(APP_HUB);
         return;
     }
 
     if (search_focused)
     {
         search_focused = 0;
-        needs_redraw = 1;
+        redraw_all();
     }
 }
+
+/* Print Screen: the screen as a PNG in /Pictures. */
+static void take_screenshot(void)
+{
+    unsigned char *png;
+    unsigned int n = png_encode(gfx_backbuffer(), screen_width, screen_height, &png);
+
+    if (!n || n > 4 * 1024 * 1024)
+    {
+        kfree(png);
+        show_banner("Couldn't take a screenshot (not enough memory)", "error");
+        return;
+    }
+
+    int folder = matrixfs_find(FS_ROOT, "Pictures");
+    if (folder < 0)
+        folder = matrixfs_create_directory(FS_ROOT, "Pictures");
+
+    char name[40], num[12];
+    int file = -1;
+    for (int i = 1; i < 1000 && folder >= 0; i++)
+    {
+        str_copy(name, "Screenshot ", sizeof(name));
+        str_number(num, (unsigned int)i);
+        str_append(name, num, sizeof(name));
+        str_append(name, ".png", sizeof(name));
+        if (matrixfs_find(folder, name) < 0)
+        {
+            file = matrixfs_create_file(folder, name, "");
+            break;
+        }
+    }
+
+    if (file < 0 || !matrixfs_write_bytes(file, png, n))
+    {
+        kfree(png);
+        show_banner("Couldn't save the screenshot (the disk may be full)", "error");
+        return;
+    }
+    kfree(png);
+
+    char text[80];
+    str_copy(text, "Screenshot saved to Pictures/", sizeof(text));
+    str_append(text, name, sizeof(text));
+    show_banner(text, "screenshot");
+}
+
+/* Lock: the password screen, with everything left as it is behind it. */
+static void lock_screen(void)
+{
+    if (!account_persistent() || !account_exists())
+        return;
+
+    sound_effect("lock");
+    login_lock();
+    sound_effect("unlock");
+    cursor_show(mouse_x, mouse_y);
+    last_frame_reset = 1;
+    redraw_all();
+}
+
+/* What the mouse is over on the desktop, so a redraw happens only when it changes. */
+static int desktop_hover_key(void)
+{
+    int row, k;
+
+    if (window_at_mouse() >= 0)
+        return -1;
+    if ((k = sidebar_hit()) >= 0)
+        return 1 + k;
+    if (mouse_in(hub_btn_x, dock_y + (dock_h - 56) / 2, 56, 56))
+        return 10;
+    if (mouse_in(search.x, search.y, search.w, search.h))
+        return 11;
+    if ((k = dock_app_hit()) >= 0)
+        return 20 + k;
+    if (picker_open && picker_hit(&row))
+        return 100 + row;
+    if (mouse_in(edit_x, edit_y, EDIT_W, EDIT_H))
+        return 60;
+    if ((k = widget_hovered()) >= 0)
+    {
+        int cx = widget_x[WIDGET_CALENDAR], cy = widget_y[WIDGET_CALENDAR];
+        if (k == WIDGET_CALENDAR && mouse_in(cx + 12, cy + 12, 26, 26))
+            return 90;
+        if (k == WIDGET_CALENDAR && mouse_in(cx + widgets_w - 38, cy + 12, 26, 26))
+            return 91;
+        return (widget_remove_hit(k) ? 50 : 40) + k;
+    }
+    return 0;
+}
+
+static int last_desktop_hover = -2, last_window_hover = -1;
 
 static void handle_event(struct event *e)
 {
     switch (e->type)
     {
     case EVENT_MOVE:
+    {
         if (dragging >= 0)
         {
             struct window *w = &windows[dragging];
 
+            damage_window(dragging);                /* where it was */
             w->x = mouse_x - drag_dx;
             w->y = mouse_y - drag_dy;
 
@@ -978,23 +1425,47 @@ static void handle_event(struct event *e)
             if (w->y > screen_height - TITLE_BAR) w->y = screen_height - TITLE_BAR;
             if (w->x < 60 - w->w) w->x = 60 - w->w;
             if (w->x > screen_width - 60) w->x = screen_width - 60;
+            damage_window(dragging);                /* and where it is now */
         }
 
         /* Apps get mouse moves over their own window (for hover effects). */
+        int app = window_at_mouse();
+
+        if (app >= APP_COUNT && dragging < 0 && mouse_y >= windows[app].y + TITLE_BAR)
+            app_event(app, e);
+
+        /* Built-in apps see moves while the button is held (text selection). */
+        else if (mouse_down && dragging < 0 && top_window() >= 0 && top_window() < APP_COUNT)
         {
-            int app = window_at_mouse();
-
-            if (app >= APP_COUNT && dragging < 0 &&
-                mouse_y >= windows[app].y + TITLE_BAR)
-                app_event(app, e);
-
-            /* Built-in apps see moves while the button is held (text selection). */
-            else if (mouse_down && dragging < 0 && top_window() >= 0 && top_window() < APP_COUNT)
-                app_event(top_window(), e);
+            app_event(top_window(), e);
+            damage_window(top_window());
         }
 
-        needs_redraw = 1;     /* hover effects */
+        /* Built-in apps draw their own hover effects. */
+        if (app >= 0 && app < APP_COUNT && dragging < 0)
+            damage_window(app);
+
+        /* A window's close / minimize buttons light up under the mouse. */
+        int wkey = app >= 0 ? (app << 2 | (close_button_hit(&windows[app]) ? 1 : 0) |
+                               (minimize_button_hit(&windows[app]) ? 2 : 0)) : -1;
+        if (wkey != last_window_hover)
+        {
+            if (last_window_hover >= 0)
+                damage_window(last_window_hover >> 2);
+            if (app >= 0)
+                damage_window(app);
+            last_window_hover = wkey;
+        }
+
+        /* The desktop's hover effects (dock, sidebar, widgets) change the background. */
+        int dkey = desktop_hover_key();
+        if (dkey != last_desktop_hover)
+        {
+            last_desktop_hover = dkey;
+            redraw_all();
+        }
         break;
+    }
 
     case EVENT_PRESS:
     {
@@ -1008,11 +1479,20 @@ static void handle_event(struct event *e)
 
         struct window *w = &windows[app];
 
-        if (search_focused)
+        if (search_focused || picker_open)
+        {
             search_focused = 0;
+            picker_open = 0;
+            redraw_all();
+        }
 
+        int before = top_window();
         z_raise(app);
-        needs_redraw = 1;
+        if (before != app)
+        {
+            damage_window(before);                  /* its title goes dim */
+            damage_window(app);
+        }
 
         if (mouse_y < w->y + TITLE_BAR)
         {
@@ -1030,6 +1510,8 @@ static void handle_event(struct event *e)
         }
 
         app_event(app, e);
+        if (app < APP_COUNT)
+            damage_window(app);
         break;
     }
 
@@ -1037,7 +1519,11 @@ static void handle_event(struct event *e)
         dragging = -1;
 
         if (top_window() >= 0)
+        {
             app_event(top_window(), e);
+            if (top_window() >= 0 && top_window() < APP_COUNT)
+                damage_window(top_window());
+        }
         break;
 
     case EVENT_WHEEL:
@@ -1045,22 +1531,35 @@ static void handle_event(struct event *e)
         int app = window_at_mouse();
 
         if (app >= 0)
+        {
             app_event(app, e);
+            if (app < APP_COUNT)
+                damage_window(app);
+        }
         break;
     }
 
     case EVENT_KEY:
+        if (e->key == KEY_PRINT_SCREEN)
+        {
+            take_screenshot();
+            break;
+        }
+
         if (search_focused)
         {
             if (e->key == 27)
                 search_focused = 0;
             else if (field_key(&search, e->key))
                 run_search();
-            needs_redraw = 1;
+            redraw_background(dock_x - 10, dock_y - 10, dock_w + 20, dock_h + 20);
         }
         else if (top_window() >= 0)
         {
-            app_event(top_window(), e);
+            int app = top_window();
+            app_event(app, e);
+            if (app < APP_COUNT)
+                damage_window(app);
         }
         break;
     }
@@ -1100,7 +1599,7 @@ static void sync_app_windows(void)
             if (dragging == win)
                 dragging = -1;
 
-            needs_redraw = 1;
+            redraw_all();
         }
     }
 }
@@ -1117,23 +1616,32 @@ static void run_apps(void)
     proc_run_ready();
     sync_app_windows();
 
-    if (proc_take_dirty())
-        needs_redraw = 1;
+    /* Apps that redrew: just their windows. */
+    unsigned int redrew = proc_take_dirty_mask();
+    for (int pid = 0; pid < MAX_PROCS; pid++)
+        if (redrew >> pid & 1)
+            damage_window(WIN_PROC(pid));
 
     const char *crash = proc_last_crash();
 
     if (crash)
-    {
-        str_copy(banner, crash, sizeof(banner));
-        banner_until = timer_ticks() + TIMER_HZ * 5;
-        needs_redraw = 1;
-    }
+        show_banner(crash, "error");
+
+    /* The internet just came on: a little sound. */
+    static int was_connected = -1;
+    struct app_net_info net;
+    net_info(&net);
+    if (was_connected == 0 && net.connected)
+        sound_effect("charging");
+    if (was_connected != net.connected)
+        redraw_all();               /* the System widget shows it */
+    was_connected = net.connected;
 
     /* Hide the banner when it's time. */
     if (banner_until && timer_ticks() >= banner_until)
     {
         banner_until = 0;
-        needs_redraw = 1;
+        redraw_all();
     }
 }
 
@@ -1162,9 +1670,9 @@ void desktop_run(void)
 
     ui_input_reset();
     cursor_show(mouse_x, mouse_y);
-    needs_redraw = 1;
+    redraw_all();
 
-    if (settings_get(SET_SOUNDS))
+    if (settings_get(SET_SOUNDS) && !sound_effect("login_success"))
         sound_chime(SOUND_STARTUP);
 
     while (!logout_requested)
@@ -1182,15 +1690,30 @@ void desktop_run(void)
 
         int stamp = settings_get(SET_SECONDS) ? m * 60 + s : m;
 
+        /* Once a second, built-in windows can update (e.g. a "Delete?" that times out). */
+        static unsigned int last_second = 0;
+        if (timer_ticks() - last_second >= TIMER_HZ)
+        {
+            last_second = timer_ticks();
+            for (int i = 0; i < APP_COUNT; i++)
+                damage_window(i);
+        }
+
         if (stamp != clock_minute_shown)
         {
             clock_minute_shown = stamp;
             refresh_date();
-            needs_redraw = 1;
+            redraw_all();
         }
 
         /* At most ~50 frames a second while the mouse is moving. */
-        if (needs_redraw && timer_ticks() - last_frame >= 2)
+        if (last_frame_reset)
+        {
+            last_frame = 0;
+            last_frame_reset = 0;
+        }
+
+        if (needs_render() && timer_ticks() - last_frame >= 2)
         {
             render();
             last_frame = timer_ticks();
@@ -1202,6 +1725,7 @@ void desktop_run(void)
     }
 
     /* Logging out closes every window and ends every app. */
+    sound_effect("logout");
     close_all();
 
     for (int pid = 0; pid < MAX_PROCS; pid++)

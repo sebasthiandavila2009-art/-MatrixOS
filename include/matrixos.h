@@ -159,6 +159,8 @@ void sound_stop_owner(int owner);           /* an app closed */
 int sound_status(int voice);                /* note index playing, -1 = none */
 void sound_tick(void);                      /* timer: 100 times a second */
 void sound_chime(int which);                /* SOUND_* system sounds */
+int sound_effect(const char *name);
+unsigned int png_encode(const unsigned int *pixels, int w, int h, unsigned char **out);   /* png.c */         /* a recorded system sound, e.g. "app_open" */
 enum { SOUND_STARTUP, SOUND_ALARM, SOUND_TEST };
 
 /* ---------- CPU: GDT, TSS, paging (cpu.c) ---------- */
@@ -203,6 +205,7 @@ void proc_send_event(int pid, const struct app_event *e);
 void proc_run_ready(void);                  /* run apps that have work */
 int proc_window(int pid, int *w, int *h, const char **title, const unsigned int **pixels);
 int proc_take_dirty(void);                  /* 1 if an app redrew */
+unsigned int proc_take_dirty_mask(void);    /* which apps redrew (bit = pid) */
 void proc_broadcast_redraw(void);
 const char *proc_last_crash(void);          /* message to show, or 0 */
 void syscall_dispatch(struct interrupt_frame *f);
@@ -321,6 +324,11 @@ int gfx_text_width_spaced(const struct font *f, const char *text, int spacing);
 void gfx_text_centered(const struct font *f, int center_x, int y, const char *text, color_t c, int spacing);
 
 void graphics_present(void);
+void graphics_present_rect(int x, int y, int w, int h);     /* just this part of the screen */
+void gfx_set_base_clip(int x, int y, int w, int h);         /* screen drawing stays inside this */
+void gfx_clear_base_clip(void);
+int gfx_visible(int x, int y, int w, int h);                /* any of it inside the clip? */
+void gfx_restore(const unsigned int *full);                 /* copy the clipped part of a full-screen picture */
 void cursor_show(int x, int y);
 void cursor_hide(void);
 
@@ -375,6 +383,7 @@ enum setting_id
     SET_RESOLUTION,     /* index into the resolution list        */
     SET_VOLUME,         /* 0..10                                  */
     SET_SOUNDS,         /* system sounds (startup chime) on       */
+    SET_WIDGETS,        /* home-screen widgets shown (WIDGET_* bits) */
     SET_COUNT
 };
 
@@ -400,6 +409,8 @@ void format_clock(char *out, int hour, int minute, int second);
 
 void keyboard_init(void);
 char keyboard_get_char(void);
+void keyboard_wake(void);                       /* end of boot: keyboard, send keys */
+void mouse_take_byte(unsigned char value);      /* a mouse byte found by the keyboard driver */
 
 void mouse_init(void);
 int mouse_get_packet(int *dx, int *dy, int *dz, unsigned char *buttons);

@@ -86,6 +86,7 @@ enum
     SYS_PICTURE,        /* (pixels, x|y<<16, w|h<<16, sw|sh<<16) draw 0xAARRGGBB pixels
                            (sw x sh) scaled into the box, see-through parts blended */
     SYS_NET_SECURITY,   /* (id, reason, size) -> 1 site confirmed, 0 not (reason why), -1 not https */
+    SYS_SYSTEM_SOUND,   /* (name) e.g. "notification", "error" -> 1 played */
 };
 
 /* Fetching a web page (http:// only for now). */
@@ -121,6 +122,7 @@ struct app_net_info
 #define KEY_PAGE_UP     0x0E
 #define KEY_PAGE_DOWN   0x0F
 #define KEY_DELETE      0x7F
+#define KEY_PRINT_SCREEN 0x0B       /* takes a screenshot (the desktop handles it) */
 /* With Shift held: extend the selection. */
 #define KEY_SEL_LEFT    0x1C
 #define KEY_SEL_RIGHT   0x1D

@@ -40,6 +40,10 @@ static const char shift_map[0x3A] = {
 
 static void keyboard_irq(void)
 {
+    /* Already taken (by keyboard_get_char)? Then there's nothing to read. */
+    if (!(inb(0x64) & 1))
+        return;
+
     unsigned char scancode = inb(KEYBOARD_DATA);
     unsigned int next = (buffer_head + 1) % BUFFER_SIZE;
 
@@ -56,12 +60,67 @@ void keyboard_init(void)
 }
 
 /*
+ * At the end of boot (interrupts still off): tell the keyboard itself to
+ * send keys (0xF4, "enable scanning"). Some setups leave it silent after
+ * the controller is set up for the mouse, so the login screen could not
+ * be typed into even though the mouse worked.
+ */
+void keyboard_wake(void)
+{
+    for (int i = 0; i < 64 && (inb(0x64) & 1); i++)
+        (void)inb(KEYBOARD_DATA);
+
+    outb(0x64, 0xAE);                           /* keyboard port on */
+
+    for (int i = 0; i < 100000 && (inb(0x64) & 2); i++)
+        ;
+    outb(KEYBOARD_DATA, 0xF4);                  /* enable scanning */
+
+    /* Wait for its ACK (0xFA) and drop it. */
+    for (int i = 0; i < 200000; i++)
+    {
+        unsigned char status = inb(0x64);
+        if (status & 1)
+        {
+            (void)inb(KEYBOARD_DATA);
+            if (!(status & 0x20))
+                break;
+        }
+    }
+}
+
+/*
  * Return the next typed character, or 0 if there is none.
  * Handles Shift and Caps Lock; ignores key releases and keys that
  * don't produce a character.
  */
 char keyboard_get_char(void)
 {
+    /*
+     * A byte waiting in the controller with no interrupt for it (a lost
+     * interrupt would leave the keyboard silent forever): take it now.
+     * Bit 0 = data waiting, bit 5 = it's from the mouse.
+     */
+    if (buffer_tail == buffer_head)
+    {
+        unsigned int flags;
+        __asm__ volatile ("pushfl; popl %0; cli" : "=r"(flags) : : "memory");
+        unsigned char status = inb(0x64);
+        if (status & 1)
+        {
+            unsigned char value = inb(KEYBOARD_DATA);
+            if (status & 0x20)
+                mouse_take_byte(value);
+            else
+            {
+                buffer[buffer_head] = value;
+                buffer_head = (buffer_head + 1) % BUFFER_SIZE;
+            }
+        }
+        if (flags & 0x200)
+            __asm__ volatile ("sti" : : : "memory");
+    }
+
     while (buffer_tail != buffer_head)
     {
         unsigned char scancode = buffer[buffer_tail];
@@ -101,6 +160,7 @@ char keyboard_get_char(void)
             case 0x49: return KEY_PAGE_UP;
             case 0x51: return KEY_PAGE_DOWN;
             case 0x53: return KEY_DELETE;
+            case 0x37: return KEY_PRINT_SCREEN;     /* (comes as E0 2A E0 37) */
             }
             continue;
         }

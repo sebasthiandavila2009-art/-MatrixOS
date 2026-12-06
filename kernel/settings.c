@@ -9,7 +9,7 @@
 #include "../include/matrixos.h"
 
 #define SETTINGS_SECTOR  1021
-#define SETTINGS_VERSION 3
+#define SETTINGS_VERSION 4
 
 struct settings_record
 {
@@ -35,6 +35,7 @@ static const int maximum[SET_COUNT] = {
     [SET_RESOLUTION] = 6,
     [SET_VOLUME] = 10,
     [SET_SOUNDS] = 1,
+    [SET_WIDGETS] = 31,
 };
 
 static void set_defaults(void)
@@ -55,6 +56,7 @@ static void set_defaults(void)
     record.values[SET_RESOLUTION] = 1;      /* 1280 x 720 */
     record.values[SET_VOLUME] = 7;
     record.values[SET_SOUNDS] = 1;
+    record.values[SET_WIDGETS] = 7;         /* welcome, calendar, wallpaper */
 }
 
 static void save(void)
@@ -89,6 +91,13 @@ void settings_load(void)
             record.values[i] = disk.values[i];
         save();
     }
+    else if (disk.version == 3)
+    {
+        /* Version 3 ended at SET_SOUNDS. */
+        for (int i = 0; i <= SET_SOUNDS; i++)
+            record.values[i] = disk.values[i];
+        save();
+    }
     else if (disk.version == SETTINGS_VERSION)
     {
         for (int i = 0; i < SET_COUNT; i++)
@@ -112,5 +121,6 @@ void settings_set(int id, int value)
 
     record.values[id] = (unsigned int)value;
     save();
-    theme_apply();
+    if (id != SET_WIDGETS)
+        theme_apply();
 }

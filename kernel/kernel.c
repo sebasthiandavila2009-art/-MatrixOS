@@ -1,5 +1,5 @@
 // MatrixOS Kernel
-// Version 4.7 - Notes, web forms, pictures (PNG/JPEG/GIF/BMP), certificate checking
+// Version 4.8 - faster graphics (redraws only what changed), widgets, system sounds, lock screen, screenshots
 //
 // kernel_main() sets up the hardware and services in order, then runs
 // the boot splash, the login screen and the desktop. The pieces live in:
@@ -95,6 +95,7 @@ void kernel_main(void)
     net_init();             /* network card; gets an address by itself */
     webpages_install();     /* the pages the Web app opens with */
     boot_step("Starting MatrixOS...");
+    keyboard_wake();        /* make sure the keyboard sends keys */
 
     __asm__ volatile ("sti");
 

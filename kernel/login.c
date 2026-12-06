@@ -395,6 +395,7 @@ static void password_screen(void)
         if (ok)
             return;
 
+        sound_effect("error");
         f.message = "Wrong password. Try again.";
         f.message_color = DANGER;
         timer_sleep(TIMER_HZ / 2);          /* slow down guessing */
@@ -433,11 +434,26 @@ static void guest_screen(void)
 }
 
 
+/* Locked: ask for the password again (nothing else changes). */
+void login_lock(void)
+{
+    ui_input_reset();
+    password_screen();
+    ui_input_reset();
+}
+
 void login(void)
 {
+    static int first = 1;
+
     mouse_x = screen_width / 2;
     mouse_y = screen_height / 2 + 120;
     ui_input_reset();
+
+    /* The login sound once, when MatrixOS starts (logging out has its own). */
+    if (first)
+        sound_effect("login");
+    first = 0;
 
     if (!account_persistent())
         guest_screen();
