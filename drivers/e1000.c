@@ -175,9 +175,15 @@ int nic_init(void)
         rx_buf[i] = kmalloc(BUF_SIZE);
         if (!rx_buf[i])
             return 0;
+        /* Clear the whole slot: the card only writes some of it, and
+           left-over memory in "errors" would make good frames look bad. */
         rx[i].addr_lo = (unsigned int)rx_buf[i];
         rx[i].addr_hi = 0;
+        rx[i].length = 0;
+        rx[i].checksum = 0;
         rx[i].status = 0;
+        rx[i].errors = 0;
+        rx[i].special = 0;
     }
 
     wr(REG_RDBAL, (unsigned int)rx);
@@ -195,7 +201,11 @@ int nic_init(void)
             return 0;
         tx[i].addr_lo = (unsigned int)tx_buf[i];
         tx[i].addr_hi = 0;
+        tx[i].length = 0;
+        tx[i].cso = 0;
         tx[i].cmd = 0;
+        tx[i].css = 0;
+        tx[i].special = 0;
         tx[i].status = 1;                               /* "done": free to use */
     }
 
@@ -244,6 +254,9 @@ int nic_send(const void *frame, int length)
     d->length = (unsigned short)(length < 60 ? 60 : length);   /* minimum Ethernet frame */
     for (int i = length; i < 60; i++)
         tx_buf[tx_next][i] = 0;
+    d->cso = 0;
+    d->css = 0;
+    d->special = 0;
     d->cmd = 0x01 | 0x02 | 0x08;                        /* end of packet, add CRC, report */
     d->status = 0;
 
@@ -282,6 +295,8 @@ int nic_receive(void *buf, int max)
         received_count++;
 
     d->status = 0;
+    d->errors = 0;
+    d->length = 0;
     wr(REG_RDT, rx_next);
     rx_next = (rx_next + 1) % RX_COUNT;
 
