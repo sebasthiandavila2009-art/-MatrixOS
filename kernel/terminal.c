@@ -323,6 +323,55 @@ static void cmd_net(void)
     }
     print(line, C_TEXT);
 
+    /* What the card and DHCP are doing (for finding problems). */
+    {
+        unsigned int d[10];
+        int tries;
+        static const char *const dhcp_names[4] = { "not started", "asking", "offered", "done" };
+        static const char hex[] = "0123456789ABCDEF";
+        int state = net_dhcp_state(&tries);
+
+        nic_debug(d);
+
+        str_copy(line, "Frames:     sent ", sizeof(line));
+        str_number(part, d[0]);
+        str_append(line, part, sizeof(line));
+        str_append(line, ", received ", sizeof(line));
+        str_number(part, d[1]);
+        str_append(line, part, sizeof(line));
+        if (d[2] || d[3])
+        {
+            str_append(line, ", failed ", sizeof(line));
+            str_number(part, d[2]);
+            str_append(line, part, sizeof(line));
+            str_append(line, "/", sizeof(line));
+            str_number(part, d[3]);
+            str_append(line, part, sizeof(line));
+        }
+        print(line, C_TEXT);
+
+        str_copy(line, "DHCP:       ", sizeof(line));
+        str_append(line, dhcp_names[state & 3], sizeof(line));
+        str_append(line, " (try ", sizeof(line));
+        str_number(part, (unsigned int)tries);
+        str_append(line, part, sizeof(line));
+        str_append(line, ")", sizeof(line));
+        print(line, C_TEXT);
+
+        /* Card registers: status, receive control, ring positions. */
+        str_copy(line, "Card:       ", sizeof(line));
+        for (int r = 4; r < 10; r++)
+        {
+            char h[10];
+            for (int k = 0; k < 8; k++)
+                h[k] = hex[(d[r] >> (28 - 4 * k)) & 15];
+            h[8] = r < 9 ? ' ' : 0;
+            h[9] = 0;
+            str_append(line, h, sizeof(line));
+        }
+        print(line, C_DIM);
+    }
+
     if (!n.connected)
     {
         print("Not connected yet (waiting for an address from DHCP).", C_ERR);

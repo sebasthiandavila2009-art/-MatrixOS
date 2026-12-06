@@ -1621,7 +1621,18 @@ void net_poll(void)
             ip_receive(rx_frame + 14, n - 14);
     }
 
-    /* Getting an address. */
+    /* Getting an address. If DHCP gets no answer after a few tries, use
+       the addresses QEMU's built-in network always hands out. */
+    if (!configured && dhcp_tries >= 4 && dhcp_state != DHCP_BOUND)
+    {
+        my_ip = 0x0A00020F;                 /* 10.0.2.15 */
+        netmask = 0xFFFFFF00;
+        gateway = 0x0A000202;               /* 10.0.2.2 */
+        dns_server = 0x0A000203;            /* 10.0.2.3 */
+        configured = 1;
+        dhcp_state = DHCP_BOUND;
+    }
+
     if (dhcp_state == DHCP_OFF && dhcp_tries < 1000)
         dhcp_start();
     else if ((dhcp_state == DHCP_DISCOVERING || dhcp_state == DHCP_REQUESTING) &&
@@ -1654,4 +1665,11 @@ void net_info(struct app_net_info *out)
     nic_mac(out->mac);
     out->mac[6] = out->mac[7] = 0;
     scopy(out->device, nic_name(), sizeof(out->device));
+}
+
+/* For the Terminal: 0 not started, 1 asking, 2 offered, 3 got an address. */
+int net_dhcp_state(int *tries)
+{
+    *tries = dhcp_tries;
+    return dhcp_state;
 }

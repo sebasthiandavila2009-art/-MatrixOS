@@ -69,6 +69,7 @@ static unsigned char *tx_buf[TX_COUNT];
 static int rx_next = 0, tx_next = 0;
 static unsigned char mac[6];
 static int present = 0;
+static unsigned int sent_count = 0, received_count = 0, send_failed = 0, bad_count = 0;
 static const char *model = "";
 
 static unsigned int rd(int reg)
@@ -231,7 +232,10 @@ int nic_send(const void *frame, int length)
         ;
 
     if (!(d->status & 1))
+    {
+        send_failed++;
         return 0;
+    }
 
     const unsigned char *src = frame;
     for (int i = 0; i < length; i++)
@@ -245,6 +249,7 @@ int nic_send(const void *frame, int length)
 
     tx_next = (tx_next + 1) % TX_COUNT;
     wr(REG_TDT, tx_next);
+    sent_count++;
     return 1;
 }
 
@@ -269,11 +274,31 @@ int nic_receive(void *buf, int max)
         dst[i] = rx_buf[rx_next][i];
 
     if (!(d->status & 2) || d->errors)
+    {
         length = 0;                                     /* bad or partial frame: skip it */
+        bad_count++;
+    }
+    else
+        received_count++;
 
     d->status = 0;
     wr(REG_RDT, rx_next);
     rx_next = (rx_next + 1) % RX_COUNT;
 
     return length ? length : -1;
+}
+
+/* For the Terminal's "net" command: what the card is doing. */
+void nic_debug(unsigned int out[10])
+{
+    out[0] = sent_count;
+    out[1] = received_count;
+    out[2] = send_failed;
+    out[3] = bad_count;
+    out[4] = present ? rd(REG_STATUS) : 0;
+    out[5] = present ? rd(REG_RCTL) : 0;
+    out[6] = present ? rd(REG_RDH) : 0;
+    out[7] = present ? rd(REG_RDT) : 0;
+    out[8] = present ? rd(REG_TDH) : 0;
+    out[9] = present ? rd(REG_TDT) : 0;
 }

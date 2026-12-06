@@ -133,6 +133,8 @@ int nic_present(void);
 const char *nic_name(void);
 void nic_mac(unsigned char out[6]);
 int nic_link_up(void);
+void nic_debug(unsigned int out[10]);
+int net_dhcp_state(int *tries);
 int nic_send(const void *frame, int length);
 int nic_receive(void *buf, int max);            /* length, 0 = none, -1 = skipped */
 
