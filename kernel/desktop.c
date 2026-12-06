@@ -660,7 +660,7 @@ static void draw_window(int app)
     int icon_y = w->y + (TITLE_BAR - 22) / 2;
 
     if (app >= APP_COUNT)
-        gfx_image(title_x, icon_y, app_small_art(app_icon(proc_app(app - APP_COUNT))));
+        draw_app_small(app_icon(proc_app(app - APP_COUNT)), title_x, icon_y);
     else if (app == APP_FILES)
         gfx_image(title_x, icon_y, &icon_folder_small);
     else if (app == APP_TERMINAL)

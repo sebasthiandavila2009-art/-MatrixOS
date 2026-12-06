@@ -353,11 +353,12 @@ extern const struct mask glyph_home, glyph_folder, glyph_terminal, glyph_gear,
 
 /* App icons (kernel/appicons.c): a tile that follows the mode + art. */
 enum { ICON_HUB, ICON_FILES, ICON_TERMINAL, ICON_SETTINGS, ICON_CALCULATOR, ICON_GENERIC,
-       ICON_CLOCK, ICON_PHOTOS, ICON_MUSIC, ICON_WEB, ICON_NOTES };
+       ICON_CLOCK, ICON_PHOTOS, ICON_MUSIC, ICON_WEB, ICON_NOTES, ICON_SNAKE };
 
 void draw_app_icon(int kind, int x, int y, int size);
 int icon_for_app(int app_index);           /* installed app -> ICON_* */
 const struct image *app_small_art(int app_icon_id);   /* APP_ICON_* -> 22px picture */
+void draw_app_small(int app_icon_id, int x, int y);   /* the 22px picture, drawn */
 
 /* ---------- wallpapers (kernel/wallpaper.c) ---------- */
 

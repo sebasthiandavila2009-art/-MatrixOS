@@ -43,7 +43,7 @@ STAGE2_SECTORS = 4
 # ---------- apps ----------
 # Each app is a separate program, linked to run at 0x40000000 and written
 # to its own 128KB slot on the disk (sector 13312 + slot * 256).
-APPS = calculator clock photos music web notes
+APPS = calculator clock photos music web notes snake
 APP_SLOT_SECTOR = 13312
 APP_BINS = $(patsubst %,$(BUILD)/apps/%.app,$(APPS))
 

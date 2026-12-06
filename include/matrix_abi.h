@@ -35,6 +35,7 @@ enum app_icon
 {
     APP_ICON_GENERIC, APP_ICON_CALCULATOR, APP_ICON_CLOCK, APP_ICON_PHOTOS,
     APP_ICON_MUSIC, APP_ICON_WEB, APP_ICON_NOTES,
+    APP_ICON_SNAKE,         /* 4.9 */
 };
 
 /* System calls. */
