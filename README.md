@@ -38,8 +38,10 @@ What works today:
   internet stack: Ethernet, ARP, IPv4, ICMP, UDP, DHCP (gets an address by itself), DNS,
   TCP, HTTP and **TLS 1.3** (HTTPS) with its own cryptography: X25519, ChaCha20-Poly1305,
   AES-128-GCM, HKDF. The Web app opens `https://` and `http://` sites (Google, Wikipedia,
-  news...) and searches Google when you type words. Pages show as text and links (no
-  pictures, styles or JavaScript yet), and site certificates aren't checked yet.
+  news...) and searches Google when you type words. Pages show as text and links, and
+  **forms work**: search boxes, text boxes, passwords, check boxes, radio buttons, drop-down
+  lists, text areas and buttons, sent with GET or POST (no pictures, styles or JavaScript
+  yet), and site certificates aren't checked yet.
   Terminal: `net`, `ping HOST`
 - **Text editing:** a real cursor (arrows, Home/End, Page Up/Down, click to place it),
   selecting with Shift or by dragging, double-click selects a word, Ctrl+A/C/X/V with a

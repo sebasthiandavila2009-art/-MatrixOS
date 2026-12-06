@@ -108,6 +108,8 @@ static inline int file_list(const char *folder, int n, char name[64]) { return s
 /* The internet (http:// pages). A fetch runs in the background; the app
    gets EVENT_APP_NET (key = id) when it's finished. */
 static inline int net_fetch(const char *url) { return syscall5(SYS_NET_FETCH, (u32)url, 0, 0, 0, 0); }
+/* Send a form (POST): data is name=value&name2=value2 */
+static inline int net_post(const char *url, const char *data) { return syscall5(SYS_NET_FETCH, (u32)url, (u32)data, 0, 0, 0); }
 static inline int net_result(int id, struct app_fetch_info *info, char *buf, int size)
 { return syscall5(SYS_NET_RESULT, id, (u32)info, (u32)buf, size, 0); }
 static inline void net_info(struct app_net_info *info) { syscall5(SYS_NET_INFO, (u32)info, 0, 0, 0, 0); }

@@ -69,7 +69,7 @@ enum
     SYS_FILE_LIST,      /* (folder, n, name[64]) -> 1 file, 2 folder, 0 end */
 
     /* Added in MatrixOS 4.5 */
-    SYS_NET_FETCH,      /* (url) -> id; EVENT_APP_NET when finished */
+    SYS_NET_FETCH,      /* (url, post data or 0) -> id; EVENT_APP_NET when finished */
     SYS_NET_RESULT,     /* (id, struct app_fetch_info *, buffer, size) -> bytes */
     SYS_NET_INFO,       /* (struct app_net_info *)               */
     SYS_CLIPBOARD_SET,  /* (text, length)                        */

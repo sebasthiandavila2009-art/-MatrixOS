@@ -27,12 +27,12 @@ APP("Web", APP_ICON_WEB);
 #define MAX_BOXES 16000
 #define MAX_LINKS 2000
 #define POOL_SIZE 400000
-#define URL_MAX   256
+#define URL_MAX   512
 #define SEARCH    "https://www.google.com/search?q="
 #define SIMPLIFY  "http://frogfind.com/read.php?a="
 #define HOME      "/System/Web/home.html"
 
-enum { BOX_TEXT, BOX_RULE, BOX_BULLET, BOX_BACK };
+enum { BOX_TEXT, BOX_RULE, BOX_BULLET, BOX_BACK, BOX_INPUT, BOX_BUTTON, BOX_CHECK, BOX_SELECT };
 
 struct box
 {
@@ -56,6 +56,44 @@ static int link_count;
 static int content_h;
 static int scroll;
 static char title[96];
+
+/* ---------- forms ---------- */
+
+#define MAX_FORMS   64
+#define MAX_FIELDS  160
+#define MAX_OPTIONS 800
+#define VALUE_MAX   256
+
+enum { FIELD_TEXT, FIELD_PASSWORD, FIELD_HIDDEN, FIELD_SUBMIT, FIELD_CHECK, FIELD_RADIO,
+       FIELD_TEXTAREA, FIELD_SELECT };
+
+struct form
+{
+    int action;                 /* pool offset of the action address, -1 = this page */
+    int post;
+};
+
+struct field
+{
+    short form;                 /* -1 = not inside a form */
+    unsigned char type, checked;
+    int name, placeholder;      /* pool offsets, -1 = none */
+    int box;                    /* where it's drawn, -1 = hidden */
+    int first_option, options;  /* <select>: option_value/option_text indexes */
+    int chosen;
+    int label;                  /* <button>'s text, -1 = use value */
+    char value[VALUE_MAX];
+};
+
+static struct form forms[MAX_FORMS];
+static int form_count, current_form;
+static struct field fields[MAX_FIELDS];
+static int field_count;
+static int fields_fresh = 1;        /* a new page: take values from the HTML */
+static int option_value[MAX_OPTIONS], option_text[MAX_OPTIONS];
+static int option_count;
+static int focus = -1;              /* field being typed in */
+static int pressed_button = -1;
 
 static char path[URL_MAX] = HOME;   /* the page shown: a disk path or http:// address */
 static char history[32][URL_MAX];
@@ -124,6 +162,7 @@ static int right_edge;
 static int list_depth, list_number[8], list_ordered[8];
 static int pending_space;
 static int back_box = -1;           /* background box of an open <pre> */
+static int line_first_box, line_pad;    /* for lines with form boxes in them */
 
 static int font_for(struct style *s)
 {
@@ -145,6 +184,8 @@ static void new_line(void)
     cursor_x = line_start = left_edge();
     line_h = font_height(FONT_UI) + 4;
     pending_space = 0;
+    line_first_box = box_count;
+    line_pad = 0;
 }
 
 static void gap(int pixels)
@@ -226,25 +267,12 @@ static void add_word(const char *w, int n, struct style *s)
     pending_space = 0;
 }
 
-/* Text between tags. */
-static void add_text(const char *t, int n, struct style *s)
+/* Decode entities and turn common Unicode punctuation into ASCII. */
+static int decode(const char *t, int n, char *buf, int max)
 {
-    char buf[1024];
     int len = 0;
 
-    if (n > 1000)
-    {
-        /* Long runs of text: lay them out a piece at a time. */
-        int cut = 900;
-        while (cut > 700 && t[cut] != ' ' && t[cut] != '\n')
-            cut--;
-        add_text(t, cut, s);
-        add_text(t + cut, n - cut, s);
-        return;
-    }
-
-    /* Decode entities and turn common Unicode punctuation into ASCII. */
-    for (int i = 0; i < n && len < 1016; i++)
+    for (int i = 0; i < n && len < max; i++)
     {
         unsigned char c = (unsigned char)t[i];
 
@@ -289,7 +317,7 @@ static void add_text(const char *t, int n, struct style *s)
 
                 if (i + 1 + k <= n && starts_with(t + i + 1, ent[e].name))
                 {
-                    for (const char *x = ent[e].text; *x && len < 1016; x++)
+                    for (const char *x = ent[e].text; *x && len < max; x++)
                         buf[len++] = *x;
                     i += k;
                     done = 1;
@@ -330,6 +358,29 @@ static void add_text(const char *t, int n, struct style *s)
 
         buf[len++] = (char)c;
     }
+
+    buf[len] = 0;
+    return len;
+}
+
+/* Text between tags. */
+static void add_text(const char *t, int n, struct style *s)
+{
+    char buf[1024];
+    int len = 0;
+
+    if (n > 1000)
+    {
+        /* Long runs of text: lay them out a piece at a time. */
+        int cut = 900;
+        while (cut > 700 && t[cut] != ' ' && t[cut] != '\n')
+            cut--;
+        add_text(t, cut, s);
+        add_text(t + cut, n - cut, s);
+        return;
+    }
+
+    len = decode(t, n, buf, 1016);
 
     if (s->pre)
     {
@@ -386,7 +437,9 @@ static int attribute(const char *tag, int n, const char *name, char *out, int ma
 
     for (int i = 0; i + k < n; i++)
     {
-        if (starts_with(tag + i, name) && (tag[i + k] == '=' || tag[i + k] == ' '))
+        if (starts_with(tag + i, name) && (tag[i + k] == '=' || tag[i + k] == ' ') &&
+            (i == 0 || tag[i - 1] == ' ' || tag[i - 1] == '\n' || tag[i - 1] == '\t' ||
+             tag[i - 1] == '"' || tag[i - 1] == '\''))
         {
             int j = i + k;
 
@@ -406,6 +459,347 @@ static int attribute(const char *tag, int n, const char *name, char *out, int ma
     return 0;
 }
 
+/* An attribute that's there without a value, like `checked` or `selected`. */
+static int has_attr(const char *tag, int n, const char *name)
+{
+    int k = str_len(name);
+
+    for (int i = 1; i + k <= n; i++)
+    {
+        char before = tag[i - 1], after = i + k < n ? tag[i + k] : '>';
+
+        if ((before == ' ' || before == '\n' || before == '\t' || before == '"' || before == '\'') &&
+            starts_with(tag + i, name) &&
+            (after == ' ' || after == '=' || after == '>' || after == '/' || after == '\n' || i + k == n))
+            return 1;
+    }
+    return 0;
+}
+
+/* An attribute with entities decoded (&amp; -> &). */
+static int attribute_text(const char *tag, int n, const char *name, char *out, int max)
+{
+    char raw[VALUE_MAX + 64];
+
+    if (!attribute(tag, n, name, raw, sizeof(raw)))
+        return 0;
+    decode(raw, str_len(raw), out, max - 4);
+    return 1;
+}
+
+/* Put a box of w x h into the line of text, like a word. */
+static void place_inline(int w, int h)
+{
+    int space = pending_space ? 6 : 0;
+
+    if (cursor_x + space + w > right_edge && cursor_x > line_start)
+    {
+        new_line();
+        space = 0;
+    }
+    cursor_x += space;
+
+    /* Taller than text: move this line down so the box fits above it. */
+    int fh = font_height(FONT_UI), pad = (h - fh) / 2 + 3;
+
+    if (pad > line_pad)
+    {
+        for (int i = line_first_box; i < box_count; i++)
+            boxes[i].y = (short)(boxes[i].y + pad - line_pad);
+        cursor_y += pad - line_pad;
+        line_pad = pad;
+    }
+    if ((h + fh) / 2 + 7 > line_h)
+        line_h = (h + fh) / 2 + 7;
+}
+
+static int new_field(int type, const char *tag, int n)
+{
+    if (field_count >= MAX_FIELDS)
+        return -1;
+
+    int i = field_count++;
+    struct field *f = &fields[i];
+    char buf[VALUE_MAX];
+
+    f->form = (short)current_form;
+    f->type = (unsigned char)type;
+    f->box = -1;
+    f->options = 0;
+    f->label = -1;
+    f->name = attribute_text(tag, n, "name", buf, sizeof(buf)) ? pool_add(buf, str_len(buf)) : -1;
+    f->placeholder = attribute_text(tag, n, "placeholder", buf, sizeof(buf)) ? pool_add(buf, str_len(buf))
+                   : attribute_text(tag, n, "aria-label", buf, sizeof(buf)) ? pool_add(buf, str_len(buf)) : -1;
+
+    if (fields_fresh)
+    {
+        f->checked = (unsigned char)has_attr(tag, n, "checked");
+        f->chosen = 0;
+        if (!attribute_text(tag, n, "value", f->value, sizeof(f->value)))
+            f->value[0] = 0;
+    }
+    return i;
+}
+
+/* The box that shows field i; its number goes in `text`. */
+static void field_box(int type, int i, int w, int h)
+{
+    place_inline(w, h);
+
+    struct box *b = add_box(type, cursor_x, cursor_y + (font_height(FONT_UI) - h) / 2, w, h, theme.text);
+
+    if (b && i >= 0)
+    {
+        b->text = i;
+        fields[i].box = box_count - 1;
+    }
+    cursor_x += w;
+    pending_space = 1;
+}
+
+/* A <form>, <input>, <button>, <textarea> or <select> tag. p points after the tag;
+   returns where to carry on. */
+static const char *form_tag(const char *name, const char *tag, int n, int closing, const char *p)
+{
+    char buf[VALUE_MAX];
+    #define NAMED(t) (starts_with(name, t) && (name[str_len(t)] == ' ' || name[str_len(t)] == '>' || \
+                      name[str_len(t)] == '/' || name + str_len(t) == tag + n))
+
+    if (NAMED("form"))
+    {
+        if (closing)
+            current_form = -1;
+        else if (form_count < MAX_FORMS)
+        {
+            struct form *f = &forms[form_count];
+            f->action = attribute_text(tag, n, "action", buf, sizeof(buf)) && buf[0]
+                      ? pool_add(buf, str_len(buf)) : -1;
+            f->post = attribute(tag, n, "method", buf, sizeof(buf)) && starts_with(buf, "post");
+            current_form = form_count++;
+            new_line();
+        }
+        return p;
+    }
+
+    if (closing)
+        return p;
+
+    if (NAMED("input"))
+    {
+        char type[24] = "text";
+        attribute(tag, n, "type", type, sizeof(type));
+
+        if (starts_with(type, "hidden"))
+            new_field(FIELD_HIDDEN, tag, n);
+        else if (starts_with(type, "submit") || starts_with(type, "image") || starts_with(type, "button"))
+        {
+            int i = new_field(starts_with(type, "button") ? FIELD_HIDDEN : FIELD_SUBMIT, tag, n);
+            if (i < 0)
+                return p;
+            if (starts_with(type, "button"))
+                fields[i].name = -1;            /* only for scripts */
+            if (!fields[i].value[0])
+                str_copy(fields[i].value, attribute_text(tag, n, "alt", buf, sizeof(buf)) && buf[0]
+                         ? buf : "Submit", VALUE_MAX);
+            fields[i].type = FIELD_SUBMIT;
+            field_box(BOX_BUTTON, i, text_width(fields[i].value, FONT_UI_BOLD) + 32, 34);
+        }
+        else if (starts_with(type, "checkbox") || starts_with(type, "radio"))
+        {
+            int i = new_field(type[0] == 'r' || type[0] == 'R' ? FIELD_RADIO : FIELD_CHECK, tag, n);
+            if (i >= 0 && fields_fresh && !fields[i].value[0])
+                str_copy(fields[i].value, "on", VALUE_MAX);
+            field_box(BOX_CHECK, i, 18, 18);
+        }
+        else if (!starts_with(type, "reset") && !starts_with(type, "file"))
+        {
+            int i = new_field(starts_with(type, "password") ? FIELD_PASSWORD : FIELD_TEXT, tag, n);
+            int w = 300;
+
+            if (attribute(tag, n, "size", buf, sizeof(buf)))
+            {
+                int size = 0;
+                for (int k = 0; buf[k] >= '0' && buf[k] <= '9'; k++)
+                    size = size * 10 + buf[k] - '0';
+                if (size)
+                    w = size * 9 + 24;
+            }
+            if (w < 140) w = 140;
+            if (w > right_edge - left_edge()) w = right_edge - left_edge();
+            field_box(BOX_INPUT, i, w, 34);
+        }
+        return p;
+    }
+
+    if (NAMED("button"))
+    {
+        /* <button>Label</button>: the label is the text inside. */
+        const char *start = p;
+        while (*p && !starts_with(p, "</button"))
+            p++;
+
+        char type[16] = "submit";
+        attribute(tag, n, "type", type, sizeof(type));
+
+        char label[96];
+        int len = 0;
+        for (const char *q = start; q < p && len < 90; q++)
+        {
+            if (*q == '<')
+            {
+                while (q < p && *q != '>')
+                    q++;
+                continue;
+            }
+            if ((*q == ' ' || *q == '\n' || *q == '\t') && (len == 0 || label[len - 1] == ' '))
+                continue;
+            label[len++] = *q == '\n' || *q == '\t' ? ' ' : *q;
+        }
+        while (len && label[len - 1] == ' ')
+            len--;
+        label[len] = 0;
+        decode(label, len, buf, 92);
+        if (!buf[0])
+        {
+            attribute_text(tag, n, "aria-label", buf, sizeof(buf));
+            if (!buf[0])
+                str_copy(buf, "Submit", sizeof(buf));
+        }
+
+        if (starts_with(type, "submit"))
+        {
+            int i = new_field(FIELD_SUBMIT, tag, n);
+            if (i >= 0)
+            {
+                fields[i].label = pool_add(buf, str_len(buf));
+                field_box(BOX_BUTTON, i, text_width(buf, FONT_UI_BOLD) + 32, 34);
+            }
+        }
+        return p;
+    }
+
+    if (NAMED("textarea"))
+    {
+        const char *start = p;
+        while (*p && !starts_with(p, "</textarea"))
+            p++;
+
+        int i = new_field(FIELD_TEXTAREA, tag, n);
+        if (i < 0)
+            return p;
+        if (fields_fresh)
+        {
+            int len = (int)(p - start);
+            if (len > VALUE_MAX - 8)
+                len = VALUE_MAX - 8;
+            decode(start, len, fields[i].value, VALUE_MAX - 4);
+        }
+
+        int rows = 3;
+        if (attribute(tag, n, "rows", buf, sizeof(buf)) && buf[0] >= '1' && buf[0] <= '9')
+            rows = buf[0] - '0';
+        new_line();
+        field_box(BOX_INPUT, i, right_edge - left_edge() < 520 ? right_edge - left_edge() : 520,
+                  rows * 22 + 14);
+        new_line();
+        return p;
+    }
+
+    if (NAMED("select"))
+    {
+        int i = new_field(FIELD_SELECT, tag, n);
+        const char *end = p;
+        while (*end && !starts_with(end, "</select"))
+            end++;
+        if (i < 0)
+            return end;
+
+        struct field *f = &fields[i];
+        f->first_option = option_count;
+        int widest = 60, selected = -1;
+
+        /* Each <option value="...">Text</option> */
+        while (p < end)
+        {
+            if (*p == '<' && starts_with(p + 1, "option") && option_count < MAX_OPTIONS)
+            {
+                const char *otag = p + 1;
+                while (p < end && *p != '>')
+                    p++;
+                int on = (int)(p - otag);
+                p++;
+
+                const char *text_start = p;
+                while (p < end && *p != '<')
+                    p++;
+
+                char label[96];
+                decode(text_start, (int)(p - text_start) < 90 ? (int)(p - text_start) : 90, label, 92);
+                /* trim */
+                int a = 0, z = str_len(label);
+                while (label[a] == ' ' || label[a] == '\n') a++;
+                while (z > a && (label[z - 1] == ' ' || label[z - 1] == '\n')) z--;
+                label[z] = 0;
+
+                if (!attribute_text(otag, on, "value", buf, sizeof(buf)))
+                    str_copy(buf, label + a, sizeof(buf));
+
+                option_text[option_count] = pool_add(label + a, z - a);
+                option_value[option_count] = pool_add(buf, str_len(buf));
+                if (has_attr(otag, on, "selected") && selected < 0)
+                    selected = f->options;
+                int w = text_width(label + a, FONT_UI);
+                if (w > widest) widest = w;
+                option_count++;
+                f->options++;
+            }
+            else
+                p++;
+        }
+
+        if (fields_fresh)
+            f->chosen = selected < 0 ? 0 : selected;
+        if (f->options)
+            field_box(BOX_SELECT, i, widest + 56 < 420 ? widest + 56 : 420, 34);
+        return end;
+    }
+
+    return p;
+    #undef NAMED
+}
+
+/* name=value&... for sending a form (spaces become +, the rest %XX). */
+static void add_encoded(char *out, const char *text, int max)
+{
+    static const char hex[] = "0123456789ABCDEF";
+    int o = str_len(out);
+
+    for (; *text && o < max - 4; text++)
+    {
+        unsigned char c = (unsigned char)*text;
+
+        if (c == ' ')
+            out[o++] = '+';
+        else if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                 c == '-' || c == '.' || c == '_' || c == '*')
+            out[o++] = (char)c;
+        else
+        {
+            out[o++] = '%';
+            out[o++] = hex[c >> 4];
+            out[o++] = hex[c & 15];
+        }
+    }
+    out[o] = 0;
+}
+
+static const char *field_value(struct field *f)
+{
+    if (f->type == FIELD_SELECT)
+        return f->options ? pool + option_value[f->first_option + f->chosen] : "";
+    return f->value;
+}
+
 static void layout(void)
 {
     struct style s = { FONT_UI, 0, 0, 0, 0, 0, -1, 0 };
@@ -422,6 +816,12 @@ static void layout(void)
     line_h = font_height(FONT_UI) + 4;
     pending_space = 0;
     back_box = -1;
+    line_first_box = 0;
+    line_pad = 0;
+    form_count = 0;
+    current_form = -1;
+    field_count = 0;
+    option_count = 0;
 
     while (*p)
     {
@@ -596,8 +996,9 @@ static void layout(void)
             gap(closing ? 2 : 8);
             s.bold = !closing;
         }
-        else if (IS("svg") || IS("noscript") || IS("template") || IS("iframe") || IS("select") ||
-                 IS("button") || IS("textarea"))
+        else if (IS("form") || IS("input") || IS("button") || IS("textarea") || IS("select"))
+            p = form_tag(name, tag, n, closing, p);
+        else if (IS("svg") || IS("noscript") || IS("template") || IS("iframe"))
         {
             /* Things we can't show: skip what's inside. */
             if (!closing)
@@ -631,12 +1032,15 @@ static void layout(void)
             pending_space = cursor_x > line_start;
         else if (IS("div") || IS("section") || IS("header") || IS("footer") || IS("center") ||
                  IS("tr") || IS("table") || IS("article") || IS("nav") || IS("main") ||
-                 IS("blockquote") || IS("dd") || IS("form") || IS("figure") || IS("aside"))
+                 IS("blockquote") || IS("dd") || IS("figure") || IS("aside"))
             new_line();
     }
 
     new_line();
     content_h = cursor_y + 30;
+    fields_fresh = 0;
+    if (focus >= field_count)
+        focus = -1;
 }
 
 
@@ -843,6 +1247,8 @@ static void shown(const char *where, int keep)
 {
     str_copy(path, where, sizeof(path));
     scroll = 0;
+    fields_fresh = 1;
+    focus = -1;
     layout();
 
     if (keep)
@@ -893,7 +1299,7 @@ static void error_page(const char *heading, const char *message, const char *url
                    "<a href=\"/System/Web/home.html\">start page</a>.</p>", MAX_PAGE);
 }
 
-static void load(const char *where, int keep)
+static void load_post(const char *where, int keep, const char *post)
 {
     char target[URL_MAX];
 
@@ -903,13 +1309,17 @@ static void load(const char *where, int keep)
 
     if (is_web(target))
     {
-        loading_id = net_fetch(target);
+        loading_id = post ? net_post(target, post) : net_fetch(target);
         loading = 1;
         loading_remember = keep;
         str_copy(loading_url, target, sizeof(loading_url));
         set_timer(15);
         return;
     }
+
+    for (int i = 0; target[i]; i++)         /* a page on the disk: no ?query */
+        if (target[i] == '?')
+            target[i] = 0;
 
     int size = file_read(target, page, MAX_PAGE);
 
@@ -921,6 +1331,66 @@ static void load(const char *where, int keep)
         page[size] = 0;
 
     shown(target, keep);
+}
+
+static void load(const char *where, int keep)
+{
+    load_post(where, keep, 0);
+}
+
+/* Send form `form` (from button `button`, or -1 for Enter in a text box). */
+static void submit(int form, int button)
+{
+    static char data[1536];
+    char url[URL_MAX];
+
+    data[0] = 0;
+
+    /* Enter: browsers send the form's first button too. */
+    if (button < 0)
+        for (int i = 0; i < field_count; i++)
+            if (fields[i].form == form && fields[i].type == FIELD_SUBMIT)
+            {
+                button = i;
+                break;
+            }
+
+    for (int i = 0; i < field_count; i++)
+    {
+        struct field *f = &fields[i];
+
+        if (f->form != form || f->name < 0 || !pool[f->name])
+            continue;
+        if ((f->type == FIELD_SUBMIT && i != button) ||
+            ((f->type == FIELD_CHECK || f->type == FIELD_RADIO) && !f->checked))
+            continue;
+
+        if (data[0])
+            str_append(data, "&", sizeof(data));
+        add_encoded(data, pool + f->name, sizeof(data));
+        str_append(data, "=", sizeof(data));
+        add_encoded(data, field_value(f), sizeof(data));
+    }
+
+    /* Where it goes: the action, or this page. */
+    int action = form >= 0 ? forms[form].action : -1;
+    resolve_link(action >= 0 ? pool + action : path, path, url, sizeof(url));
+
+    if (form >= 0 && forms[form].post)
+    {
+        load_post(url, 1, data);
+        return;
+    }
+
+    for (int i = 0; url[i]; i++)
+        if (url[i] == '?' || url[i] == '#')
+        {
+            url[i] = 0;
+            break;
+        }
+    str_append(url, "?", sizeof(url));
+    str_append(url, data, sizeof(url));
+    load(url, 1);
 }
 
 /* The internet page arrived (or didn't). */
@@ -1002,6 +1472,155 @@ static void toolbar_button(int x, int kind, int enabled)
     }
 }
 
+/* The end of `s` that fits in w pixels. */
+static const char *tail_fitting(const char *s, int w, int font)
+{
+    while (s[0] && s[1] && text_width(s, font) > w)
+        s++;
+    return s;
+}
+
+static void draw_field(struct box *b, int y)
+{
+    int i = b->text;
+    if (i < 0 || i >= field_count)
+        return;
+
+    struct field *f = &fields[i];
+    int focused = i == focus;
+    int hovering = hover(b->x, y, b->w, b->h);
+    u32 border = focused ? theme.accent : hovering ? theme.text_faint : theme.divider;
+
+    switch (b->type)
+    {
+    case BOX_BUTTON:
+    {
+        const char *label = f->label >= 0 ? pool + f->label : f->value;
+        u32 back = i == pressed_button ? mix(theme.accent, 0x000000, 60)
+                 : hovering ? mix(theme.accent, 0xFFFFFF, 30) : theme.accent;
+        round_rect(b->x, y, b->w, b->h, 9, back, 255);
+        text(b->x + (b->w - text_width(label, FONT_UI_BOLD)) / 2,
+             y + (b->h - font_height(FONT_UI_BOLD)) / 2, label, 0xFFFFFF, FONT_UI_BOLD);
+        break;
+    }
+
+    case BOX_CHECK:
+    {
+        int r = f->type == FIELD_RADIO ? 9 : 5;
+        round_rect(b->x - 1, y - 1, b->w + 2, b->h + 2, r + 1, f->checked ? theme.accent : border, 255);
+        round_rect(b->x + 1, y + 1, b->w - 2, b->h - 2, r - 1, f->checked ? theme.accent : theme.field, 255);
+        if (f->checked && f->type == FIELD_RADIO)
+            circle(b->x + 9, y + 9, 4, 0xFFFFFF, 255);
+        else if (f->checked)
+        {
+            line(b->x + 4, y + 9, b->x + 8, y + 13, 2, 0xFFFFFF, 255);
+            line(b->x + 8, y + 13, b->x + 14, y + 5, 2, 0xFFFFFF, 255);
+        }
+        break;
+    }
+
+    case BOX_SELECT:
+    {
+        round_rect(b->x - 1, y - 1, b->w + 2, b->h + 2, 9, border, 255);
+        round_rect(b->x, y, b->w, b->h, 8, theme.field, 255);
+        const char *label = f->options ? pool + option_text[f->first_option + f->chosen] : "";
+        char shown_text[96];
+        str_copy(shown_text, label, sizeof(shown_text));
+        while (str_len(shown_text) > 1 && text_width(shown_text, FONT_UI) > b->w - 50)
+            shown_text[str_len(shown_text) - 1] = 0;
+        text(b->x + 12, y + (b->h - font_height(FONT_UI)) / 2, shown_text, theme.text, FONT_UI);
+        int cx = b->x + b->w - 20, cy = y + b->h / 2;
+        line(cx - 5, cy - 2, cx, cy + 3, 2, theme.text_dim, 255);
+        line(cx, cy + 3, cx + 5, cy - 2, 2, theme.text_dim, 255);
+        break;
+    }
+
+    default:    /* BOX_INPUT */
+    {
+        if (focused)
+            round_rect(b->x - 3, y - 3, b->w + 6, b->h + 6, 11, theme.accent, 90);
+        round_rect(b->x - 1, y - 1, b->w + 2, b->h + 2, 9, border, 255);
+        round_rect(b->x, y, b->w, b->h, 8, theme.field, 255);
+
+        int fh = font_height(FONT_UI), tx = b->x + 12, inner = b->w - 24;
+        char shown_text[VALUE_MAX];
+
+        if (f->type == FIELD_PASSWORD)
+        {
+            int k = 0;
+            for (; f->value[k] && k < VALUE_MAX - 1; k++)
+                shown_text[k] = '*';
+            shown_text[k] = 0;
+        }
+        else
+            str_copy(shown_text, f->value, sizeof(shown_text));
+
+        if (!shown_text[0] && !focused && f->placeholder >= 0)
+        {
+            char ph[96];
+            str_copy(ph, pool + f->placeholder, sizeof(ph));
+            while (str_len(ph) > 1 && text_width(ph, FONT_UI) > inner)
+                ph[str_len(ph) - 1] = 0;
+            text(tx, y + (f->type == FIELD_TEXTAREA ? 8 : (b->h - fh) / 2), ph, theme.text_faint, FONT_UI);
+            break;
+        }
+
+        if (f->type == FIELD_TEXTAREA)
+        {
+            /* Wrap the text over the lines of the box; keep the end in view. */
+            int starts[64], count = 0, at = 0, len = str_len(shown_text);
+            while (at <= len && count < 64)
+            {
+                starts[count++] = at;
+                int end = at, last_space = -1;
+                char piece[VALUE_MAX];
+                while (end < len && shown_text[end] != '\n')
+                {
+                    int k = end - at + 1;
+                    for (int j = 0; j < k; j++)
+                        piece[j] = shown_text[at + j];
+                    piece[k] = 0;
+                    if (text_width(piece, FONT_UI) > inner)
+                        break;
+                    if (shown_text[end] == ' ')
+                        last_space = end;
+                    end++;
+                }
+                if (end < len && shown_text[end] != '\n' && last_space > at)
+                    end = last_space + 1;
+                at = end < len && shown_text[end] == '\n' ? end + 1 : end;
+                if (end >= len)
+                    break;
+            }
+            int rows = (b->h - 14) / 22, first = count > rows ? count - rows : 0, cx = tx, cy = y + 7;
+            for (int r = first; r < count; r++)
+            {
+                int end = r + 1 < count ? starts[r + 1] : len;
+                char piece[VALUE_MAX];
+                int k = 0;
+                for (int j = starts[r]; j < end && shown_text[j] != '\n'; j++)
+                    piece[k++] = shown_text[j];
+                piece[k] = 0;
+                cx = text(tx, cy, piece, theme.text, FONT_UI);
+                if (r + 1 < count)
+                    cy += 22;
+            }
+            if (len && shown_text[len - 1] == '\n')
+                cx = tx;
+            if (focused)
+                fill(cx + 1, cy, 2, fh, theme.accent, 255);
+            break;
+        }
+
+        const char *visible = tail_fitting(shown_text, inner, FONT_UI);
+        int end = text(tx, y + (b->h - fh) / 2, visible, theme.text, FONT_UI);
+        if (focused)
+            fill(end + 1, y + (b->h - fh) / 2, 2, fh, theme.accent, 255);
+        break;
+    }
+    }
+}
+
 static void draw(void)
 {
     fill(0, 0, WIDTH, HEIGHT, theme.window, 255);
@@ -1039,6 +1658,9 @@ static void draw(void)
             break;
         case BOX_BULLET:
             circle(b->x, y, 3, b->color, 255);
+            break;
+        case BOX_INPUT: case BOX_BUTTON: case BOX_CHECK: case BOX_SELECT:
+            draw_field(b, y);
             break;
         default:
         {
@@ -1196,6 +1818,38 @@ static void click(int x, int y)
     }
 
     editing = 0;
+    focus = -1;
+
+    /* Form fields. */
+    for (int i = 0; i < box_count; i++)
+    {
+        struct box *b = &boxes[i];
+
+        if (b->type < BOX_INPUT || b->text < 0 || b->text >= field_count ||
+            !inside(x, y, b->x - 2, b->y - scroll - 2, b->w + 4, b->h + 4))
+            continue;
+
+        int fi = b->text;
+        struct field *f = &fields[fi];
+
+        if (b->type == BOX_INPUT)
+            focus = fi;
+        else if (b->type == BOX_BUTTON)
+            submit(f->form, fi);
+        else if (b->type == BOX_SELECT && f->options)
+            f->chosen = (f->chosen + 1) % f->options;      /* click: the next choice */
+        else if (f->type == FIELD_CHECK)
+            f->checked = !f->checked;
+        else if (f->type == FIELD_RADIO)
+        {
+            for (int j = 0; j < field_count; j++)
+                if (fields[j].type == FIELD_RADIO && fields[j].form == f->form && f->name >= 0 &&
+                    fields[j].name >= 0 && str_eq(pool + fields[j].name, pool + f->name))
+                    fields[j].checked = 0;
+            f->checked = 1;
+        }
+        return;
+    }
 
     for (int i = 0; i < box_count; i++)
     {
@@ -1215,8 +1869,71 @@ static void click(int x, int y)
     }
 }
 
+/* Typing in a form field. */
+static void field_key(int k)
+{
+    struct field *f = &fields[focus];
+    int n = str_len(f->value);
+
+    if (k == '\n' && f->type != FIELD_TEXTAREA)
+        submit(f->form, -1);
+    else if (k == 27)
+        focus = -1;
+    else if (k == '\t')
+    {
+        /* The next box to type in. */
+        for (int i = 1; i <= field_count; i++)
+        {
+            int j = (focus + i) % field_count;
+            if ((fields[j].type == FIELD_TEXT || fields[j].type == FIELD_PASSWORD ||
+                 fields[j].type == FIELD_TEXTAREA) && fields[j].box >= 0)
+            {
+                focus = j;
+                break;
+            }
+        }
+    }
+    else if (k == '\b')
+    {
+        if (n)
+            f->value[n - 1] = 0;
+    }
+    else if (k == KEY_SELECT_ALL || k == KEY_CUT)
+    {
+        if (k == KEY_CUT && f->type != FIELD_PASSWORD)
+            clipboard_set(f->value, n);
+        f->value[0] = 0;                        /* select all + type replaces: keep it simple */
+    }
+    else if (k == KEY_COPY)
+    {
+        if (f->type != FIELD_PASSWORD)
+            clipboard_set(f->value, n);
+    }
+    else if (k == KEY_PASTE)
+    {
+        char clip[VALUE_MAX];
+        int len = clipboard_get(clip, sizeof(clip));
+
+        for (int i = 0; i < len && n < VALUE_MAX - 1; i++)
+            if ((clip[i] >= ' ' && clip[i] <= '~') || (clip[i] == '\n' && f->type == FIELD_TEXTAREA))
+                f->value[n++] = clip[i];
+        f->value[n] = 0;
+    }
+    else if (((k >= ' ' && k <= '~') || k == '\n') && n < VALUE_MAX - 1)
+    {
+        f->value[n] = (char)k;
+        f->value[n + 1] = 0;
+    }
+}
+
 static void key(int k)
 {
+    if (focus >= 0 && focus < field_count && !editing)
+    {
+        field_key(k);
+        return;
+    }
+
     if (editing)
     {
         int n = str_len(address);

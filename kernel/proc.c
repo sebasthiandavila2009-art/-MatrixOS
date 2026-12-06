@@ -813,8 +813,15 @@ void syscall_dispatch(struct interrupt_frame *f)
     }
 
     case SYS_NET_FETCH:
-        result = user_string(a, text, sizeof(text)) ? net_fetch(text, current + 1) : -1;
+    {
+        static char url[512], post[1536];
+
+        if (!user_string(a, url, sizeof(url)) || (b && !user_string(b, post, sizeof(post))))
+            result = -1;
+        else
+            result = net_fetch(url, b ? post : 0, current + 1);
         break;
+    }
 
     case SYS_NET_RESULT:
     {

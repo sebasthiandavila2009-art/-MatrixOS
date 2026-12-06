@@ -1065,12 +1065,14 @@ static struct
     int state;
     int owner;                          /* pid + 1, 0 = the system */
     int id;
-    char url[256];
+    char url[512];
     char host[128];
-    char path[200];
+    char path[400];
     int port;
     unsigned int ip;
-    char request[768];
+    char request[2560];
+    char post[1536];                    /* form data to send (POST), if post_length >= 0 */
+    int post_length;
     int secure;                         /* https:// */
     int redirects;
     unsigned int started;
@@ -1078,7 +1080,7 @@ static struct
     int status;
     char error[96];
     char type[64];
-    char location[256];
+    char location[512];
     unsigned char *body;
     int body_length;
     int notified;                       /* the app has been told it's finished */
@@ -1195,10 +1197,27 @@ static void fetch_connect(void)
     r[0] = 0;
     /* "Lynx" tells sites we're a text browser, so they send simple pages
        (Google, for one, then sends its basic HTML version). */
+    char length[16] = "0";
+    int post = fetch.post_length >= 0;
+
+    if (post)
+    {
+        /* Content-Length as text */
+        int v = fetch.post_length, k = 0;
+        char rev[12];
+        do { rev[k++] = (char)('0' + v % 10); v /= 10; } while (v && k < 11);
+        for (int i = 0; i < k; i++)
+            length[i] = rev[k - 1 - i];
+        length[k] = 0;
+    }
+
     const char *parts[] = {
-        "GET ", fetch.path, " HTTP/1.1\r\nHost: ", fetch.host,
+        post ? "POST " : "GET ", fetch.path, " HTTP/1.1\r\nHost: ", fetch.host,
         "\r\nUser-Agent: Lynx/2.9.0 MatrixOS/1.6\r\nAccept: text/html, text/plain, */*\r\n"
-        "Accept-Language: en\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
+        "Accept-Language: en\r\nAccept-Encoding: identity\r\nConnection: close\r\n",
+        post ? "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: " : "",
+        post ? length : "", post ? "\r\n" : "",
+        "\r\n", post ? fetch.post : "",
     };
 
     for (unsigned int i = 0; i < sizeof(parts) / sizeof(parts[0]); i++)
@@ -1367,7 +1386,11 @@ static void fetch_finish(void)
     /* Follow redirects (to http:// addresses). */
     if (fetch.status >= 300 && fetch.status < 400 && fetch.location[0] && fetch.redirects < 6)
     {
-        char next[256];
+        char next[512];
+
+        /* After a form is sent, a redirect is fetched normally (except 307/308). */
+        if (fetch.status != 307 && fetch.status != 308)
+            fetch.post_length = -1;
 
         if (fetch.location[0] == '/')
         {
@@ -1507,8 +1530,15 @@ finished:
     }
 }
 
-int net_fetch(const char *url, int owner)
+int net_fetch(const char *url, const char *post, int owner)
 {
+    fetch.post_length = -1;
+    if (post)
+    {
+        scopy(fetch.post, post, sizeof(fetch.post));
+        fetch.post_length = slen(fetch.post);
+    }
+
     conn.state = TCP_CLOSED;            /* drop anything in progress */
 
     fetch.state = F_IDLE;
