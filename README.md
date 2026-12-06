@@ -30,8 +30,10 @@ What works today:
   calls (`int 0x30`). If an app crashes or hangs, only that app is closed
 - **Separate apps:** Calculator, **Clock** (analog clock, stopwatch with laps, timer
   that rings), **Photos** (browse pictures, set one as the wallpaper), **Music** (a
-  player with 7 tunes, melody + bass) and **Web** (a browser for HTML pages on the disk:
-  links, headings, lists, back/forward; no internet yet)
+  player with 7 tunes, melody + bass), **Web** (an internet browser) and **Notes** (notes
+  saved in Documents/Notes, saved by themselves as you type)
+- **Opening files:** double-click a file in Files (or type `open FILE` in the Terminal) and
+  it opens in the right app: `.txt` and `.md` in Notes, `.html` in Web, pictures in Photos
 - **Internet:** a driver for the Intel PRO/1000 (e1000) network card and MatrixOS's own
   internet stack: Ethernet, ARP, IPv4, ICMP, UDP, DHCP (gets an address by itself), DNS,
   TCP, HTTP and **TLS 1.3** (HTTPS) with its own cryptography: X25519, ChaCha20-Poly1305,
@@ -61,7 +63,7 @@ What works today:
 
 Terminal commands: `help`, `net`, `ping HOST`, `ls`, `cd`, `pwd`, `cat`, `touch`, `mkdir`, `rm`,
 `write FILE TEXT`, `mem`, `disk`, `date`, `uptime`, `whoami`, `wallpaper [NAME]`,
-`apps`, `run NAME`, `about`, `clear`, `logout`, `exit`. File commands take paths:
+`apps`, `run NAME`, `open FILE`, `about`, `clear`, `logout`, `exit`. File commands take paths:
 `cd Documents/Work`, `cd ..`, `cat /System/About MatrixOS.txt`
 
 ## Writing an app
@@ -87,8 +89,9 @@ int main(void)
 ```
 
 Apps can also draw lines, play notes (`sound_play`), get timer events
-(`set_timer`), show pictures and read and write files by path (`file_read`,
-`file_write`). Add its name to `APPS` in the Makefile and run `make`: it's written to the next
+(`set_timer`), show pictures, read and write files by path (`file_read`,
+`file_write`), get the file they were opened with (`get_arg`) and use the shared text
+editor (`te_*` in `matrix.h`, from the app library in `apps/lib/`). Add its name to `APPS` in the Makefile and run `make`: it's written to the next
 app slot on the disk and shows up in the dock and Matrix Hub. See
 `include/matrix_abi.h` for every system call and event.
 
@@ -146,7 +149,7 @@ Fonts: Inter, DejaVu Sans Mono and Montserrat (free, open licences).
 | `0x8400`   | Graphics mode details (from stage 2)     |
 | `0x10000`  | Stage 2                                  |
 | `0x10800`  | Kernel code and data (`linker.ld`)       |
-| `0x90000`  | Top of kernel stack                      |
+| `0x7C00`   | Boot stack (the kernel moves to its own stack above 1MB) |
 | `0x100000` | Kernel variables (.bss), then the heap (`kmalloc`): back buffer, wallpaper, files, app memory |
 | `0x40000000` | App window: the running app's own 4MB, mapped by paging |
 
@@ -160,7 +163,7 @@ Fonts: Inter, DejaVu Sans Mono and Montserrat (free, open licences).
 | 1020      | User account (name, salt, password hash) |
 | 1021      | Settings (wallpaper, appearance, clock, mouse...) |
 | 1024+     | Old MatrixFS 1 (only read once, to copy files over) |
-| 13312+    | Apps: 64KB slot each (Calculator, Clock, Photos, Music, Web) |
+| 13312+    | Apps: 128KB slot each (up to 8) |
 | 2048+     | Wallpaper pack (`assets/wallpapers.bin`) |
 | 16384+    | MatrixFS 2, to the end of the disk: superblock, block bitmap, 2,048 inodes, 4KB blocks |
 

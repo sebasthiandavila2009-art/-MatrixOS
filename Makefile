@@ -42,8 +42,8 @@ STAGE2_SECTORS = 4
 
 # ---------- apps ----------
 # Each app is a separate program, linked to run at 0x40000000 and written
-# to its own 64KB slot on the disk (sector 13312 + slot * 128).
-APPS = calculator clock photos music web
+# to its own 128KB slot on the disk (sector 13312 + slot * 256).
+APPS = calculator clock photos music web notes
 APP_SLOT_SECTOR = 13312
 APP_BINS = $(patsubst %,$(BUILD)/apps/%.app,$(APPS))
 
@@ -55,11 +55,23 @@ $(BUILD)/apps/%.o: apps/%.c apps/matrix.h include/matrix_abi.h
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(BUILD)/apps/%.app: $(BUILD)/apps/start.o $(BUILD)/apps/%.o $(BUILD)/apps/matrix.o apps/app.ld
+# The app library: every app links it, and only takes the parts it uses.
+LIB_SOURCES = matrix textedit image
+LIB_OBJECTS = $(patsubst %,$(BUILD)/lib/%.o,$(LIB_SOURCES))
+
+$(BUILD)/lib/%.o: apps/lib/%.c apps/matrix.h include/matrix_abi.h
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD)/lib/libmatrix.a: $(LIB_OBJECTS)
+	@rm -f $@
+	llvm-ar rcs $@ $^
+
+$(BUILD)/apps/%.app: $(BUILD)/apps/start.o $(BUILD)/apps/%.o $(BUILD)/lib/libmatrix.a apps/app.ld
 	$(LD) -flavor gnu -m elf_i386 -T apps/app.ld -nostdlib -o $(BUILD)/apps/$*.elf \
-		$(BUILD)/apps/start.o $(BUILD)/apps/$*.o $(BUILD)/apps/matrix.o
+		$(BUILD)/apps/start.o $(BUILD)/apps/$*.o $(BUILD)/lib/libmatrix.a
 	$(LD) -flavor gnu -m elf_i386 -T apps/app.ld -nostdlib --oformat binary -o $@ \
-		$(BUILD)/apps/start.o $(BUILD)/apps/$*.o $(BUILD)/apps/matrix.o
+		$(BUILD)/apps/start.o $(BUILD)/apps/$*.o $(BUILD)/lib/libmatrix.a
 
 .PHONY: all run clean reset-disk
 
@@ -100,7 +112,7 @@ $(BUILD)/boot.bin: boot/boot.asm $(BUILD)/kernel.bin
 #   sectors 5-1000    kernel
 #   sector 1020       user account        sector 1021  settings
 #   sectors 1024+     old MatrixFS 1 (copied into MatrixFS 2 on first boot)
-#   sectors 13312+    apps, 128 sectors (64KB) each (up to 8)
+#   sectors 13312+    apps, 256 sectors (128KB) each (up to 8)
 #   sectors 2048+     wallpaper pack (assets/wallpapers.bin)
 #   sectors 16384+    MatrixFS 2 (your saved files) - to the end of the disk
 #
@@ -122,8 +134,8 @@ $(IMAGE): $(BUILD)/boot.bin $(BUILD)/stage2.bin $(BUILD)/kernel.bin assets/wallp
 	dd if=$(BUILD)/kernel.bin of=$(IMAGE) bs=512 seek=$$(( 1 + $(STAGE2_SECTORS) )) conv=notrunc status=none
 	dd if=assets/wallpapers.bin of=$(IMAGE) bs=512 seek=2048 conv=notrunc status=none
 	@slot=0; for app in $(APP_BINS); do \
-		dd if=/dev/zero of=$(IMAGE) bs=512 seek=$$(( $(APP_SLOT_SECTOR) + slot * 128 )) count=128 conv=notrunc status=none; \
-		dd if=$$app of=$(IMAGE) bs=512 seek=$$(( $(APP_SLOT_SECTOR) + slot * 128 )) conv=notrunc status=none; \
+		dd if=/dev/zero of=$(IMAGE) bs=512 seek=$$(( $(APP_SLOT_SECTOR) + slot * 256 )) count=256 conv=notrunc status=none; \
+		dd if=$$app of=$(IMAGE) bs=512 seek=$$(( $(APP_SLOT_SECTOR) + slot * 256 )) conv=notrunc status=none; \
 		slot=$$((slot + 1)); \
 	done
 	@echo "Built $(IMAGE)"

@@ -17,7 +17,7 @@
 #include "../include/ui.h"
 
 #define APP_SLOT_SECTOR  13312      /* app slots on the disk (after the wallpapers) */
-#define APP_SLOT_SECTORS 128        /* 64KB per app                   */
+#define APP_SLOT_SECTORS 256        /* 128KB per app                  */
 #define APP_SLOTS        8
 #define QUEUE_SIZE       32
 #define MAX_RUN_TICKS    (TIMER_HZ * 3)      /* "not responding" limit */
@@ -53,6 +53,8 @@ struct proc
 
     unsigned int timer_interval;    /* SYS_TIMER, in ticks (0 = off)   */
     unsigned int timer_next;
+
+    char arg[256];                  /* what it was opened with (a file) */
 };
 
 static struct app_entry apps[MAX_APPS];
@@ -170,7 +172,36 @@ void proc_kill(int pid)
     release(&procs[pid]);
 }
 
+/* Installed app by name (upper/lower case doesn't matter), -1 if none. */
+int app_find(const char *name)
+{
+    for (int i = 0; i < installed; i++)
+    {
+        const char *a = apps[i].name, *b = name;
+
+        while (*a && *b)
+        {
+            char x = *a >= 'A' && *a <= 'Z' ? (char)(*a + 32) : *a;
+            char y = *b >= 'A' && *b <= 'Z' ? (char)(*b + 32) : *b;
+            if (x != y)
+                break;
+            a++;
+            b++;
+        }
+
+        if (!*a && !*b)
+            return i;
+    }
+
+    return -1;
+}
+
 int proc_launch(int app_index)
+{
+    return proc_launch_arg(app_index, "");
+}
+
+int proc_launch_arg(int app_index, const char *arg)
 {
     if (app_index < 0 || app_index >= installed)
         return -1;
@@ -218,6 +249,7 @@ int proc_launch(int app_index)
     p->dirty = 0;
     p->wait_ptr = 0;
     p->timer_interval = 0;
+    copy_name(p->arg, arg ? arg : "", sizeof(p->arg));
 
     unsigned char *f = (unsigned char *)&p->frame;
     for (unsigned int i = 0; i < sizeof(p->frame); i++)
@@ -804,6 +836,64 @@ void syscall_dispatch(struct interrupt_frame *f)
             net_info((struct app_net_info *)a);
         else
             result = -1;
+        break;
+
+    case SYS_GET_ARG:
+        if (b && user_range(a, b))
+        {
+            copy_name((char *)a, p->arg, (int)b);
+            int n = 0;
+            while (p->arg[n])
+                n++;
+            result = n;
+        }
+        else
+            result = -1;
+        break;
+
+    case SYS_FILE_DELETE:
+    {
+        int index = user_string(a, text, sizeof(text)) ? matrixfs_resolve(FS_ROOT, text) : -1;
+
+        result = index > 0 && !matrixfs_is_directory(index) && matrixfs_delete(index) ? 0 : -1;
+        break;
+    }
+
+    case SYS_FOLDER_CREATE:
+    {
+        result = -1;
+
+        if (!user_string(a, text, sizeof(text)))
+            break;
+
+        int index = matrixfs_resolve(FS_ROOT, text);
+
+        if (index >= 0)
+        {
+            result = matrixfs_is_directory(index) ? 0 : -1;
+            break;
+        }
+
+        int slash = -1;
+        for (int i = 0; text[i]; i++)
+            if (text[i] == '/')
+                slash = i;
+
+        int dir = FS_ROOT;
+        if (slash > 0)
+        {
+            text[slash] = 0;
+            dir = matrixfs_resolve(FS_ROOT, text);
+            text[slash] = '/';
+        }
+
+        if (dir >= 0 && matrixfs_is_directory(dir) && matrixfs_create_directory(dir, text + slash + 1) >= 0)
+            result = 0;
+        break;
+    }
+
+    case SYS_OPEN:
+        result = user_string(a, text, sizeof(text)) ? open_path(text) : -1;
         break;
 
     case SYS_CLIPBOARD_SET:

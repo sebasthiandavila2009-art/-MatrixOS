@@ -1285,7 +1285,10 @@ int main(void)
 {
     window(WIDTH, HEIGHT, "Web");
     get_theme(&theme);
-    load(HOME, 1);
+
+    /* Opened with a page (double-clicked in Files)? Show that. */
+    char start[URL_MAX];
+    load(get_arg(start, sizeof(start)) > 0 ? start : HOME, 1);
     draw();
 
     for (;;)

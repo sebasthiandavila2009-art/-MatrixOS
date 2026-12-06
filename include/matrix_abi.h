@@ -32,7 +32,7 @@ struct app_header
 enum app_icon
 {
     APP_ICON_GENERIC, APP_ICON_CALCULATOR, APP_ICON_CLOCK, APP_ICON_PHOTOS,
-    APP_ICON_MUSIC, APP_ICON_WEB,
+    APP_ICON_MUSIC, APP_ICON_WEB, APP_ICON_NOTES,
 };
 
 /* System calls. */
@@ -74,6 +74,12 @@ enum
     SYS_NET_INFO,       /* (struct app_net_info *)               */
     SYS_CLIPBOARD_SET,  /* (text, length)                        */
     SYS_CLIPBOARD_GET,  /* (buffer, size) -> length              */
+
+    /* Added in MatrixOS 4.7 */
+    SYS_GET_ARG,        /* (buffer, size) -> length: what the app was opened with (a file path) */
+    SYS_FILE_DELETE,    /* (path) -> 0, -1  (files only)         */
+    SYS_FOLDER_CREATE,  /* (path) -> 0, -1  (fine if it exists)  */
+    SYS_OPEN,           /* (path) -> 0, -1  open a file in the app made for it */
 };
 
 /* Fetching a web page (http:// only for now). */

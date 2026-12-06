@@ -264,6 +264,45 @@ static void save_file(void)
         status = "Couldn't save: the disk is full";
 }
 
+/* Which app opens a file, by its ending. */
+const char *app_for_file(const char *name)
+{
+    static const struct { const char *ext, *app; } kinds[] = {
+        { ".html", "Web" }, { ".htm", "Web" },
+        { ".png", "Photos" }, { ".jpg", "Photos" }, { ".jpeg", "Photos" }, { ".bmp", "Photos" },
+        { ".txt", "Notes" }, { ".md", "Notes" },
+    };
+    int n = str_len(name);
+
+    for (unsigned int i = 0; i < sizeof(kinds) / sizeof(kinds[0]); i++)
+    {
+        int k = str_len(kinds[i].ext);
+
+        if (n > k && str_eq_nocase(name + n - k, kinds[i].ext))
+            return app_find(kinds[i].app) >= 0 ? kinds[i].app : 0;
+    }
+
+    return 0;
+}
+
+/* Open a file (by its full path) in the app made for it. 0 = done. */
+int open_path(const char *path)
+{
+    int index = matrixfs_resolve(FS_ROOT, path);
+
+    if (index < 0 || matrixfs_is_directory(index))
+        return -1;
+
+    const char *app = app_for_file(matrixfs_name(index));
+    char full[256];
+
+    if (!app)
+        return -1;
+
+    matrixfs_path(index, full, sizeof(full));
+    return proc_launch_arg(app_find(app), full) >= 0 ? 0 : -1;
+}
+
 static void open_entry(int entry)
 {
     if (matrixfs_is_directory(entry))
@@ -271,6 +310,15 @@ static void open_entry(int entry)
         current_dir = entry;
         selected = -1;
         scroll = 0;
+    }
+    else if (app_for_file(matrixfs_name(entry)))
+    {
+        char full[256];
+
+        matrixfs_path(entry, full, sizeof(full));
+        if (open_path(full) != 0)
+            status = "Couldn't open that (too many apps open?)";
+        return;
     }
     else
     {

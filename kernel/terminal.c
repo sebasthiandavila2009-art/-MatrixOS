@@ -569,7 +569,7 @@ static void run_command(void)
     if (str_eq_nocase(command, "help"))
     {
         print("Files:    ls [FOLDER]   cd FOLDER | ..   pwd   cat FILE   touch FILE", C_TEXT);
-        print("          mkdir FOLDER   rm NAME   write FILE TEXT", C_TEXT);
+        print("          mkdir FOLDER   rm NAME   write FILE TEXT   open FILE", C_TEXT);
         print("          Paths work too: cd Documents/Work   cat /System/About.txt", C_DIM);
         print("System:   mem   disk   date   uptime   whoami   wallpaper [NAME]", C_TEXT);
         print("Network:  net   ping HOST", C_TEXT);
@@ -590,6 +590,22 @@ static void run_command(void)
     }
     else if (str_eq_nocase(command, "ls")) cmd_ls(name);
     else if (str_eq_nocase(command, "cd")) cmd_cd(name);
+    else if (str_eq_nocase(command, "open"))
+    {
+        int index = lookup(name);
+        char full[256];
+
+        if (index < 0 || matrixfs_is_directory(index))
+            say("open: no file called ", name, C_ERR);
+        else
+        {
+            matrixfs_path(index, full, sizeof(full));
+            if (open_path(full) == 0)
+                say("Opening ", matrixfs_name(index), C_OK);
+            else
+                print("open: no app for that kind of file (try cat)", C_ERR);
+        }
+    }
     else if (str_eq_nocase(command, "pwd"))
     {
         char path[128];

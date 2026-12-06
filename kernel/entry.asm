@@ -1,5 +1,5 @@
 ; MatrixOS Kernel Entry
-; Version 0.6 - Zero BSS before C runs
+; Version 0.7 - Zero BSS, then run on a stack above 1MB
 
 BITS 32
 
@@ -11,7 +11,7 @@ extern __bss_start
 extern __bss_end
 
 _start:
-    mov esp, 0x90000
+    mov esp, 0x7C00             ; a temporary stack below the boot sector
     cld
 
     ; Variables live above 1MB: make sure the A20 line is on ("fast A20").
@@ -30,9 +30,18 @@ _start:
     xor eax, eax
     rep stosd
 
+    ; The real kernel stack lives with the variables above 1MB, so the
+    ; kernel's code can use the memory up to 0x9E000.
+    mov esp, kernel_stack_top
     call kernel_main
 
 .hang:
     cli
     hlt
     jmp .hang
+
+section .bss
+align 16
+kernel_stack:
+    resb 65536
+kernel_stack_top:

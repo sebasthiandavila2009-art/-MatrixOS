@@ -191,6 +191,10 @@ const char *app_name(int index);
 int app_icon(int index);
 void apps_init(void);                       /* finds the apps on disk */
 int proc_launch(int app_index);             /* -> pid, or -1 */
+int proc_launch_arg(int app_index, const char *arg);
+int app_find(const char *name);             /* installed app by name, -1 if none */
+int open_path(const char *path);            /* open a file in its app (files.c): 0 = done */
+const char *app_for_file(const char *name); /* "Web", "Photos", "Notes" or 0 */
 int proc_for_app(int app_index);            /* running pid, or -1 */
 void proc_kill(int pid);
 int proc_alive(int pid);
@@ -326,14 +330,15 @@ extern const struct image logo_huge, logo_card, logo_medium, logo_small, logo_ti
 extern const struct image icon_folder, icon_folder_small, icon_file_small,
                           art_folder, art_calculator, art_calculator_small, logo_tile,
                           art_clock, art_clock_small, art_photos, art_photos_small,
-                          art_music, art_music_small, art_web, art_web_small;
+                          art_music, art_music_small, art_web, art_web_small,
+                          art_notes, art_notes_small;
 extern const struct mask glyph_home, glyph_folder, glyph_terminal, glyph_gear,
                          glyph_power, glyph_search, glyph_left, glyph_right,
                          glyph_close, glyph_check, glyph_gear_big;
 
 /* App icons (kernel/appicons.c): a tile that follows the mode + art. */
 enum { ICON_HUB, ICON_FILES, ICON_TERMINAL, ICON_SETTINGS, ICON_CALCULATOR, ICON_GENERIC,
-       ICON_CLOCK, ICON_PHOTOS, ICON_MUSIC, ICON_WEB };
+       ICON_CLOCK, ICON_PHOTOS, ICON_MUSIC, ICON_WEB, ICON_NOTES };
 
 void draw_app_icon(int kind, int x, int y, int size);
 int icon_for_app(int app_index);           /* installed app -> ICON_* */

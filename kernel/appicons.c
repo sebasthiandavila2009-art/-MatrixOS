@@ -67,6 +67,7 @@ void draw_app_icon(int kind, int x, int y, int size)
     case ICON_PHOTOS: draw_centered(&art_photos, x, y, size); break;
     case ICON_MUSIC:  draw_centered(&art_music, x, y, size); break;
     case ICON_WEB:    draw_centered(&art_web, x, y, size); break;
+    case ICON_NOTES:  draw_centered(&art_notes, x, y, size); break;
 
     case ICON_SETTINGS:
         gfx_mask(x + (size - glyph_gear_big.w) / 2, y + (size - glyph_gear_big.h) / 2,
@@ -100,6 +101,7 @@ int icon_for_app(int app_index)
     case APP_ICON_PHOTOS:     return ICON_PHOTOS;
     case APP_ICON_MUSIC:      return ICON_MUSIC;
     case APP_ICON_WEB:        return ICON_WEB;
+    case APP_ICON_NOTES:      return ICON_NOTES;
     default:                  return ICON_GENERIC;
     }
 }
@@ -112,6 +114,7 @@ const struct image *app_small_art(int id)
     case APP_ICON_PHOTOS: return &art_photos_small;
     case APP_ICON_MUSIC:  return &art_music_small;
     case APP_ICON_WEB:    return &art_web_small;
+    case APP_ICON_NOTES:  return &art_notes_small;
     default:              return &art_calculator_small;
     }
 }

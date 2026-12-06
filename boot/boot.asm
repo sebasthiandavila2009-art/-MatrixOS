@@ -19,9 +19,10 @@ LOAD_SEGMENT    equ 0x1000              ; 0x1000:0000 = physical 0x10000
     %error "LOAD_SECTORS not defined - build with the Makefile"
 %endif
 
-; Stage 2 + kernel must fit between 0x10000 and the stack at 0x90000.
-%if LOAD_SECTORS > 1000
-    %error "Kernel too large for the bootloader (max 1000 sectors)"
+; Stage 2 + kernel must fit between 0x10000 and 0x9E800 (just below the
+; BIOS's extended data area at 0x9FC00).
+%if LOAD_SECTORS > 1140
+    %error "Kernel too large for the bootloader (max 1140 sectors)"
 %endif
 
 ; ----------------------------------------

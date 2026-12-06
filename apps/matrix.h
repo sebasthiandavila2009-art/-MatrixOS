@@ -116,6 +116,13 @@ static inline void net_info(struct app_net_info *info) { syscall5(SYS_NET_INFO, 
 static inline void clipboard_set(const char *text, int length) { syscall5(SYS_CLIPBOARD_SET, (u32)text, length, 0, 0, 0); }
 static inline int clipboard_get(char *buf, int size) { return syscall5(SYS_CLIPBOARD_GET, (u32)buf, size, 0, 0, 0); }
 
+/* What the app was opened with (a file path), "" if nothing. */
+static inline int get_arg(char *buf, int size) { return syscall5(SYS_GET_ARG, (u32)buf, size, 0, 0, 0); }
+static inline int file_delete(const char *path) { return syscall5(SYS_FILE_DELETE, (u32)path, 0, 0, 0, 0); }
+static inline int folder_create(const char *path) { return syscall5(SYS_FOLDER_CREATE, (u32)path, 0, 0, 0, 0); }
+/* Open a file in the app made for it (like double-clicking it in Files). */
+static inline int open_file(const char *path) { return syscall5(SYS_OPEN, (u32)path, 0, 0, 0, 0); }
+
 /* ---------- helpers (matrix.c) ---------- */
 
 void text_centered(int cx, int y, const char *s, u32 rgb, int font);
@@ -135,5 +142,29 @@ void str_append(char *dst, const char *src, int max);
 
 /* 128-bit helpers, so apps can do exact maths without libraries. */
 u64 mul_div_u64(u64 a, u64 b, u64 d, int *overflow);   /* a * b / d, rounded */
+
+/* ---------- multi-line text editing (lib/textedit.c) ---------- */
+
+struct textedit
+{
+    char *text;
+    int length, max;
+    int cursor, anchor;         /* the selection is between these */
+    int scroll;                 /* first line shown */
+    int readonly, changed, selecting;
+    int *line_start, lines, laid_w;
+    int x, y, w, h;             /* where it was last drawn */
+    int want_x;
+};
+
+/* text needs max + 1 bytes, line_start max + 2 ints. */
+void te_init(struct textedit *e, char *text, int max, int *line_start);
+void te_set(struct textedit *e, const char *text, int length);
+void te_draw(struct textedit *e, int x, int y, int w, int h, int focused, const struct app_theme *t);
+int te_key(struct textedit *e, int key);         /* 1 if the text changed */
+void te_press(struct textedit *e, int mx, int my);
+void te_drag(struct textedit *e, int mx, int my);
+void te_release(struct textedit *e);
+void te_wheel(struct textedit *e, int wheel);
 
 #endif
