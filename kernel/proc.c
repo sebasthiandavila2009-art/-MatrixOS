@@ -1071,6 +1071,24 @@ void syscall_dispatch(struct interrupt_frame *f)
         break;
     }
 
+    case SYS_RUN_APP:
+    {
+        result = -1;
+        if (!user_string(a, text, sizeof(text)))
+            break;
+        if (str_eq_nocase(text, "Files")) { window_open(APP_FILES); result = 0; break; }
+        if (str_eq_nocase(text, "Terminal")) { window_open(APP_TERMINAL); result = 0; break; }
+        if (str_eq_nocase(text, "Settings")) { window_open(APP_SETTINGS); result = 0; break; }
+        for (int i = 0; i < app_count(); i++)
+            if (str_eq_nocase(app_name(i), text))
+            {
+                launch_item(100 + i);
+                result = 0;
+                break;
+            }
+        break;
+    }
+
     case SYS_AUDIO_STATUS:
         result = sound_stream_left(current + 1);
         break;

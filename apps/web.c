@@ -21,13 +21,19 @@
  */
 #include "matrix.h"
 
-APP_WITH_MEMORY("Web", APP_ICON_WEB, 24);
+APP_WITH_MEMORY("Web", APP_ICON_WEB, 32);
 
 static int WIDTH = 900, HEIGHT = 600;    /* the window: it can be resized */
-#define TAB_H     36
+#define TAB_H     44
 #define TOOL_H    58
 #define BAR_H     (TAB_H + TOOL_H)
 #define TOOL_CY   (TAB_H + TOOL_H / 2)
+#define SIDE_FULL 220                   /* the sidebar (Home, Bookmarks... and the tabs) */
+#define TABS_X    112                   /* tabs start after "M Web" */
+
+/* The Chrome bridge (bridge/matrix_bridge.py on the PC, reached at 10.0.2.2). */
+#define BRIDGE    "http://10.0.2.2:8765"
+#define FRAME_MAX (900 * 1024)
 #define MARGIN    40
 #define MAX_PAGE  (512 * 1024)
 #define MAX_BOXES 16000
@@ -40,7 +46,7 @@ static int WIDTH = 900, HEIGHT = 600;    /* the window: it can be resized */
 #define BOOKMARKS "/System/Web/bookmarks.txt"
 #define HISTORY   "/System/Web/history.txt"
 
-enum { BOX_TEXT, BOX_RULE, BOX_BULLET, BOX_BACK, BOX_INPUT, BOX_BUTTON, BOX_CHECK, BOX_SELECT, BOX_IMAGE };
+enum { BOX_TEXT, BOX_RULE, BOX_BULLET, BOX_BACK, BOX_INPUT, BOX_BUTTON, BOX_CHECK, BOX_SELECT, BOX_IMAGE, BOX_VIDEO };
 
 struct box
 {
@@ -153,10 +159,34 @@ struct tab
     int scroll;
     char *html;                 /* its page, kept so switching back is instant */
     int html_ok;
+    int uid;                    /* its number at the bridge */
+    int bridge;                 /* shown by real Chrome (the bridge), not this engine */
 };
 static struct tab tabs[MAX_TABS];
 static int tab_count = 1, tab_current = 0;
 static int bookmarked = 0;          /* is the page shown in the bookmarks? */
+static int play_after_download = 0; /* a video was clicked: open it once it's saved */
+
+static int sidebar_open = 1;
+static int bridge_ok = -1;          /* -1 still asking, 0 no bridge, 1 the bridge is there */
+static int bridge_hello = -1;       /* the fetch asking */
+static u32 bridge_asked;
+static int cur_uid = 1, next_uid = 2;
+static int cur_bridge = 0;          /* this tab is shown by the bridge */
+static char cmds[1400];             /* clicks, keys... waiting to go to the bridge */
+static int cmd_len = 0;
+static int frame_fetch = -1;
+static u32 frame_sent;
+static char *frame_buf;
+static struct pic frame_pic;        /* the latest picture of the page */
+static int frame_ok = 0;
+static int bridge_loading = 0;
+static int move_x = -1, move_y = -1, move_pending = 0;
+static int wheel_pending = 0;
+static int close_uids[MAX_TABS], close_count = 0;
+static char last_recorded[URL_MAX];
+
+static int side_w(void) { return sidebar_open && WIDTH >= 820 ? SIDE_FULL : 0; }
 
 static int editing = 0;
 static char address[URL_MAX];
@@ -233,7 +263,7 @@ struct style
 
 static int cursor_x, cursor_y, line_h, line_start;
 static int right_edge;
-static int block_left = MARGIN;     /* left side of the current block (a table cell, a quote) */
+static int block_left = 22;         /* left side of the current block (a table cell, a quote) */
 static int cur_align;               /* how the current line lines up */
 static int list_depth, list_number[8], list_ordered[8];
 static int pending_space;
@@ -2078,7 +2108,7 @@ static void layout(void)
     s.bg = page_bg;
     frame_count = 0;
     table_depth = 0;
-    block_left = MARGIN;
+    block_left = side_w() + MARGIN;
     cur_align = 0;
 
     box_count = 0;
@@ -2088,7 +2118,7 @@ static void layout(void)
     title[0] = 0;
     right_edge = WIDTH - MARGIN;
     cursor_y = BAR_H + 24;
-    cursor_x = line_start = MARGIN;
+    cursor_x = line_start = left_edge();
     line_h = font_height(FONT_UI) + 4;
     pending_space = 0;
     back_box = -1;
@@ -2313,6 +2343,61 @@ static void layout(void)
                 end[2 + k] = 0;
                 while (*p && !starts_with(p, end))
                     p++;
+            }
+        }
+        else if (IS("video") && !closing)
+        {
+            /* A video: a box to click, which downloads it and plays it in Videos. */
+            char src[IMG_URL], best[IMG_URL] = "";
+            if (attribute(tag, n, "src", src, sizeof(src)) && src[0])
+                str_copy(best, src, sizeof(best));
+
+            /* <source> tags inside: an MPEG-1 one if there is one (that's what plays). */
+            const char *end = p;
+            while (*end && !starts_with(end, "</video"))
+                end++;
+            for (const char *q = p; q < end; q++)
+                if (starts_with(q, "<source"))
+                {
+                    const char *st = q + 1;
+                    int sn = 0;
+                    while (st + sn < end && st[sn] != '>')
+                        sn++;
+                    if (attribute(st, sn, "src", src, sizeof(src)) && src[0] &&
+                        (!best[0] || contains(src, ".mpg") || contains(src, ".mpeg")))
+                        str_copy(best, src, sizeof(best));
+                }
+            p = *end ? end : p;
+
+            if (best[0] && link_count < MAX_LINKS && !s.hidden)
+            {
+                char full[IMG_URL + 16];
+                str_copy(full, "matrix:play:", sizeof(full));
+                resolve_link(best, path, full + 12, (int)sizeof(full) - 12);
+                links[link_count] = pool_add(full, str_len(full));
+
+                int vw = right_edge - left_edge();
+                if (vw > 560) vw = 560;
+                int vh = vw * 9 / 16;
+                new_line();
+                struct box *b = add_box(BOX_VIDEO, left_edge(), cursor_y + 4, vw, vh, 0);
+                if (b)
+                {
+                    b->link = (short)link_count;
+                    /* Its name, shown on it. */
+                    const char *nm = best;
+                    for (const char *q = best; *q && *q != '?'; q++)
+                        if (*q == '/')
+                            nm = q + 1;
+                    char label[64];
+                    int k = 0;
+                    while (nm[k] && nm[k] != '?' && k < 63) { label[k] = nm[k]; k++; }
+                    label[k] = 0;
+                    b->text = pool_add(label, k);
+                }
+                link_count++;
+                cursor_y += vh + 12;
+                cursor_x = line_start = left_edge();
             }
         }
         else if (IS("img"))
@@ -2658,12 +2743,29 @@ static void error_page(const char *heading, const char *message, const char *url
 static int internal_page(const char *where);
 static int is_bookmarked(const char *url);
 static void record_history(const char *url, const char *name);
+static void bridge_go(const char *where);
+static void bridge_send(void);
+static int sent_w = 0, sent_h = 0;
 
 static void load_post(const char *where, int keep, const char *post)
 {
     char target[URL_MAX];
 
     str_copy(target, where, sizeof(target));
+
+    /* With the bridge, websites (and the start page) are shown by Chrome. */
+    if (bridge_ok == 1 && !post && (str_eq(target, HOME) || is_web(target)))
+    {
+        loading = 0;
+        img_loading = -1;
+        bridge_go(str_eq(target, HOME) ? "home" : target);
+        return;
+    }
+    if (cur_bridge)
+    {
+        cur_bridge = 0;                     /* a page of ours, in this tab */
+        tabs[tab_current].bridge = 0;
+    }
 
     /* Pages made here: bookmarks, history, downloads. */
     if (starts_with(target, "matrix:"))
@@ -2689,7 +2791,7 @@ static void load_post(const char *where, int keep, const char *post)
         loading = 1;
         loading_remember = keep;
         str_copy(loading_url, target, sizeof(loading_url));
-        set_timer(15);
+        set_timer(5);
         return;
     }
 
@@ -2797,7 +2899,7 @@ static void finish_load(void)
         return;
 
     loading = 0;
-    set_timer(0);
+    set_timer(bridge_ok == 1 ? 5 : 0);
     mem_release(page_memory);       /* the last page's pictures */
     download = 0;
     page_secure = net_security(loading_id, page_security, sizeof(page_security));
@@ -2841,6 +2943,7 @@ static void finish_load(void)
 
     if (fetch_info.state == FETCH_FAILED)
     {
+        play_after_download = 0;
         error_page("Couldn't open this page", fetch_info.error,
                    fetch_info.location[0] ? fetch_info.location : fetch_info.url);
     }
@@ -3017,9 +3120,18 @@ static void file_page(const char *url, int keep)
         int ok = save_download();
         system_sound(ok ? "notification" : "error");
         build_file_page(ok ? 1 : -1);
+
+        if (ok && play_after_download)
+        {
+            char where[96];
+            str_copy(where, "/Downloads/", sizeof(where));
+            str_append(where, download_name, sizeof(where));
+            open_file(where);
+        }
     }
     else
         build_file_page(is_web(url) ? 0 : 2);
+    play_after_download = 0;
 
     shown(url, keep);
 
@@ -3521,7 +3633,9 @@ static void save_tab(void)
     t->history_len = history_len;
     t->history_pos = history_pos;
     t->scroll = scroll;
-    t->html_ok = !loading && t->html;
+    t->uid = cur_uid;
+    t->bridge = cur_bridge;
+    t->html_ok = !cur_bridge && !loading && t->html;
     if (t->html_ok)
         str_copy(t->html, page, MAX_PAGE + 1);
 }
@@ -3540,6 +3654,20 @@ static void show_tab(int i)
         str_copy(history[k], t->history[k], URL_MAX);
     history_len = t->history_len;
     history_pos = t->history_pos;
+
+    cur_uid = t->uid;
+    cur_bridge = t->bridge;
+    if (cur_bridge)
+    {
+        /* Chrome still has the page: ask for a new picture of it. */
+        str_copy(path, t->path, sizeof(path));
+        str_copy(title, t->title, sizeof(title));
+        frame_ok = 0;
+        sent_w = 0;                         /* that tab may not know the size */
+        bookmarked = path[0] ? is_bookmarked(path) : 0;
+        bridge_send();
+        return;
+    }
 
     if (t->html_ok)
     {
@@ -3573,6 +3701,12 @@ static void new_tab(const char *where)
     t->history_pos = -1;
     t->scroll = 0;
     t->html_ok = 0;
+    t->uid = next_uid++;
+    t->bridge = 0;
+    cur_uid = t->uid;
+    cur_bridge = 0;
+    frame_ok = 0;
+    sent_w = 0;
     tab_current = tab_count++;
     history_len = 0;
     history_pos = -1;
@@ -3596,6 +3730,14 @@ static void close_tab(int i)
     else
         save_tab();
 
+    if (tabs[i].bridge || (i == tab_current && cur_bridge))
+    {
+        if (close_count < MAX_TABS)
+            close_uids[close_count++] = i == tab_current ? cur_uid : tabs[i].uid;
+    }
+    if (i == tab_current)
+        cur_bridge = 0;
+
     /* The html buffers move with their tabs (they're kept in place, swapped round). */
     char *keep = tabs[i].html;
     for (int k = i; k < tab_count - 1; k++)
@@ -3611,8 +3753,8 @@ static void close_tab(int i)
 
 static int tab_width(void)
 {
-    int w = (WIDTH - 60) / (tab_count ? tab_count : 1);
-    return w > 220 ? 220 : w;
+    int w = (WIDTH - TABS_X - 60) / (tab_count ? tab_count : 1);
+    return w > 240 ? 240 : w;
 }
 
 /* ---------- drawing ---------- */
@@ -3648,16 +3790,15 @@ static void star(int cx, int cy, int r, u32 ink, int filled)
         line(x[i], y[i], x[(i + 1) % 10], y[(i + 1) % 10], 2, ink, 255);
 }
 
-static void toolbar_button(int x, int kind, int enabled)
+static void outline_rect(int x, int y, int w, int h, int r, u32 ink, u32 bg)
 {
-    int cy = TOOL_CY;
-    u32 ink = enabled ? theme.text : theme.text_faint;
-    u32 bar_bg = theme.light ? 0xF3F5F9 : mix(theme.window, 0x000000, 50);
+    round_rect(x, y, w, h, r, ink, 255);
+    round_rect(x + 2, y + 2, w - 4, h - 4, r > 2 ? r - 2 : 0, bg, 255);
+}
 
-    if (enabled && hover(x, cy - 17, 34, 34))
-        circle(x + 17, cy, 17, theme.hover, 60);
-
-    int cx = x + 17;
+static void icon(int kind, int cx, int cy, u32 ink, u32 bar_bg)
+{
+    int x = cx - 17;
 
     switch (kind)
     {
@@ -3691,6 +3832,19 @@ static void toolbar_button(int x, int kind, int enabled)
         line(cx, cy, cx, cy - 5, 2, ink, 255);
         line(cx, cy, cx + 4, cy + 2, 2, ink, 255);
         break;
+    case 7:
+        /* The sidebar: a panel with a line. */
+        outline_rect(cx - 10, cy - 8, 20, 16, 3, ink, bar_bg);
+        fill(cx - 4, cy - 8, 2, 16, ink, 255);
+        break;
+    case 8:
+        /* Bookmarks: a ribbon. */
+        outline_rect(cx - 7, cy - 9, 14, 18, 2, ink, bar_bg);
+        line(cx - 6, cy + 8, cx, cy + 3, 2, bar_bg, 255);
+        line(cx + 6, cy + 8, cx, cy + 3, 2, bar_bg, 255);
+        line(cx - 6, cy + 9, cx, cy + 3, 2, ink, 255);
+        line(cx + 6, cy + 9, cx, cy + 3, 2, ink, 255);
+        break;
     case 6:
         /* Downloads: an arrow into a tray. */
         line(cx, cy - 9, cx, cy + 3, 2, ink, 255);
@@ -3699,6 +3853,19 @@ static void toolbar_button(int x, int kind, int enabled)
         fill(cx - 8, cy + 7, 16, 2, ink, 255);
         break;
     }
+}
+
+static u32 chrome_bg(void) { return theme.light ? 0xEEF2F8 : 0x0A1430; }
+static u32 strip_bg(void) { return theme.light ? 0xDDE4EE : 0x060D22; }
+
+static void toolbar_button(int x, int kind, int enabled)
+{
+    int cy = TOOL_CY;
+    u32 ink = enabled ? theme.text : theme.text_faint;
+
+    if (enabled && hover(x, cy - 17, 34, 34))
+        circle(x + 17, cy, 17, theme.hover, 60);
+    icon(kind, x + 17, cy, ink, chrome_bg());
 }
 
 /* The end of `s` that fits in w pixels. */
@@ -3850,8 +4017,25 @@ static void draw_field(struct box *b, int y)
     }
 }
 
+static void draw_chrome(void);
+
 static void draw(void)
 {
+    if (cur_bridge)
+    {
+        /* Real Chrome: the latest picture of the page. */
+        int sw = side_w();
+        fill(sw, BAR_H, WIDTH - sw, HEIGHT - BAR_H, 0x0B1020, 255);
+        if (frame_ok && frame_pic.pixels)
+            picture(frame_pic.pixels, frame_pic.w, frame_pic.h, sw, BAR_H, frame_pic.w, frame_pic.h);
+        else
+            text_centered(sw + (WIDTH - sw) / 2, BAR_H + (HEIGHT - BAR_H) / 2 - 10,
+                          bridge_ok == 1 ? "Opening..." : "Connecting to Chrome...", 0x8A98B8, FONT_UI);
+        draw_chrome();
+        present();
+        return;
+    }
+
     fill(0, 0, WIDTH, HEIGHT, page_bg, 255);
 
     /* Page. */
@@ -3891,6 +4075,22 @@ static void draw(void)
         case BOX_INPUT: case BOX_BUTTON: case BOX_CHECK: case BOX_SELECT:
             draw_field(b, y);
             break;
+        case BOX_VIDEO:
+        {
+            int hov = b->link >= 0 && b->link == hovered_link;
+            round_rect(b->x, y, b->w, b->h, 10, 0x0A0E18, 255);
+            int cx = b->x + b->w / 2, cy = y + b->h / 2;
+            circle(cx, cy, 32, theme.accent, hov ? 255 : 210);
+            for (int c = 0; c < 22; c++)
+            {
+                int half = 13 * (22 - c) / 22;
+                fill(cx - 8 + c, cy - half, 1, half * 2 + 1, 0xFFFFFF, 255);
+            }
+            if (b->text >= 0)
+                text(b->x + 14, y + b->h - 28, pool + b->text, 0xC9D2E3, FONT_SMALL);
+            text_right(b->x + b->w - 14, y + b->h - 28, "Play in Videos", 0x8A98B8, FONT_SMALL);
+            break;
+        }
         case BOX_IMAGE:
         {
             struct webimg *im = b->text >= 0 && b->text < image_count_on_page ? &images[b->text] : 0;
@@ -3929,161 +4129,469 @@ static void draw(void)
         round_rect(WIDTH - 9, at + 2, 5, bar - 4, 2, theme.text_faint, 140);
     }
 
-    /* Tabs and toolbar (drawn last so the page scrolls under them). */
-    u32 bar_bg = theme.light ? 0xF3F5F9 : mix(theme.window, 0x000000, 50);
-    u32 strip_bg = theme.light ? 0xE4E8EF : mix(theme.window, 0x000000, 110);
+    draw_chrome();
+    present();
+}
 
-    fill(0, 0, WIDTH, TAB_H, strip_bg, 255);
-    fill(0, TAB_H, WIDTH, TOOL_H, bar_bg, 255);
-    fill(0, BAR_H - 1, WIDTH, 1, theme.divider, 255);
+
+
+
+/* ---------- the Chrome bridge ---------- */
+
+static int frame_is_close = 0;
+static int bridge_failures = 0;
+
+static void bridge_cmd(const char *line)
+{
+    int n = str_len(line);
+    if (cmd_len + n + 2 >= (int)sizeof(cmds))
+        return;
+    for (int i = 0; i < n; i++)
+        cmds[cmd_len++] = line[i];
+    cmds[cmd_len++] = '\n';
+    cmds[cmd_len] = 0;
+}
+
+static void bridge_cmd2(const char *word, int a, int b)
+{
+    char line[48], num[12];
+    str_copy(line, word, sizeof(line));
+    str_append(line, " ", sizeof(line));
+    str_number(num, a);
+    str_append(line, num, sizeof(line));
+    if (b != -99999)
+    {
+        str_append(line, " ", sizeof(line));
+        str_number(num, b);
+        str_append(line, num, sizeof(line));
+    }
+    bridge_cmd(line);
+}
+
+/* Typed text goes as "text" with %XX for anything unusual. */
+static void bridge_text(int c)
+{
+    static const char hex[] = "0123456789ABCDEF";
+    char line[12] = "text ";
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))
+    {
+        line[5] = (char)c;
+        line[6] = 0;
+    }
+    else
+    {
+        line[5] = '%';
+        line[6] = hex[(c >> 4) & 15];
+        line[7] = hex[c & 15];
+        line[8] = 0;
+    }
+    bridge_cmd(line);
+}
+
+static void url_for(char *out, int uid)
+{
+    char num[12];
+    str_copy(out, BRIDGE "/frame?tab=", 64);
+    str_number(num, uid);
+    str_append(out, num, 64);
+}
+
+/* Ask the bridge for the next picture (taking whatever input is waiting). */
+static void bridge_send(void)
+{
+    if (bridge_ok != 1 || frame_fetch >= 0 || loading || img_loading >= 0 || sheet_fetch_id >= 0)
+        return;
+
+    char url[64];
+
+    if (close_count)
+    {
+        url_for(url, close_uids[--close_count]);
+        frame_is_close = 1;
+        frame_fetch = net_post(url, "close\n");
+        return;
+    }
+
+    if (!cur_bridge)
+        return;
+
+    int vw = WIDTH - side_w(), vh = HEIGHT - BAR_H;
+    if (vw != sent_w || vh != sent_h)
+    {
+        /* The size goes first. */
+        char keep[sizeof(cmds)];
+        str_copy(keep, cmds, sizeof(keep));
+        cmd_len = 0;
+        cmds[0] = 0;
+        bridge_cmd2("size", vw, vh);
+        str_append(cmds, keep, sizeof(cmds));
+        cmd_len = str_len(cmds);
+        sent_w = vw;
+        sent_h = vh;
+    }
+    if (move_pending)
+    {
+        bridge_cmd2("move", move_x, move_y);
+        move_pending = 0;
+    }
+    if (wheel_pending)
+    {
+        bridge_cmd2("wheel", wheel_pending, -99999);
+        wheel_pending = 0;
+    }
+
+    url_for(url, cur_uid);
+    frame_is_close = 0;
+    frame_fetch = net_post(url, cmds);
+    cmd_len = 0;
+    cmds[0] = 0;
+    frame_sent = ticks();
+}
+
+/* A tab moves over to the bridge (a web address was opened in it). */
+static void bridge_go(const char *where)
+{
+    cur_bridge = 1;
+    tabs[tab_current].bridge = 1;
+    char line[URL_MAX + 8];
+    str_copy(line, "nav ", sizeof(line));
+    str_append(line, where, sizeof(line));
+    bridge_cmd(line);
+    str_copy(path, str_eq(where, "home") ? "" : where, sizeof(path));
+    title[0] = 0;
+    bridge_loading = 1;
+    editing = 0;
+    bridge_send();
+}
+
+static void bridge_lost(void)
+{
+    /* The bridge went away: this engine takes over. */
+    bridge_ok = 0;
+    frame_ok = 0;
+    for (int i = 0; i < tab_count; i++)
+        tabs[i].bridge = 0;
+    cur_bridge = 0;
+    load(path[0] ? path : HOME, 1);
+}
+
+static void frame_arrived(void)
+{
+    struct app_fetch_info info;
+    net_result(frame_fetch, &info, 0, 0);
+    if (info.state == FETCH_LOADING)
+        return;
+
+    int id = frame_fetch, closing = frame_is_close;
+    frame_fetch = -1;
+
+    if (info.state != FETCH_DONE || info.status != 200)
+    {
+        if (++bridge_failures >= 3)
+            bridge_lost();
+        return;
+    }
+    bridge_failures = 0;
+
+    int n = net_result(id, &info, frame_buf, FRAME_MAX);
+    if (closing || n < 6 || !starts_with(frame_buf, "MXF1"))
+        return;
+
+    /* Five lines: MXF1, address, title, loading, something to do. */
+    char *line[5];
+    char *p = frame_buf;
+    for (int k = 0; k < 5; k++)
+    {
+        line[k] = p;
+        while (p < frame_buf + n && *p != '\n')
+            p++;
+        if (p >= frame_buf + n)
+            return;
+        *p++ = 0;
+    }
+
+    if (!cur_bridge)
+        return;                             /* the tab moved to a page of ours meanwhile */
+
+    char old_path[URL_MAX];
+    str_copy(old_path, path, sizeof(old_path));
+    str_copy(path, line[1], sizeof(path));
+    str_copy(title, line[2], sizeof(title));
+    bridge_loading = line[3][0] == '1';
+
+    if (!str_eq(old_path, path))
+        bookmarked = path[0] ? is_bookmarked(path) : 0;
+    if (!bridge_loading && path[0] && !str_eq(path, last_recorded))
+    {
+        str_copy(last_recorded, path, sizeof(last_recorded));
+        record_history(path, title);
+    }
+
+    if (starts_with(line[4], "open "))
+        run_app(line[4] + 5);
+
+    /* The picture. */
+    int jpeg_len = (int)(frame_buf + n - p);
+    if (jpeg_len > 0)
+    {
+        mem_release(page_memory);
+        frame_ok = pic_decode(p, (u32)jpeg_len, &frame_pic, 2000, 1400) > 0;
+    }
+}
+
+/* ---------- the browser around the page (tabs, toolbar, sidebar) ---------- */
+
+/* The MatrixOS "M", s pixels wide. */
+static void draw_m(int x, int y, int s, u32 color)
+{
+    int h = s * 6 / 10, w = s / 6 + 1;
+    line(x + w / 2, y + h, x + w / 2, y, w, color, 255);
+    line(x + w / 2, y, x + s / 2, y + h * 6 / 10, w, color, 255);
+    line(x + s / 2, y + h * 6 / 10, x + s - w / 2, y, w, color, 255);
+    line(x + s - w / 2, y, x + s - w / 2, y + h, w, color, 255);
+}
+
+static const char *tab_title(int i)
+{
+    if (i == tab_current)
+        return (loading || (cur_bridge && bridge_loading && !title[0])) ? "Loading..." :
+               title[0] ? title : (path[0] ? path : "New Tab");
+    return tabs[i].title[0] ? tabs[i].title : tabs[i].path[0] ? tabs[i].path : "New Tab";
+}
+
+static void fit(char *out, const char *s, int max_w, int font)
+{
+    str_copy(out, s, 96);
+    while (str_len(out) > 3 && text_width(out, font) > max_w)
+    {
+        int n = str_len(out);
+        out[n - 4] = '.'; out[n - 3] = '.'; out[n - 2] = '.'; out[n - 1] = 0;
+    }
+}
+
+/* Which sidebar item the page shown is (1 Home .. 4 Downloads, 0 none). */
+static int side_item(void)
+{
+    if (str_eq(path, HOME) || (cur_bridge && !path[0])) return 1;
+    if (str_eq(path, "matrix:bookmarks")) return 2;
+    if (str_eq(path, "matrix:history")) return 3;
+    if (str_eq(path, "matrix:downloads")) return 4;
+    return 0;
+}
+
+static void draw_sidebar(void)
+{
+    int sw = side_w();
+    if (!sw)
+        return;
+
+    u32 bg = theme.light ? 0xE8EDF5 : 0x081128;
+    fill(0, BAR_H, sw, HEIGHT - BAR_H, bg, 255);
+    fill(sw - 1, BAR_H, 1, HEIGHT - BAR_H, theme.divider, 255);
+
+    static const char *const names[4] = { "Home", "Bookmarks", "History", "Downloads" };
+    static const int kinds[4] = { 2, 8, 5, 6 };
+    int on = side_item();
+
+    for (int i = 0; i < 4; i++)
+    {
+        int y = BAR_H + 14 + i * 46;
+        if (on == i + 1)
+        {
+            round_rect(10, y, sw - 20, 40, 12, theme.accent, 255);
+            round_rect(10, y, sw - 20, 20, 12, 0xFFFFFF, 25);
+        }
+        else if (hover(10, y, sw - 20, 40))
+            round_rect(10, y, sw - 20, 40, 12, theme.hover, 45);
+        u32 ink = on == i + 1 ? 0xFFFFFF : theme.text;
+        icon(kinds[i], 36, y + 20, ink, on == i + 1 ? theme.accent : bg);
+        text(62, y + 20 - font_height(FONT_UI) / 2, names[i], ink, FONT_UI);
+    }
+
+    int ty = BAR_H + 14 + 4 * 46 + 14;
+    fill(16, ty, sw - 32, 1, theme.divider, 255);
+    ty += 14;
+    text(22, ty, "Tabs", theme.text_dim, FONT_UI);
+    if (hover(sw - 40, ty - 4, 26, 26))
+        circle(sw - 27, ty + 9, 13, theme.hover, 60);
+    fill(sw - 33, ty + 8, 12, 2, theme.text_dim, 255);
+    fill(sw - 28, ty + 3, 2, 12, theme.text_dim, 255);
+    ty += 30;
+
+    for (int i = 0; i < tab_count && ty + 34 < HEIGHT; i++, ty += 38)
+    {
+        if (i == tab_current)
+            round_rect(10, ty, sw - 20, 34, 10, theme.accent, theme.light ? 40 : 55);
+        else if (hover(10, ty, sw - 20, 34))
+            round_rect(10, ty, sw - 20, 34, 10, theme.hover, 40);
+        draw_m(22, ty + 12, 18, i == tab_current ? theme.text : theme.text_dim);
+        char label[96];
+        fit(label, tab_title(i), sw - 96, FONT_SMALL);
+        text(50, ty + 17 - font_height(FONT_SMALL) / 2, label, theme.text, FONT_SMALL);
+        int xx = sw - 30, xy = ty + 17;
+        line(xx - 4, xy - 4, xx + 4, xy + 4, 2, theme.text_dim, 255);
+        line(xx + 4, xy - 4, xx - 4, xy + 4, 2, theme.text_dim, 255);
+    }
+}
+
+static void draw_chrome(void)
+{
+    u32 bar = chrome_bg(), strip = strip_bg();
+
+    draw_sidebar();
+
+    /* Tab strip, with "M Web" at the start. */
+    fill(0, 0, WIDTH, TAB_H, strip, 255);
+    draw_m(16, 15, 26, theme.text);
+    text(50, (TAB_H - font_height(FONT_TITLE)) / 2, "Web", theme.text, FONT_TITLE);
+    fill(TABS_X - 12, 12, 1, TAB_H - 24, theme.divider, 255);
 
     int tw = tab_width();
     for (int i = 0; i < tab_count; i++)
     {
-        int tx = 8 + i * tw, on = i == tab_current;
-        int th = TAB_H - 6;
+        int tx = TABS_X + i * tw, on = i == tab_current;
 
         if (on)
         {
-            round_rect(tx, 6, tw - 4, th + 10, 10, bar_bg, 255);
+            round_rect(tx, 6, tw - 6, TAB_H, 12, bar, 255);
+            round_rect(tx, 6, tw - 6, 2, 1, theme.accent, 200);
         }
-        else if (hover(tx, 6, tw - 4, th))
-            round_rect(tx, 6, tw - 4, th - 2, 10, theme.hover, 40);
+        else if (hover(tx, 6, tw - 6, TAB_H - 10))
+            round_rect(tx, 6, tw - 6, TAB_H - 10, 12, theme.hover, 40);
 
-        /* Its title (the page shown uses the live one). */
-        char label[64];
-        const char *name = on ? (loading ? "Loading..." : title[0] ? title : path) :
-                           (tabs[i].title[0] ? tabs[i].title : tabs[i].path);
-        str_copy(label, name, sizeof(label));
-        while (str_len(label) > 3 && text_width(label, FONT_SMALL) > tw - 44)
-        {
-            int n = str_len(label);
-            label[n - 4] = '.'; label[n - 3] = '.'; label[n - 2] = '.'; label[n - 1] = 0;
-        }
-        text(tx + 12, 6 + (th - font_height(FONT_SMALL)) / 2, label, on ? theme.text : theme.text_dim, FONT_SMALL);
+        draw_m(tx + 12, 20, 18, on ? theme.accent : theme.text_dim);
+        char label[96];
+        fit(label, tab_title(i), tw - 70, FONT_UI);
+        text(tx + 38, 6 + (TAB_H - 10 - font_height(FONT_UI)) / 2 + 2, label, on ? theme.text : theme.text_dim, FONT_UI);
 
-        /* Close (x). */
-        int xx = tx + tw - 20, xy = 6 + th / 2;
-        if (on || hover(tx, 6, tw - 4, th))
-        {
-            if (hover(xx - 8, xy - 8, 16, 16))
-                circle(xx, xy, 8, theme.hover, 90);
-            line(xx - 3, xy - 3, xx + 3, xy + 3, 2, theme.text_dim, 255);
-            line(xx + 3, xy - 3, xx - 3, xy + 3, 2, theme.text_dim, 255);
-        }
+        int xx = tx + tw - 24, xy = 6 + (TAB_H - 10) / 2 + 2;
+        if (hover(xx - 9, xy - 9, 18, 18))
+            circle(xx, xy, 9, theme.hover, 90);
+        line(xx - 4, xy - 4, xx + 4, xy + 4, 2, theme.text_dim, 255);
+        line(xx + 4, xy - 4, xx - 4, xy + 4, 2, theme.text_dim, 255);
     }
 
-    /* New tab (+). */
-    int px2 = 8 + tab_count * tw + 6, py2 = 6 + (TAB_H - 6) / 2;
     if (tab_count < MAX_TABS)
     {
-        if (hover(px2 - 2, py2 - 12, 24, 24))
-            circle(px2 + 10, py2, 12, theme.hover, 60);
-        fill(px2 + 4, py2 - 1, 13, 2, theme.text_dim, 255);
-        fill(px2 + 10, py2 - 7, 2, 13, theme.text_dim, 255);
+        int px = TABS_X + tab_count * tw + 8, py = 6 + (TAB_H - 10) / 2 + 2;
+        if (hover(px, py - 13, 26, 26))
+            circle(px + 13, py, 13, theme.hover, 60);
+        fill(px + 6, py - 1, 14, 2, theme.text_dim, 255);
+        fill(px + 12, py - 7, 2, 14, theme.text_dim, 255);
     }
 
-    toolbar_button(10, 0, history_pos > 0);
-    toolbar_button(44, 1, history_pos < history_len - 1);
-    toolbar_button(78, 3, 1);
-    toolbar_button(112, 2, 1);
+    /* Toolbar. */
+    fill(0, TAB_H, WIDTH, TOOL_H, bar, 255);
+    fill(0, BAR_H - 1, WIDTH, 1, theme.divider, 255);
 
-    int ax = 156, aw = WIDTH - ax - 20 - 3 * 38, ay = TAB_H + 11, ah = TOOL_H - 22;
+    int can_back = cur_bridge ? 1 : history_pos > 0;
+    int can_fwd = cur_bridge ? 1 : history_pos < history_len - 1;
 
-    toolbar_button(ax + aw + 8, 4, 1);
-    toolbar_button(ax + aw + 46, 5, 1);
-    toolbar_button(ax + aw + 84, 6, 1);
+    round_rect(12, TOOL_CY - 19, 80, 38, 19, theme.light ? 0xFFFFFF : 0x101C3A, 255);
+    toolbar_button(16, 0, can_back);
+    toolbar_button(54, 1, can_fwd);
+    toolbar_button(100, 3, 1);
 
-    round_rect(ax, ay, aw, ah, ah / 2, theme.field, 255);
-    if (editing)
+    int right = WIDTH - 3 * 40 - 12;
+    toolbar_button(right + 6, 8, 1);
+    toolbar_button(right + 46, 6, 1);
+    toolbar_button(right + 86, 7, 1);
+
+    int ax = 146, aw = right - ax - 8, ay = TOOL_CY - 20, ah = 40;
+    round_rect(ax, ay, aw, ah, ah / 2, theme.light ? 0xFFFFFF : 0x0E1A38, 255);
+    round_rect(ax, ay, aw, ah, ah / 2, theme.accent, editing ? 110 : 35);
+    round_rect(ax + 1, ay + 1, aw - 2, ah - 2, ah / 2 - 1, theme.light ? 0xFFFFFF : 0x0E1A38, 255);
+
+    int ty = ay + (ah - font_height(FONT_UI)) / 2;
+    int tx = ax + 18;
+
+    /* Lock (https). */
+    if (!editing && starts_with(path, "https://"))
     {
-        round_rect(ax - 2, ay - 2, aw + 4, ah + 4, ah / 2 + 2, theme.accent, 120);
-        round_rect(ax, ay, aw, ah, ah / 2, theme.field, 255);
+        int lx = ax + 22, ly = TOOL_CY;
+        u32 lc = cur_bridge || page_secure != 0 ? theme.text_dim : 0xE5484D;
+        circle(lx, ly - 3, 5, lc, 255);
+        circle(lx, ly - 3, 3, theme.light ? 0xFFFFFF : 0x0E1A38, 255);
+        round_rect(lx - 7, ly - 2, 14, 10, 2, lc, 255);
+        tx = ax + 38;
     }
 
-    /* The star: keep this page in the bookmarks. */
-    if (!editing && !starts_with(path, "matrix:"))
+    /* Star, and which engine shows the page. */
+    int end = ax + aw - 12;
+    if (!editing && !starts_with(path, "matrix:") && path[0])
     {
-        int sx = ax + aw - 22, sy = ay + ah / 2;
+        int sx = end - 12, sy = TOOL_CY;
         if (hover(sx - 13, sy - 13, 26, 26))
             circle(sx, sy, 13, theme.hover, 60);
         star(sx, sy + 1, 8, bookmarked ? 0xFFC23D : theme.text_dim, bookmarked);
-        aw -= 30;
+        end -= 34;
     }
-
-    int ty = ay + (ah - font_height(FONT_UI)) / 2;
+    if (!editing && cur_bridge && bridge_ok == 1)
+    {
+        int bw = text_width("Chrome", FONT_SMALL) + 18;
+        round_rect(end - bw, ay + 9, bw, ah - 18, (ah - 18) / 2, 0x2FB463, 50);
+        text(end - bw + 9, ay + (ah - font_height(FONT_SMALL)) / 2, "Chrome", 0x4FD688, FONT_SMALL);
+        end -= bw + 8;
+    }
 
     if (editing)
     {
-        int end = text(ax + 18, ty, address, theme.text, FONT_UI);
-
+        int e2 = text(tx, ty, address, theme.text, FONT_UI);
         if (!address[0])
-            text(ax + 22, ty, "Search, or type an address", theme.text_faint, FONT_UI);
-        fill(end + 1, ty, 2, font_height(FONT_UI), theme.accent, 255);
+            text(tx + 4, ty, "Search or enter a website...", theme.text_faint, FONT_UI);
+        fill(e2 + 1, ty, 2, font_height(FONT_UI), theme.accent, 255);
     }
     else if (loading)
     {
-        char line[URL_MAX + 40], num[12];
+        char line2[URL_MAX + 40], num[12];
         struct app_fetch_info info;
 
         net_result(loading_id, &info, 0, 0);
-        str_copy(line, "Loading ", sizeof(line));
-        str_append(line, loading_url, sizeof(line));
-
+        str_copy(line2, "Loading ", sizeof(line2));
+        str_append(line2, loading_url, sizeof(line2));
         if (info.length > 0)
         {
-            str_append(line, "   ", sizeof(line));
+            str_append(line2, "   ", sizeof(line2));
             str_number(num, (info.length + 1023) / 1024);
-            str_append(line, num, sizeof(line));
-            str_append(line, " KB", sizeof(line));
+            str_append(line2, num, sizeof(line2));
+            str_append(line2, " KB", sizeof(line2));
         }
-
-        text(ax + 18, ty, line, theme.text_dim, FONT_UI);
-
-        /* A moving bar under the toolbar. */
-        int t = (int)(ticks() / 2 % 100);
-        fill(t * WIDTH / 100 - 120, BAR_H - 3, 240, 3, theme.accent, 255);
-        (void)bar_bg;
+        char shown[96];
+        fit(shown, line2, end - tx, FONT_UI);
+        text(tx, ty, shown, theme.text_dim, FONT_UI);
     }
+    else if (!path[0] || str_eq(path, HOME))
+        text(tx + 4, ty, "Search or enter a website...", theme.text_faint, FONT_UI);
     else
     {
-        /* Page title, then the path in grey. */
-        int x = ax + 18;
-
-        /* https pages: whether the site was confirmed. */
-        int label_w = 0;
-
-        if (starts_with(path, "https://") && page_secure != -1)
-        {
-            const char *label = page_secure == 1 ? "Secure" : "Not secure";
-            u32 color = page_secure == 1 ? 0x2FB463 : 0xE5484D;
-            label_w = text_width(label, FONT_SMALL) + 20;
-            int lx = ax + aw - label_w - 10;
-            round_rect(lx, ay + 7, label_w, ah - 14, (ah - 14) / 2, color, theme.light ? 50 : 60);
-            text(lx + 10, ay + (ah - font_height(FONT_SMALL)) / 2, label, color, FONT_SMALL);
-        }
-
-        if (title[0])
-        {
-            x = text(x, ty, title, theme.text, FONT_UI_BOLD) + 12;
-        }
-
-        /* Keep a long address inside the bar. */
-        const char *shown_path = path;
-        while (shown_path[1] && x + text_width(shown_path, FONT_UI) > ax + aw - label_w - 24)
-            shown_path++;
-        if (x < ax + aw - label_w - 60)
-            text(x, ty, shown_path, theme.text_dim, FONT_UI);
+        char shown[96];
+        const char *p2 = path;
+        if (starts_with(p2, "https://")) p2 += 8;
+        else if (starts_with(p2, "http://")) p2 += 7;
+        fit(shown, p2, end - tx, FONT_UI);
+        text(tx, ty, shown, theme.text, FONT_UI);
     }
 
-    present();
+    /* A moving bar while a page loads. */
+    if (loading || (cur_bridge && bridge_loading))
+    {
+        int t = (int)(ticks() / 2 % 100);
+        fill(t * WIDTH / 100 - 120, BAR_H - 3, 240, 3, theme.accent, 255);
+    }
 }
-
 
 /* ---------- events ---------- */
 
 static void go_back(int delta)
 {
+    if (cur_bridge)
+    {
+        bridge_cmd(delta < 0 ? "back" : "forward");
+        bridge_loading = 1;
+        bridge_send();
+        return;
+    }
+
     int to = history_pos + delta;
 
     if (to < 0 || to >= history_len)
@@ -4104,18 +4612,18 @@ static void scroll_by(int dy)
 
 static void click(int x, int y)
 {
-    int cy = TOOL_CY;
+    int cy = TOOL_CY, sw = side_w();
 
     if (y < TAB_H)
     {
         int tw = tab_width();
-        int i = (x - 8) / tw;
+        int i = (x - TABS_X) / tw;
 
         editing = 0;
-        if (x >= 8 && i < tab_count)
+        if (x >= TABS_X && i < tab_count)
         {
-            int xx = 8 + i * tw + tw - 20;
-            if (inside(x, y, xx - 9, 6 + (TAB_H - 6) / 2 - 9, 18, 18))
+            int xx = TABS_X + i * tw + tw - 24, xy = 6 + (TAB_H - 10) / 2 + 2;
+            if (inside(x, y, xx - 11, xy - 11, 22, 22))
                 close_tab(i);
             else if (i != tab_current)
             {
@@ -4123,32 +4631,43 @@ static void click(int x, int y)
                 show_tab(i);
             }
         }
-        else if (x >= 8 + tab_count * tw && x < 8 + tab_count * tw + 36)
-        {
+        else if (tab_count < MAX_TABS && x >= TABS_X + tab_count * tw + 4 &&
+                 x < TABS_X + tab_count * tw + 40)
             new_tab(HOME);
-        }
         return;
     }
 
     if (y < BAR_H)
     {
-        int ax = 156, aw = WIDTH - ax - 20 - 3 * 38;
+        int right = WIDTH - 3 * 40 - 12;
+        int ax = 146, aw = right - ax - 8;
 
-        if (inside(x, y, 10, cy - 17, 34, 34))
+        if (inside(x, y, 16, cy - 17, 34, 34))
             go_back(-1);
-        else if (inside(x, y, 44, cy - 17, 34, 34))
+        else if (inside(x, y, 54, cy - 17, 34, 34))
             go_back(1);
-        else if (inside(x, y, 78, cy - 17, 34, 34))
-            load(path, 0);                          /* reload */
-        else if (inside(x, y, 112, cy - 17, 34, 34))
-            load(HOME, 1);
-        else if (inside(x, y, ax + aw + 8, cy - 17, 34, 34))
+        else if (inside(x, y, 100, cy - 17, 34, 34))
+        {
+            if (cur_bridge)
+            {
+                bridge_cmd("reload");
+                bridge_loading = 1;
+            }
+            else
+                load(path, 0);
+        }
+        else if (inside(x, y, right + 6, cy - 17, 34, 34))
             load("matrix:bookmarks", 1);
-        else if (inside(x, y, ax + aw + 46, cy - 17, 34, 34))
-            load("matrix:history", 1);
-        else if (inside(x, y, ax + aw + 84, cy - 17, 34, 34))
+        else if (inside(x, y, right + 46, cy - 17, 34, 34))
             load("matrix:downloads", 1);
-        else if (!editing && !starts_with(path, "matrix:") && inside(x, y, ax + aw - 36, cy - 14, 30, 28))
+        else if (inside(x, y, right + 86, cy - 17, 34, 34))
+        {
+            sidebar_open = !sidebar_open;
+            if (!cur_bridge)
+                relayout();
+        }
+        else if (!editing && !starts_with(path, "matrix:") && path[0] &&
+                 inside(x, y, ax + aw - 24 - 14, cy - 14, 28, 28))
             toggle_bookmark();
         else if (x >= ax && x < ax + aw)
         {
@@ -4158,6 +4677,53 @@ static void click(int x, int y)
             return;
         }
         editing = 0;
+        return;
+    }
+
+    editing = 0;
+
+    /* The sidebar. */
+    if (x < sw)
+    {
+        for (int i = 0; i < 4; i++)
+        {
+            int iy = BAR_H + 14 + i * 46;
+            if (inside(x, y, 10, iy, sw - 20, 40))
+            {
+                static const char *const where[4] = { HOME, "matrix:bookmarks", "matrix:history", "matrix:downloads" };
+                load(where[i], 1);
+                return;
+            }
+        }
+
+        int ty = BAR_H + 14 + 4 * 46 + 14 + 14;
+        if (inside(x, y, sw - 40, ty - 4, 26, 26))
+        {
+            new_tab(HOME);
+            return;
+        }
+        ty += 30;
+        for (int i = 0; i < tab_count && ty + 34 < HEIGHT; i++, ty += 38)
+        {
+            if (!inside(x, y, 10, ty, sw - 20, 34))
+                continue;
+            if (inside(x, y, sw - 42, ty + 5, 24, 24))
+                close_tab(i);
+            else if (i != tab_current)
+            {
+                save_tab();
+                show_tab(i);
+            }
+            return;
+        }
+        return;
+    }
+
+    /* A page shown by Chrome: the click goes there. */
+    if (cur_bridge)
+    {
+        bridge_cmd2("click", x - sw, y - BAR_H);
+        bridge_send();
         return;
     }
 
@@ -4205,6 +4771,19 @@ static void click(int x, int y)
 
             if (pool[links[b->link]] == '#')
                 return;                     /* a jump within the page */
+
+            if (starts_with(pool + links[b->link], "matrix:play:"))
+            {
+                const char *url = pool + links[b->link] + 12;
+                if (is_web(url))
+                {
+                    play_after_download = 1;
+                    load(url, 1);                   /* downloaded, then opened in Videos */
+                }
+                else if (open_file(url) != 0)
+                    system_sound("error");
+                return;
+            }
 
             if (str_eq(pool + links[b->link], "matrix:continue") && warned_url[0])
             {
@@ -4322,6 +4901,37 @@ static void key(int k)
         return;
     }
 
+    if (cur_bridge && !editing)
+    {
+        static const struct { int k; const char *name; } keys[] = {
+            { '\n', "enter" }, { '\b', "backspace" }, { '\t', "tab" }, { 27, "escape" },
+            { KEY_UP, "up" }, { KEY_DOWN, "down" }, { KEY_LEFT, "left" }, { KEY_RIGHT, "right" },
+            { KEY_DELETE, "delete" }, { KEY_HOME, "home" }, { KEY_END, "end" },
+            { KEY_PAGE_UP, "pageup" }, { KEY_PAGE_DOWN, "pagedown" }, { KEY_SELECT_ALL, "selectall" },
+            { KEY_COPY, "copy" }, { KEY_CUT, "cut" }, { ' ', "space" },
+        };
+        for (unsigned i = 0; i < sizeof(keys) / sizeof(keys[0]); i++)
+            if (keys[i].k == k)
+            {
+                char line[24] = "key ";
+                str_append(line, keys[i].name, sizeof(line));
+                bridge_cmd(line);
+                bridge_send();
+                return;
+            }
+        if (k == KEY_PASTE)
+        {
+            char clip[256];
+            int len = clipboard_get(clip, sizeof(clip));
+            for (int i = 0; i < len; i++)
+                bridge_text((unsigned char)clip[i]);
+        }
+        else if (k > ' ' && k <= '~')
+            bridge_text(k);
+        bridge_send();
+        return;
+    }
+
     if (focus >= 0 && focus < field_count && !editing)
     {
         field_key(k);
@@ -4401,11 +5011,35 @@ int main(void)
     /* Room to keep each tab's page. */
     for (int i = 0; i < MAX_TABS; i++)
         tabs[i].html = mem_alloc(MAX_PAGE + 1);
+    frame_buf = mem_alloc(FRAME_MAX);
+    tabs[0].uid = cur_uid;
     page_memory = mem_mark();
 
     /* Opened with a page (double-clicked in Files)? Show that. */
-    char start[URL_MAX];
-    load(get_arg(start, sizeof(start)) > 0 ? start : HOME, 1);
+    static char start[URL_MAX];
+    if (get_arg(start, sizeof(start)) <= 0)
+        str_copy(start, HOME, sizeof(start));
+
+    /* Is the Chrome bridge running on the computer this runs on? */
+    if (str_eq(start, HOME) || is_web(start))
+    {
+        cur_bridge = 1;                     /* "Connecting to Chrome..." meanwhile */
+        bridge_hello = net_fetch(BRIDGE "/hello");
+        bridge_asked = ticks();
+        set_timer(5);
+        if (bridge_hello < 0)
+        {
+            bridge_ok = 0;
+            cur_bridge = 0;
+            set_timer(0);
+            load(start, 1);
+        }
+    }
+    else
+    {
+        bridge_ok = 0;
+        load(start, 1);
+    }
     draw();
 
     for (;;)
@@ -4433,6 +5067,12 @@ int main(void)
         case EVENT_APP_MOUSE_MOVE:
             mouse_x = e.x;
             mouse_y = e.y;
+            if (cur_bridge && e.x >= side_w() && e.y >= BAR_H)
+            {
+                move_x = e.x - side_w();
+                move_y = e.y - BAR_H;
+                move_pending = 1;
+            }
             draw();
             break;
 
@@ -4442,7 +5082,13 @@ int main(void)
             break;
 
         case EVENT_APP_WHEEL:
-            scroll_by(e.wheel * 48);
+            if (cur_bridge)
+            {
+                wheel_pending += e.wheel * 100;
+                bridge_send();
+            }
+            else
+                scroll_by(e.wheel * 48);
             draw();
             break;
 
@@ -4452,7 +5098,24 @@ int main(void)
             break;
 
         case EVENT_APP_NET:
-            if (loading && e.key == loading_id)
+            if (bridge_hello >= 0 && e.key == bridge_hello)
+            {
+                struct app_fetch_info info;
+                char reply[32];
+                int n = net_result(bridge_hello, &info, reply, sizeof(reply) - 1);
+                if (info.state == FETCH_LOADING)
+                    break;
+                bridge_hello = -1;
+                reply[n > 0 ? n : 0] = 0;
+                bridge_ok = info.state == FETCH_DONE && starts_with(reply, "MATRIXBRIDGE") ? 1 : 0;
+                cur_bridge = 0;
+                load(start, 1);
+                if (bridge_ok != 1)
+                    set_timer(0);
+            }
+            else if (frame_fetch >= 0 && e.key == frame_fetch)
+                frame_arrived();
+            else if (loading && e.key == loading_id)
                 finish_load();
             else if (sheet_fetch_id >= 0 && e.key == sheet_fetch_id)
                 sheet_arrived();
@@ -4462,7 +5125,24 @@ int main(void)
             break;
 
         case EVENT_APP_TIMER:
-            if (loading)
+            if (bridge_hello >= 0 && ticks() - bridge_asked > 250)
+            {
+                /* No answer: this engine shows the pages. */
+                bridge_hello = -1;
+                bridge_ok = 0;
+                cur_bridge = 0;
+                set_timer(0);
+                load(start, 1);
+            }
+            if (frame_fetch >= 0 && ticks() - frame_sent > 1500)
+            {
+                frame_fetch = -1;           /* lost: ask again */
+                if (++bridge_failures >= 3)
+                    bridge_lost();
+            }
+            if (bridge_ok == 1 && frame_fetch < 0 && (close_count || (cur_bridge && ticks() - frame_sent >= 6)))
+                bridge_send();
+            if (loading || cur_bridge || bridge_hello >= 0)
                 draw();                     /* progress */
             break;
         }

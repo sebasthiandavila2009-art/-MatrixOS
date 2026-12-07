@@ -168,6 +168,7 @@ static inline int open_file(const char *path) { return syscall5(SYS_OPEN, (u32)p
 static inline void window_resizable(int min_w, int min_h) { syscall5(SYS_WINDOW_RESIZABLE, min_w, min_h, 0, 0, 0); }
 static inline int file_read_at(const char *path, void *buf, int size, u32 offset)
 { return syscall5(SYS_FILE_READ_AT, (u32)path, (u32)buf, size, offset, 0); }
+static inline int run_app(const char *name) { return syscall5(SYS_RUN_APP, (u32)name, 0, 0, 0, 0); }
 static inline int file_move(const char *path, const char *folder) { return syscall5(SYS_FILE_MOVE, (u32)path, (u32)folder, 0, 0, 0); }
 /* Music: 16-bit samples (mono or stereo L,R), up to 32768 frames a call.
    1 = queued, 0 = no room yet (try again in a moment), -1 = no sound card. */
