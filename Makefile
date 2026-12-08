@@ -51,7 +51,9 @@ $(BUILD)/apps/start.o: apps/start.asm
 	@mkdir -p $(dir $@)
 	$(ASM) -f elf32 $< -o $@
 
-$(BUILD)/kernel/files.o: CFLAGS := $(filter-out -O2,$(CFLAGS)) -Os
+# Kernel parts that aren't speed-critical: built for size (the kernel image is limited).
+SIZE_SOURCES = files desktop terminal settings_app pki login editor webpages matrixfs account settings theme appicons net
+$(patsubst %,$(BUILD)/kernel/%.o,$(SIZE_SOURCES)): CFLAGS := $(filter-out -O2,$(CFLAGS)) -Os
 
 $(BUILD)/apps/%.o: apps/%.c apps/matrix.h include/matrix_abi.h
 	@mkdir -p $(dir $@)
