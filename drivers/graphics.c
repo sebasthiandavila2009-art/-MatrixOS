@@ -79,6 +79,7 @@ static int target_w = 0;
 static int target_h = 0;
 
 static int clip_x0, clip_y0, clip_x1, clip_y1;
+static int org_x = 0, org_y = 0;            /* where the target's top-left is on the screen */
 
 /* The part of the screen being redrawn: drawing on the screen never goes outside it. */
 static int base_on = 0, base_x0, base_y0, base_x1, base_y1;
@@ -267,6 +268,19 @@ void gfx_target(unsigned int *buffer, int w, int h)
     target = buffer;
     target_w = w;
     target_h = h;
+    org_x = org_y = 0;
+    gfx_reset_clip();
+}
+
+/* Draw into a w x h picture that stands for the part of the screen at (x, y):
+   everything is drawn with screen coordinates, as if on the screen itself. */
+void gfx_target_at(unsigned int *buffer, int w, int h, int x, int y)
+{
+    target = (unsigned int *)((unsigned int)buffer - (unsigned int)(y * w + x) * 4u);
+    target_w = w;
+    target_h = h;
+    org_x = x;
+    org_y = y;
     gfx_reset_clip();
 }
 
@@ -289,12 +303,12 @@ void gfx_set_clip(int x, int y, int w, int h)
 
 void gfx_reset_clip(void)
 {
-    clip_x0 = 0;
-    clip_y0 = 0;
-    clip_x1 = target_w;
-    clip_y1 = target_h;
+    clip_x0 = org_x;
+    clip_y0 = org_y;
+    clip_x1 = org_x + target_w;
+    clip_y1 = org_y + target_h;
 
-    if (base_on && target == backbuffer)
+    if (base_on)
     {
         if (base_x0 > clip_x0) clip_x0 = base_x0;
         if (base_y0 > clip_y0) clip_y0 = base_y0;
@@ -453,6 +467,17 @@ static int round_coverage(int px, int py, int x, int y, int w, int h, int r)
 
     int covered = 0;
     int limit = (r * 8) * (r * 8);
+
+    /* Clearly inside or outside the curve: no need to sample. */
+    {
+        int ddx = (px - cx) * 8 + 4, ddy = (py - cy) * 8 + 4;
+        int d2 = ddx * ddx + ddy * ddy;
+        int in = r * 8 - 7, out = r * 8 + 7;
+        if (in > 0 && d2 <= in * in)
+            return 16;
+        if (d2 >= out * out)
+            return 0;
+    }
 
     for (int sy = 0; sy < 4; sy++)
     {
@@ -666,6 +691,43 @@ void gfx_blit(int x, int y, int w, int h, const unsigned int *pixels)
                &pixels[(cy - y + row) * w + (cx - x)], cw);
 }
 
+/* A window's picture, with its rounded corners (radius r) blended over what's behind. */
+void gfx_blit_rounded(int x, int y, int w, int h, const unsigned int *pixels, int r)
+{
+    int cx = x, cy = y, cw = w, ch = h;
+
+    if (!clip(&cx, &cy, &cw, &ch))
+        return;
+
+    for (int row = cy; row < cy + ch; row++)
+    {
+        const unsigned int *src = &pixels[(row - y) * w];
+        unsigned int *dst = &target[row * target_w];
+        int corner_row = row < y + r || row >= y + h - r;
+
+        if (!corner_row)
+        {
+            copy32(&dst[cx], &src[cx - x], cw);
+            continue;
+        }
+
+        int a0 = cx, a1 = cx + cw;
+        int m0 = x + r > a0 ? x + r : a0, m1 = x + w - r < a1 ? x + w - r : a1;
+        if (m1 > m0)
+            copy32(&dst[m0], &src[m0 - x], m1 - m0);
+        for (int px = a0; px < a1; px++)
+        {
+            if (px >= m0 && px < m1)
+                continue;
+            int cov = round_coverage(px, row, x, y, w, h, r);
+            if (cov >= 16)
+                dst[px] = src[px - x];
+            else if (cov > 0)
+                dst[px] = blend(dst[px], src[px - x], cov * 16 - (cov > 8 ? 1 : 0));
+        }
+    }
+}
+
 /* Draw a raw 0xRRGGBB picture of any size. */
 void gfx_pixels(int x, int y, int w, int h, const unsigned int *pixels)
 {
@@ -713,37 +775,58 @@ void gfx_line(int x1, int y1, int x2, int y2, int width, color_t c, int alpha)
     int half = width * 8;                       /* radius, 1/16 px */
     int dx = bx - ax, dy = by - ay;
     int len2 = dx * dx + dy * dy;
+    int len = (int)isqrt((unsigned int)len2);
+    long long inv = len2 > 0 ? (4096LL << 20) / len2 : 0;      /* t = dot * inv >> 20 */
 
     int minx = (x1 < x2 ? x1 : x2) - width, maxx = (x1 > x2 ? x1 : x2) + width;
     int miny = (y1 < y2 ? y1 : y2) - width, maxy = (y1 > y2 ? y1 : y2) + width;
 
+    if (miny < clip_y0) miny = clip_y0;
+    if (maxy >= clip_y1) maxy = clip_y1 - 1;
+    if (minx < clip_x0) minx = clip_x0;
+    if (maxx >= clip_x1) maxx = clip_x1 - 1;
+
     for (int py = miny; py <= maxy; py++)
     {
-        for (int px = minx; px <= maxx; px++)
-        {
-            if (!in_clip(px, py))
-                continue;
+        int cy = py * 16 + 8 - ay;
+        int x_lo = minx, x_hi = maxx;
 
-            int cx = px * 16 + 8 - ax, cy = py * 16 + 8 - ay;
+        /* Only the pixels near the line on this row. */
+        if (dy != 0 && len > 0)
+        {
+            /* |cx*dy - cy*dx| <= (half + 8) * len */
+            long long reach = (long long)(half + 16) * len;
+            long long a0 = (long long)cy * dx - reach, a1 = (long long)cy * dx + reach;
+            long long lo = dy > 0 ? a0 : a1, hi = dy > 0 ? a1 : a0;
+            int cx_lo = (int)(lo / dy), cx_hi = (int)(hi / dy);
+            if (cx_lo > cx_hi) { int t = cx_lo; cx_lo = cx_hi; cx_hi = t; }
+            int p_lo = (cx_lo + ax - 8) / 16 - 1, p_hi = (cx_hi + ax - 8) / 16 + 1;
+            if (p_lo > x_lo) x_lo = p_lo;
+            if (p_hi < x_hi) x_hi = p_hi;
+        }
+
+        for (int px = x_lo; px <= x_hi; px++)
+        {
+            int cx = px * 16 + 8 - ax;
             int qx = cx, qy = cy;
 
             if (len2 > 0)
             {
                 /* Closest point on the segment, t in 0..4096. */
-                int t = (int)(((long long)cx * dx + (long long)cy * dy) * 4096 / len2);
-
-                if (t < 0) t = 0;
-                if (t > 4096) t = 4096;
+                int dot = cx * dx + cy * dy;
+                int t = dot <= 0 ? 0 : dot >= len2 ? 4096 : (int)(((long long)dot * inv) >> 20);
 
                 qx = cx - dx * t / 4096;
                 qy = cy - dy * t / 4096;
             }
 
-            int d = (int)isqrt((unsigned int)(qx * qx + qy * qy));
+            int d2 = qx * qx + qy * qy;
+            int far = half + 8;
+            if (d2 >= far * far)
+                continue;
+            int d = (int)isqrt((unsigned int)d2);
             int cover = half + 8 - d;           /* 16 = fully inside */
 
-            if (cover <= 0)
-                continue;
             if (cover > 16)
                 cover = 16;
 

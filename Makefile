@@ -15,7 +15,7 @@ CFLAGS = -target i386-unknown-none -m32 -std=gnu11 \
          -ffreestanding -fno-builtin -nostdlib \
          -fno-stack-protector -fno-pic -fno-pie \
          -mno-sse -mno-sse2 -mno-mmx -mno-80387 \
-         -O2 -fno-strict-aliasing -Wall -Wextra -Wno-unused-function
+         -O2 -fno-strict-aliasing -Wall -Wextra -Wno-unused-function $(EXTRA)
 
 BUILD = build
 IMAGE = $(BUILD)/matrixos.img

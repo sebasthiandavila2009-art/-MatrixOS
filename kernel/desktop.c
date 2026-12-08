@@ -38,27 +38,92 @@ static int last_frame_reset = 0;
 static unsigned int *background = 0;
 static int background_w = 0, background_h = 0;
 static int background_dirty = 1;
-static int dmg_x0, dmg_y0, dmg_x1, dmg_y1;
+
+/*
+ * Damage: the parts of the screen to draw again, as a few rectangles
+ * (a ticking clock in one corner and a moving window in another don't
+ * make the whole screen between them redraw). The background layer
+ * keeps its own list.
+ */
+#define MAX_RECTS 8
+struct rects { int n; int x0[MAX_RECTS], y0[MAX_RECTS], x1[MAX_RECTS], y1[MAX_RECTS]; };
+static struct rects dmg, bg_dmg;
+
+static void rects_add(struct rects *r, int x, int y, int w, int h)
+{
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x + w > screen_width) w = screen_width - x;
+    if (y + h > screen_height) h = screen_height - y;
+    if (w <= 0 || h <= 0)
+        return;
+
+    int x0 = x, y0 = y, x1 = x + w, y1 = y + h;
+
+    /* Join with any rectangle it touches (or almost touches); repeat while that grows. */
+    for (int again = 1; again;)
+    {
+        again = 0;
+        for (int i = 0; i < r->n; i++)
+            if (x0 <= r->x1[i] + 24 && r->x0[i] <= x1 + 24 && y0 <= r->y1[i] + 24 && r->y0[i] <= y1 + 24)
+            {
+                if (r->x0[i] < x0) x0 = r->x0[i];
+                if (r->y0[i] < y0) y0 = r->y0[i];
+                if (r->x1[i] > x1) x1 = r->x1[i];
+                if (r->y1[i] > y1) y1 = r->y1[i];
+                r->n--;
+                r->x0[i] = r->x0[r->n]; r->y0[i] = r->y0[r->n];
+                r->x1[i] = r->x1[r->n]; r->y1[i] = r->y1[r->n];
+                again = 1;
+                break;
+            }
+    }
+
+    if (r->n == MAX_RECTS)
+    {
+        /* Full: everything into one. */
+        for (int i = 0; i < r->n; i++)
+        {
+            if (r->x0[i] < x0) x0 = r->x0[i];
+            if (r->y0[i] < y0) y0 = r->y0[i];
+            if (r->x1[i] > x1) x1 = r->x1[i];
+            if (r->y1[i] > y1) y1 = r->y1[i];
+        }
+        r->n = 0;
+    }
+    r->x0[r->n] = x0; r->y0[r->n] = y0; r->x1[r->n] = x1; r->y1[r->n] = y1;
+    r->n++;
+}
 
 static void damage(int x, int y, int w, int h)
 {
-    if (w <= 0 || h <= 0)
-        return;
-    if (dmg_x1 <= dmg_x0)
-    {
-        dmg_x0 = x; dmg_y0 = y; dmg_x1 = x + w; dmg_y1 = y + h;
-        return;
-    }
-    if (x < dmg_x0) dmg_x0 = x;
-    if (y < dmg_y0) dmg_y0 = y;
-    if (x + w > dmg_x1) dmg_x1 = x + w;
-    if (y + h > dmg_y1) dmg_y1 = y + h;
+    rects_add(&dmg, x, y, w, h);
+}
+
+/* ---------- each window's picture, drawn again only when it changes ---------- */
+
+struct wcache { unsigned int *px; int w, h, dirty; };
+static struct wcache wcache[WIN_COUNT];
+
+static void all_windows_dirty(void)
+{
+    for (int i = 0; i < WIN_COUNT; i++)
+        wcache[i].dirty = 1;
 }
 
 /* Something on the background changed: redraw it, and the whole screen. */
-static void redraw_all(void)
+#define redraw_all() redraw_all_at(__LINE__)
+static void redraw_all_at(int line)
 {
+#ifdef RENDER_STATS
+    outb(0xE9, 'A'); { char b[8]; int n = 0; do { b[n++] = '0' + line % 10; line /= 10; } while (line); while (n) outb(0xE9, b[--n]); } outb(0xE9, '\n');
+#else
+    (void)line;
+#endif
     background_dirty = 1;
+    bg_dmg.n = 0;
+    rects_add(&bg_dmg, 0, 0, screen_width, screen_height);
+    all_windows_dirty();
     damage(0, 0, screen_width, screen_height);
 }
 
@@ -66,12 +131,13 @@ static void redraw_all(void)
 static void redraw_background(int x, int y, int w, int h)
 {
     background_dirty = 1;
+    rects_add(&bg_dmg, x, y, w, h);
     damage(x, y, w, h);
 }
 
 static int needs_render(void)
 {
-    return dmg_x1 > dmg_x0;
+    return dmg.n > 0;
 }
 
 static int dragging = -1;
@@ -263,10 +329,28 @@ void desktop_request_redraw(void)
 /* Just one window changed (e.g. a built-in app redrew itself). */
 static void damage_window(int app)
 {
+    if (app < 0 || app >= WIN_COUNT)
+        return;
+
+    struct window *w = &windows[app];
+
+    wcache[app].dirty = 1;
+    if (w->open && !w->minimized)
+        damage(w->x - 2, w->y - 2, w->w + 10, w->h + 14);     /* with its shadow */
+}
+
+/* Where a window is (moving it: its picture stays the same). */
+static void damage_place(int app)
+{
     struct window *w = &windows[app];
 
     if (app >= 0 && app < WIN_COUNT && w->open && !w->minimized)
-        damage(w->x - 2, w->y - 2, w->w + 10, w->h + 14);     /* with its shadow */
+        damage(w->x - 2, w->y - 2, w->w + 10, w->h + 14);
+}
+
+void desktop_window_changed(int app)
+{
+    damage_window(app);
 }
 
 void desktop_logout(void)
@@ -582,6 +666,8 @@ void window_close(int app)
     if (windows[app].open)
         sound_effect("app_close");
 
+    kfree(wcache[app].px);              /* its picture */
+    wcache[app].px = 0;
     windows[app].open = 0;
     windows[app].minimized = 0;
     z_remove(app);
@@ -649,12 +735,20 @@ static int close_button_hit(struct window *w)
     return dx * dx + dy * dy <= 11 * 11;
 }
 
+static int drawing_picture = 0;             /* into its own picture: the shadow is added later */
+
 static void draw_window(int app)
 {
     struct window *w = &windows[app];
     int focused = window_is_focused(app);
 
-    ui_glass_strong(w->x, w->y, w->w, w->h, 16);
+    if (drawing_picture)
+    {
+        /* The picture starts filled with the window colour. */
+        gfx_round_outline(w->x, w->y, w->w, w->h, 16, theme.edge, theme.edge_alpha + 5);
+    }
+    else
+        ui_glass_strong(w->x, w->y, w->w, w->h, 16);
 
     /* Title bar. */
     gfx_gradient_v(w->x + 16, w->y + 1, w->w - 32, TITLE_BAR - 1,
@@ -1340,13 +1434,22 @@ static void draw_background(void)
             return;
     }
 
-    gfx_target(background, screen_width, screen_height);
-    gfx_copy_screen(wallpaper_pixels());
+    if (!bg_dmg.n)
+        rects_add(&bg_dmg, 0, 0, screen_width, screen_height);
 
-    draw_top_bar();
-    draw_sidebar();
-    draw_widgets();
-    draw_dock();
+    for (int i = 0; i < bg_dmg.n; i++)
+    {
+        gfx_target(background, screen_width, screen_height);
+        gfx_set_base_clip(bg_dmg.x0[i], bg_dmg.y0[i], bg_dmg.x1[i] - bg_dmg.x0[i], bg_dmg.y1[i] - bg_dmg.y0[i]);
+        gfx_restore(wallpaper_pixels());
+
+        draw_top_bar();
+        draw_sidebar();
+        draw_widgets();
+        draw_dock();
+        gfx_clear_base_clip();
+    }
+    bg_dmg.n = 0;
 
     gfx_target_screen();
     background_dirty = 0;
@@ -1428,62 +1531,153 @@ static void draw_switcher(void)
     }
 }
 
+/* A window's picture: drawn again only when something in it changed. */
+static void window_picture(int app)
+{
+    struct window *w = &windows[app];
+    struct wcache *c = &wcache[app];
+
+    if (!c->px || c->w != w->w || c->h != w->h)
+    {
+        kfree(c->px);
+        c->px = kmalloc((unsigned int)(w->w * w->h * 4));
+        c->w = w->w;
+        c->h = w->h;
+        c->dirty = 1;
+        if (!c->px)
+            return;
+    }
+    if (!c->dirty)
+        return;
+
+    /* Drawn with screen coordinates, into the picture. */
+    gfx_target_at(c->px, w->w, w->h, w->x, w->y);
+    gfx_fill(w->x, w->y, w->w, w->h, theme.window);
+    drawing_picture = 1;
+    draw_window(app);
+    drawing_picture = 0;
+    gfx_target_screen();
+    c->dirty = 0;
+}
+
+/* Put a window on the screen: its shadow, then its picture. */
+static void composite_window(int app)
+{
+    struct window *w = &windows[app];
+    struct wcache *c = &wcache[app];
+
+    if (!c->px)
+    {
+        draw_window(app);                   /* no memory for a picture: draw it directly */
+        return;
+    }
+
+    /* The shadow, only where the window doesn't cover it. */
+    gfx_set_clip(w->x + w->w - 16, w->y + 8, 21, w->h);
+    gfx_round_rect(w->x + 4, w->y + 8, w->w, w->h, 16, theme.shadow, theme.shadow_alpha);
+    gfx_set_clip(w->x, w->y + w->h - 16, w->w - 16, 25);
+    gfx_round_rect(w->x + 4, w->y + 8, w->w, w->h, 16, theme.shadow, theme.shadow_alpha);
+    gfx_reset_clip();
+
+    gfx_blit_rounded(w->x, w->y, w->w, w->h, c->px, 16);
+}
+
+#ifdef RENDER_STATS
+static inline unsigned long long rdtsc_now(void) { unsigned int lo, hi; __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi)); return ((unsigned long long)hi << 32) | lo; }
+static void stat_out(const char *label, unsigned int v)
+{
+    char b[16]; int n = 0;
+    for (const char *p = label; *p; p++) outb(0xE9, (unsigned char)*p);
+    do { b[n++] = (char)('0' + v % 10); v /= 10; } while (v);
+    while (n) outb(0xE9, (unsigned char)b[--n]);
+    outb(0xE9, ' ');
+}
+#endif
+
 static void render(void)
 {
+#ifdef RENDER_STATS
+    unsigned long long t0 = rdtsc_now();
+#endif
     if (background_dirty || !background)
         draw_background();
+#ifdef RENDER_STATS
+    unsigned long long t1 = rdtsc_now();
+#endif
+
+    /* Windows whose picture is out of date: draw them first. */
+    for (int i = 0; i < z_count; i++)
+        window_picture(z_order[i]);
+#ifdef RENDER_STATS
+    unsigned long long t2 = rdtsc_now(), tp = 0;
+#endif
 
     if (!needs_render())
         damage(0, 0, screen_width, screen_height);
 
-    int x = dmg_x0 < 0 ? 0 : dmg_x0, y = dmg_y0 < 0 ? 0 : dmg_y0;
-    int w = (dmg_x1 > screen_width ? screen_width : dmg_x1) - x;
-    int h = (dmg_y1 > screen_height ? screen_height : dmg_y1) - y;
-    dmg_x0 = dmg_y0 = dmg_x1 = dmg_y1 = 0;
+    struct rects todo = dmg;
+    dmg.n = 0;
 
-    if (w <= 0 || h <= 0)
-        return;
-
-    /* Only this part of the screen: the background, then the windows that reach it. */
-    gfx_target_screen();
-    gfx_set_base_clip(x, y, w, h);
-
-    if (background)
-        gfx_restore(background);
-
-    for (int i = 0; i < z_count; i++)
+    for (int r = 0; r < todo.n; r++)
     {
-        struct window *win = &windows[z_order[i]];
-        if (gfx_visible(win->x - 2, win->y - 2, win->w + 10, win->h + 14))
-            draw_window(z_order[i]);
+        int x = todo.x0[r], y = todo.y0[r];
+        int w = todo.x1[r] - x, h = todo.y1[r] - y;
+
+        /* Only this part of the screen: the background, then the windows that reach it. */
+        gfx_target_screen();
+        gfx_set_base_clip(x, y, w, h);
+
+        if (background)
+            gfx_restore(background);
+
+        for (int i = 0; i < z_count; i++)
+        {
+            struct window *win = &windows[z_order[i]];
+            if (gfx_visible(win->x - 2, win->y - 2, win->w + 10, win->h + 14))
+                composite_window(z_order[i]);
+        }
+
+        /* Message banner (e.g. an app that crashed). */
+        if (banner_until && timer_ticks() < banner_until)
+        {
+            int bw = gfx_text_width(&font_ui, banner) + 56;
+            int bx = (screen_width - bw) / 2;
+
+            ui_glass_strong(bx, 18, bw, 40, 20);
+            gfx_circle(bx + 22, 38, 5, banner_error ? DANGER : ACCENT, 255);
+            gfx_text(&font_ui, bx + 36, 38 - font_ui.height / 2, banner, TEXT);
+        }
+
+        /* Where a dragged window will snap to. */
+        if (dragging >= 0 && snap_hint != SNAP_NONE)
+        {
+            int sx, sy, sw, sh;
+            snap_rect(snap_hint, &sx, &sy, &sw, &sh);
+            gfx_round_rect(sx, sy, sw, sh, 18, ACCENT, 45);
+            gfx_round_outline(sx, sy, sw, sh, 18, ACCENT_GLOW, 180);
+        }
+
+        if (switcher_open)
+            draw_switcher();
+
+        gfx_clear_base_clip();
+#ifdef RENDER_STATS
+        unsigned long long tq = rdtsc_now();
+#endif
+        if (!render_hold)
+            graphics_present_rect(x, y, w, h);
+#ifdef RENDER_STATS
+        tp += rdtsc_now() - tq;
+#endif
     }
-
-    /* Message banner (e.g. an app that crashed). */
-    if (banner_until && timer_ticks() < banner_until)
-    {
-        int bw = gfx_text_width(&font_ui, banner) + 56;
-        int bx = (screen_width - bw) / 2;
-
-        ui_glass_strong(bx, 18, bw, 40, 20);
-        gfx_circle(bx + 22, 38, 5, banner_error ? DANGER : ACCENT, 255);
-        gfx_text(&font_ui, bx + 36, 38 - font_ui.height / 2, banner, TEXT);
-    }
-
-    /* Where a dragged window will snap to. */
-    if (dragging >= 0 && snap_hint != SNAP_NONE)
-    {
-        int sx, sy, sw, sh;
-        snap_rect(snap_hint, &sx, &sy, &sw, &sh);
-        gfx_round_rect(sx, sy, sw, sh, 18, ACCENT, 45);
-        gfx_round_outline(sx, sy, sw, sh, 18, ACCENT_GLOW, 180);
-    }
-
-    if (switcher_open)
-        draw_switcher();
-
-    gfx_clear_base_clip();
-    if (!render_hold)
-        graphics_present_rect(x, y, w, h);
+#ifdef RENDER_STATS
+    stat_out("frame kcycles", (unsigned)((rdtsc_now() - t0) / 1000));
+    stat_out("bg", (unsigned)((t1 - t0) / 1000));
+    stat_out("pics", (unsigned)((t2 - t1) / 1000));
+    stat_out("present", (unsigned)(tp / 1000));
+    stat_out("rects", (unsigned)todo.n);
+    outb(0xE9, '\n');
+#endif
 }
 
 
@@ -1755,6 +1949,36 @@ static void lock_screen(void)
 }
 
 /* What the mouse is over on the desktop, so a redraw happens only when it changes. */
+/* Redraw just the part of the desktop that a hover key (desktop_hover_key) lights up. */
+static void hover_area(int key)
+{
+    if (key < 0)
+        return;
+    if (key >= 1 && key <= SIDEBAR_ITEMS)
+    {
+        int by = sidebar_y + 20 + (key - 1) * SIDEBAR_STEP + (key - 1 == SIDEBAR_ITEMS - 1 ? 10 : 0);
+        redraw_background(sidebar_x, by - 6, sidebar_w, 54);
+    }
+    else if (key >= 20 && key < 20 + 64)
+    {
+        /* A dock icon (it lifts a little). */
+        for (int i = 0; i < dock_count(); i++)
+            if (dock_item(i) == key - 20)
+            {
+                int ix = apps_x + i * (DOCK_ICON + DOCK_GAP);
+                redraw_background(ix - 6, dock_y, DOCK_ICON + 12, dock_h);
+                return;
+            }
+        redraw_background(dock_x - 12, dock_y - 16, dock_w + 24, dock_h + 28);
+    }
+    else if (key == 10 || key == 11)
+        redraw_background(dock_x - 12, dock_y - 16, dock_w + 24, dock_h + 28);
+    else if (key >= 100)
+        redraw_background(picker_x - 8, picker_y - 8, PICKER_W + 16, WIDGET_COUNT * PICKER_ROW + 80);
+    else
+        redraw_background(widgets_x - 12, 80, widgets_w + 24, screen_height - 80 - dock_h - 20);
+}
+
 static int desktop_hover_key(void)
 {
     int row, k;
@@ -1809,7 +2033,7 @@ static void handle_event(struct event *e)
                 drag_dx = keep;
             }
 
-            damage_window(dragging);                /* where it was */
+            damage_place(dragging);                 /* where it was */
             if (w->snap == SNAP_NONE)
             {
                 w->x = mouse_x - drag_dx;
@@ -1821,7 +2045,7 @@ static void handle_event(struct event *e)
             if (w->y > screen_height - TITLE_BAR) w->y = screen_height - TITLE_BAR;
             if (w->x < 60 - w->w) w->x = 60 - w->w;
             if (w->x > screen_width - 60) w->x = screen_width - 60;
-            damage_window(dragging);                /* and where it is now */
+            damage_place(dragging);                 /* and where it is now */
 
             /* At a screen edge: show where it would snap. */
             int hint = mouse_y <= 2 ? SNAP_MAX
@@ -1883,9 +2107,16 @@ static void handle_event(struct event *e)
             damage_window(top_window());
         }
 
-        /* Built-in apps draw their own hover effects. */
+        /* Built-in apps draw their own hover effects (Files: only when what's under the mouse changes). */
         if (app >= 0 && app < APP_COUNT && dragging < 0)
-            damage_window(app);
+        {
+            static int last_hover_app = -1, last_hover_key = -1;
+            int key = app == APP_FILES ? files_hover_key(&windows[app]) : -2;
+            if (key == -2 || app != last_hover_app || key != last_hover_key)
+                damage_window(app);
+            last_hover_app = app;
+            last_hover_key = key;
+        }
 
         /* A window's close / minimize buttons light up under the mouse. */
         int wkey = app >= 0 ? (app << 2 | (close_button_hit(&windows[app]) ? 1 : 0) |
@@ -1904,8 +2135,9 @@ static void handle_event(struct event *e)
         int dkey = desktop_hover_key();
         if (dkey != last_desktop_hover)
         {
+            hover_area(last_desktop_hover);         /* what stops being lit */
+            hover_area(dkey);                       /* and what lights up */
             last_desktop_hover = dkey;
-            redraw_all();
         }
         break;
     }
@@ -2238,7 +2470,9 @@ void desktop_run(void)
         {
             clock_minute_shown = stamp;
             refresh_date();
-            redraw_all();
+            /* The clock in the top bar and the widgets: not the windows. */
+            redraw_background(0, 0, screen_width, 80);
+            redraw_background(widgets_x - 12, 80, widgets_w + 24, screen_height - 80);
         }
 
         /* At most ~50 frames a second while the mouse is moving. */
@@ -2248,10 +2482,11 @@ void desktop_run(void)
             last_frame_reset = 0;
         }
 
-        if (needs_render() && timer_ticks() - last_frame >= 2)
+        /* At most 60 frames a second, evenly spaced. */
+        if (needs_render() && timer_ms() - last_frame >= 16)
         {
             render();
-            last_frame = timer_ticks();
+            last_frame = timer_ms();
         }
         else
         {

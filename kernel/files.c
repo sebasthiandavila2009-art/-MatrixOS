@@ -2049,6 +2049,51 @@ static int item_at(struct layout *l)
 }
 
 
+/* What the mouse is over (a button, an item...): the picture only changes when this does. */
+int files_hover_key(struct window *win)
+{
+    struct layout l;
+    int ty;
+
+    if (viewing >= 0)
+        return mouse_in(win->x, win->y, win->w, TITLE_BAR + TOOL_H) ? mouse_x / 8 + mouse_y * 1000 : -1;
+    get_layout(win, &l);
+    ty = l.y + 11;
+    if (menu)
+    {
+        int n = menu_count();
+        if (mouse_in(menu_x, menu_y, 210, n * 36 + 12))
+            return 80 + (mouse_y - menu_y - 6) / 36;
+    }
+    if (mouse_y < l.y)
+        return 1 + mouse_x / 20;                    /* the title bar: its buttons */
+    if (mouse_in(l.nav_x, ty, 44, 38)) return 2001;
+    if (mouse_in(l.nav_x + 44, ty, 44, 38)) return 2002;
+    if (mouse_in(l.view_x, ty, 132, 38)) return 2010 + (mouse_x - l.view_x) / 44;
+    if (mouse_in(l.share_x, ty, 38, 38)) return 2020;
+    if (mouse_in(l.plus_x, ty, 38, 38)) return 2021;
+    if (mouse_y < l.my)
+        return 2000;
+    if (l.side_w && mouse_x < l.x + l.side_w)
+    {
+        for (int i = 0; i < SIDE_ITEMS; i++)
+            if (mouse_in(l.x + 10, side_item_y(&l, i), l.side_w - 20, 33))
+                return 3000 + i;
+        return 3999;
+    }
+    if (l.info_w && mouse_x >= l.x + l.w - l.info_w)
+    {
+        int x = l.x + l.w - l.info_w, pad = 22;
+        int bw = (l.info_w - 2 * pad) / 4, by = l.my + 188 + 76;
+        for (int i = 0; i < 4; i++)
+            if (mouse_in(x + pad + i * bw + (bw - 46) / 2, by, 46, 46))
+                return 4000 + i;
+        return 4999;
+    }
+    int hit = item_at(&l);
+    return hit >= 0 ? 10000 + hit : hit <= -2 ? 20000 - hit : 5000;
+}
+
 /* ========================================
  * Events
  * ======================================== */
@@ -2058,7 +2103,7 @@ void files_event(struct window *win, struct event *e)
     struct layout l;
 
     get_layout(win, &l);
-    desktop_request_redraw();
+    desktop_window_changed(APP_FILES);
 
     if (viewing >= 0)
     {
