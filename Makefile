@@ -53,6 +53,7 @@ $(BUILD)/apps/start.o: apps/start.asm
 
 # Web is the biggest app: built for size, so it fits its 128KB slot.
 $(BUILD)/apps/web.o: CFLAGS := $(filter-out -O2,$(CFLAGS)) -Os
+$(BUILD)/kernel/files.o: CFLAGS := $(filter-out -O2,$(CFLAGS)) -Os
 
 $(BUILD)/apps/%.o: apps/%.c apps/matrix.h include/matrix_abi.h
 	@mkdir -p $(dir $@)

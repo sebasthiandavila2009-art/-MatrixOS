@@ -15,7 +15,7 @@
 #include "../include/ui.h"
 
 struct window windows[WIN_COUNT] = {
-    [APP_FILES]    = { 0, 0, 0, 660, 440, "Files", 0, 0, 0, 0, 0, 0 },
+    [APP_FILES]    = { 0, 0, 0, 1010, 600, "Files", 0, 0, 0, 0, 0, 0 },
     [APP_TERMINAL] = { 0, 0, 0, 680, 420, "Terminal", 0, 0, 0, 0, 0, 0 },
     [APP_SETTINGS] = { 0, 0, 0, 780, 520, "Settings", 0, 0, 0, 0, 0, 0 },
     [APP_HUB]      = { 0, 0, 0, 440, 360, "Matrix Hub", 0, 0, 0, 0, 0, 0 },
@@ -290,7 +290,7 @@ static int window_resizable(int app, int *min_w, int *min_h)
 {
     switch (app)
     {
-    case APP_FILES:    *min_w = 460; *min_h = 300; return 1;
+    case APP_FILES:    *min_w = 560; *min_h = 380; return 1;
     case APP_TERMINAL: *min_w = 420; *min_h = 240; return 1;
     case APP_SETTINGS: *min_w = 780; *min_h = 520; return 1;
     }
