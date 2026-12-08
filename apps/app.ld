@@ -21,4 +21,4 @@ SECTIONS
 }
 
 __image_size = __image_end - 0x40000000;
-ASSERT(__image_size <= 131072, "App too large for its disk slot (128KB)")
+/* Apps over 128KB are installed as files in /System/Apps (MatrixOS 2.0). */

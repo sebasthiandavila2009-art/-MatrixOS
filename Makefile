@@ -51,8 +51,6 @@ $(BUILD)/apps/start.o: apps/start.asm
 	@mkdir -p $(dir $@)
 	$(ASM) -f elf32 $< -o $@
 
-# Web is the biggest app: built for size, so it fits its 128KB slot.
-$(BUILD)/apps/web.o: CFLAGS := $(filter-out -O2,$(CFLAGS)) -Os
 $(BUILD)/kernel/files.o: CFLAGS := $(filter-out -O2,$(CFLAGS)) -Os
 
 $(BUILD)/apps/%.o: apps/%.c apps/matrix.h include/matrix_abi.h
@@ -80,15 +78,54 @@ $(BUILD)/lib/%.o: apps/lib/%.c apps/matrix.h include/matrix_abi.h
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
 
+# JavaScript (QuickJS, MIT licence) and the C library it needs. Floating
+# point on; apps that use them link build/lib/libjs.a before libmatrix.a.
+JS_SOURCES = quickjs libregexp libunicode cutils dtoa
+LIBC_SOURCES = libc math
+JS_CFLAGS = $(filter-out -mno-80387 -Wall -Wextra,$(CFLAGS)) -w -nostdinc \
+            -isystem $(shell $(CC) -print-resource-dir)/include -Iapps/lib/libc/include -Iapps/lib/quickjs \
+            -DCONFIG_VERSION=\"$(shell cat apps/lib/quickjs/VERSION)\"
+JS_OBJECTS = $(patsubst %,$(BUILD)/js/%.o,$(JS_SOURCES)) $(patsubst %,$(BUILD)/libc/%.o,$(LIBC_SOURCES))
+
+$(BUILD)/js/%.o: apps/lib/quickjs/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(JS_CFLAGS) -c $< -o $@
+
+$(BUILD)/libc/%.o: apps/lib/libc/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(JS_CFLAGS) -c $< -o $@
+
+$(BUILD)/lib/libjs.a: $(JS_OBJECTS)
+	@rm -f $@
+	llvm-ar rcs $@ $^
+
+# Apps built with the C library and JavaScript.
+JS_APPS = web
+
+# Web: its document code and the browser objects scripts see (made from webdom_prelude.js).
+$(BUILD)/apps/webdom_prelude.h: apps/webdom_prelude.js tools/js2c.py
+	@mkdir -p $(dir $@)
+	python3 tools/js2c.py $< $@ webdom_prelude
+
+$(BUILD)/apps/webdom.o: apps/webdom.c apps/webdom.h $(BUILD)/apps/webdom_prelude.h
+	@mkdir -p $(dir $@)
+	$(CC) $(JS_CFLAGS) -O2 -I$(BUILD)/apps -c $< -o $@
+
+$(BUILD)/apps/web.app: $(BUILD)/apps/webdom.o
+$(BUILD)/apps/web.app: APP_LIBS = $(BUILD)/apps/webdom.o $(BUILD)/lib/libjs.a
+$(BUILD)/apps/web.o: apps/webdom.h
+$(patsubst %,$(BUILD)/apps/%.o,$(JS_APPS)): CFLAGS := $(JS_CFLAGS) -Os
+$(patsubst %,$(BUILD)/apps/%.app,$(JS_APPS)): $(BUILD)/lib/libjs.a
+
 $(BUILD)/lib/libmatrix.a: $(LIB_OBJECTS)
 	@rm -f $@
 	llvm-ar rcs $@ $^
 
 $(BUILD)/apps/%.app: $(BUILD)/apps/start.o $(BUILD)/apps/%.o $(BUILD)/lib/libmatrix.a apps/app.ld
 	$(LD) -flavor gnu -m elf_i386 -T apps/app.ld -nostdlib -o $(BUILD)/apps/$*.elf \
-		$(BUILD)/apps/start.o $(BUILD)/apps/$*.o $(BUILD)/lib/libmatrix.a
+		$(BUILD)/apps/start.o $(BUILD)/apps/$*.o $(APP_LIBS) $(BUILD)/lib/libmatrix.a
 	$(LD) -flavor gnu -m elf_i386 -T apps/app.ld -nostdlib --oformat binary -o $@ \
-		$(BUILD)/apps/start.o $(BUILD)/apps/$*.o $(BUILD)/lib/libmatrix.a
+		$(BUILD)/apps/start.o $(BUILD)/apps/$*.o $(APP_LIBS) $(BUILD)/lib/libmatrix.a
 
 .PHONY: all run clean reset-disk
 

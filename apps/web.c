@@ -20,8 +20,10 @@
  * be resized and snapped.
  */
 #include "matrix.h"
+#include "webdom.h"
 
 APP_WITH_MEMORY("Web", APP_ICON_WEB, 32);
+void heap_init(void *memory, unsigned int bytes);
 
 static int WIDTH = 900, HEIGHT = 600;    /* the window: it can be resized */
 #define TAB_H     44
@@ -55,6 +57,7 @@ struct box
     u32 color;
     short link;                 /* -1 = not a link */
     int text;                   /* offset into the pool */
+    int node;                   /* its element in the document (scripts), -1 = none */
 };
 
 static struct app_theme theme;
@@ -85,6 +88,7 @@ struct form
 {
     int action;                 /* pool offset of the action address, -1 = this page */
     int post;
+    int node;                   /* the <form> element (scripts) */
 };
 
 struct field
@@ -96,6 +100,7 @@ struct field
     int first_option, options;  /* <select>: option_value/option_text indexes */
     int chosen;
     int label;                  /* <button>'s text, -1 = use value */
+    int node;                   /* its element (scripts), -1 = none */
     char value[VALUE_MAX];
 };
 
@@ -128,6 +133,8 @@ struct webimg
 
 static struct webimg images[MAX_IMAGES];
 static int image_count_on_page;
+static struct webimg saved_images[MAX_IMAGES];  /* the pictures before a script's change */
+static int saved_image_count;
 static int img_fetch_id = -1, img_loading = -1;
 static int relayout_needed = 0;
 static u32 page_memory;             /* app memory from here on belongs to this page */
@@ -161,6 +168,7 @@ struct tab
     int html_ok;
     int uid;                    /* its number at the bridge */
     int bridge;                 /* shown by real Chrome (the bridge), not this engine */
+    int had_js;                 /* its page ran scripts: open it again to get them back */
 };
 static struct tab tabs[MAX_TABS];
 static int tab_count = 1, tab_current = 0;
@@ -201,6 +209,18 @@ static void resolve_link(const char *href, const char *from, char *out, int max)
 static int is_web(const char *p);
 static int is_bookmarked(const char *url);
 static void next_picture(void);
+static void update_timer(void);
+static void dom_sync(void);
+#define SCRIPT_MAX (1536 * 1024)
+static char *script_buf;                /* a script or a page's request, as it arrives */
+static int script_fetch_id = -1;
+static int scripts_waiting = 0;         /* the page's scripts: still to fetch and run */
+static int js_request_id = -1, js_request_num = -1;
+static int page_generation = 0;         /* goes up each time a new page is shown */
+static void go_back(int delta);
+static void remember(const char *where);
+static void load(const char *where, int keep);
+static void load_post(const char *where, int keep, const char *post);
 static void file_page(const char *url, int keep);
 struct webimg;
 static int store_picture(struct webimg *im, u32 mark, unsigned char *data, int length, int keep_data);
@@ -310,6 +330,30 @@ static void gap(int pixels)
     cursor_y += pixels;
 }
 
+/* Which document element the layout is inside (pages with scripts). */
+static int node_stack[256], node_name[256], node_depth;
+static int void_node = -1;
+static int dom_relaying = 0;            /* laying out after a script changed the page */
+
+static int mx_number(const char *tag, int n)
+{
+    const char *m = 0;
+    for (int k = 0; k + 9 <= n; k++)
+        if (tag[k] == 'd' && starts_with(tag + k, "data-mx=\""))
+            m = tag + k + 9;
+    if (!m)
+        return -1;
+    int v = 0;
+    while (*m >= '0' && *m <= '9')
+        v = v * 10 + *m++ - '0';
+    return v;
+}
+
+static int current_node(void)
+{
+    return void_node >= 0 ? void_node : node_depth ? node_stack[node_depth - 1] : -1;
+}
+
 static struct box *add_box(int type, int x, int y, int w, int h, u32 color)
 {
     if (box_count >= MAX_BOXES)
@@ -327,6 +371,7 @@ static struct box *add_box(int type, int x, int y, int w, int h, u32 color)
     b->text = -1;
     b->font = FONT_UI;
     b->underline = 0;
+    b->node = current_node();
     return b;
 }
 
@@ -1222,6 +1267,7 @@ static int new_field(int type, const char *tag, int n)
 
     f->form = (short)current_form;
     f->type = (unsigned char)type;
+    f->node = mx_number(tag, n);
     f->box = -1;
     f->options = 0;
     f->label = -1;
@@ -1273,6 +1319,7 @@ static const char *form_tag(const char *name, const char *tag, int n, int closin
             f->action = attribute_text(tag, n, "action", buf, sizeof(buf)) && buf[0]
                       ? pool_add(buf, str_len(buf)) : -1;
             f->post = attribute(tag, n, "method", buf, sizeof(buf)) && starts_with(buf, "post");
+            f->node = mx_number(tag, n);
             current_form = form_count++;
             new_line();
         }
@@ -1604,6 +1651,18 @@ static void image_tag(const char *tag, int n, struct style *st)
             im->nat_w = im->nat_h = 0;
             im->state = IMG_WAITING;
             im->pic.pixels = 0;
+
+            /* A script changed the page: pictures already here stay. */
+            for (int k = 0; dom_relaying && k < saved_image_count; k++)
+                if ((saved_images[k].state == IMG_READY || saved_images[k].state == IMG_FAILED) &&
+                    str_eq(saved_images[k].url, im->url) && !im->data_len)
+                {
+                    im->nat_w = saved_images[k].nat_w;
+                    im->nat_h = saved_images[k].nat_h;
+                    im->state = saved_images[k].state;
+                    im->pic = saved_images[k].pic;
+                    break;
+                }
         }
     }
 
@@ -2129,9 +2188,12 @@ static void layout(void)
     current_form = -1;
     field_count = 0;
     option_count = 0;
+    node_depth = 0;
+    void_node = -1;
 
     while (*p)
     {
+        void_node = -1;
         if (*p != '<')
         {
             const char *start = p;
@@ -2161,6 +2223,35 @@ static void layout(void)
             nl++;
         int framed = nl > 0 && !is_void(name, nl) && !no_frame(name, nl) && tag[n - 1] != '/';
         struct css_props cp = { 0 };
+
+        /* Pages with scripts: which element this is (data-mx="N"). */
+        if (dom_active() && nl > 0)
+        {
+            int h = 0;
+            for (int k = 0; k < nl; k++)
+                h = h * 31 + lower(name[k]);
+            if (!closing)
+            {
+                int id = mx_number(tag, n);
+                if (is_void(name, nl) || tag[n - 1] == '/')
+                    void_node = id;
+                else if (node_depth < 256)
+                {
+                    node_stack[node_depth] = id;
+                    node_name[node_depth++] = h;
+                    if (IS("textarea") || IS("select") || IS("button") || IS("option"))
+                        void_node = id;
+                }
+            }
+            else
+            {
+                int k = node_depth;
+                while (k > 0 && node_name[k - 1] != h)
+                    k--;
+                if (k > 0)
+                    node_depth = k - 1;
+            }
+        }
 
         if (framed && !closing)
         {
@@ -2441,7 +2532,7 @@ static void layout(void)
         {
             /* A style sheet: fetched after the page, then the page is laid out again. */
             char rel[32], href[IMG_URL], media[32];
-            if (fields_fresh && sheet_count < MAX_SHEETS && attribute(tag, n, "rel", rel, sizeof(rel)) &&
+            if (fields_fresh && !dom_relaying && sheet_count < MAX_SHEETS && attribute(tag, n, "rel", rel, sizeof(rel)) &&
                 contains(rel, "stylesheet") && attribute(tag, n, "href", href, sizeof(href)) && href[0] &&
                 !(attribute(tag, n, "media", media, sizeof(media)) && contains(media, "print")))
                 resolve_link(href, path, sheet_urls[sheet_count++], IMG_URL);
@@ -2689,11 +2780,24 @@ static void shown(const char *where, int keep)
     img_loading = -1;
     img_fetch_id = -1;
     relayout_needed = 0;
+    page_generation++;
+    scripts_waiting = 0;
+    script_fetch_id = -1;
+    js_request_id = -1;
     layout();
 
     if (keep)
         remember(where);
     bookmarked = is_bookmarked(where);
+
+    /* A page with scripts: they run once their files are here (next_picture). */
+    tabs[tab_current].had_js = 0;
+    if (!starts_with(where, "matrix:") && dom_start(page, where))
+    {
+        scripts_waiting = 1;
+        tabs[tab_current].had_js = 1;
+    }
+    update_timer();
 }
 
 /* Escape text for putting inside an HTML page we make ourselves. */
@@ -2772,6 +2876,7 @@ static void load_post(const char *where, int keep, const char *post)
     {
         loading = 0;
         img_loading = -1;
+        dom_stop();
         mem_release(page_memory);
         download = 0;
         page_secure = -1;
@@ -2791,7 +2896,8 @@ static void load_post(const char *where, int keep, const char *post)
         loading = 1;
         loading_remember = keep;
         str_copy(loading_url, target, sizeof(loading_url));
-        set_timer(5);
+        js_request_id = script_fetch_id = -1;   /* the new page's fetch replaced them */
+        update_timer();
         return;
     }
 
@@ -2807,6 +2913,7 @@ static void load_post(const char *where, int keep, const char *post)
         return;
     }
 
+    dom_stop();
     mem_release(page_memory);
     download = 0;
     page_secure = -1;
@@ -2840,6 +2947,20 @@ static void submit(int form, int button)
 {
     static char data[1536];
     char url[URL_MAX];
+
+    if (form < 0)
+        return;                     /* a button outside any form: only scripts use it */
+
+    /* The page's scripts get to see it first (and can stop it). */
+    if (dom_active() && forms[form].node >= 0)
+    {
+        int gen = page_generation;
+        int stopped = dom_submit(forms[form].node);
+        dom_sync();
+        next_picture();
+        if (stopped || gen != page_generation)
+            return;
+    }
 
     data[0] = 0;
 
@@ -2899,7 +3020,8 @@ static void finish_load(void)
         return;
 
     loading = 0;
-    set_timer(bridge_ok == 1 ? 5 : 0);
+    dom_stop();
+    update_timer();
     mem_release(page_memory);       /* the last page's pictures */
     download = 0;
     page_secure = net_security(loading_id, page_security, sizeof(page_security));
@@ -3223,10 +3345,307 @@ static void relayout(void)
 }
 
 /* Start on the next picture still to load (one internet fetch at a time). */
+
+/* ---------- scripts (the document and JavaScript are in webdom.c) ---------- */
+
+
+static void update_timer(void)
+{
+    set_timer(dom_wants_timer() ? 2 : loading ? 5 : 0);
+}
+
+int web_file_read(const char *file, void *buf, int size) { return file_read(file, buf, size); }
+
+int web_file_write(const char *file, const void *data, int size)
+{
+    folder_create("/System/Web/Storage");
+    return file_write(file, data, size);
+}
+
+static int field_of_node(int node)
+{
+    if (node < 0)
+        return -1;
+    for (int i = 0; i < field_count; i++)
+        if (fields[i].node == node)
+            return i;
+    return -1;
+}
+
+int web_field_value(int node, char *out, int max)
+{
+    int i = field_of_node(node);
+    if (i < 0)
+        return -1;
+    str_copy(out, field_value(&fields[i]), max);
+    return 0;
+}
+
+int web_field_set_value(int node, const char *value)
+{
+    int i = field_of_node(node);
+    if (i < 0)
+        return 0;
+    struct field *f = &fields[i];
+    if (f->type == FIELD_SELECT)
+    {
+        for (int k = 0; k < f->options; k++)
+            if (str_eq(pool + option_value[f->first_option + k], value))
+                f->chosen = k;
+    }
+    else
+        str_copy(f->value, value, VALUE_MAX);
+    return 1;
+}
+
+int web_field_checked(int node)
+{
+    int i = field_of_node(node);
+    if (i < 0 || (fields[i].type != FIELD_CHECK && fields[i].type != FIELD_RADIO))
+        return -1;
+    return fields[i].checked;
+}
+
+void web_field_set_checked(int node, int on)
+{
+    int i = field_of_node(node);
+    if (i < 0)
+        return;
+    struct field *f = &fields[i];
+    if (on && f->type == FIELD_RADIO && f->name >= 0)
+        for (int j = 0; j < field_count; j++)
+            if (fields[j].type == FIELD_RADIO && fields[j].form == f->form && fields[j].name >= 0 &&
+                str_eq(pool + fields[j].name, pool + f->name))
+                fields[j].checked = 0;
+    f->checked = (unsigned char)(on != 0);
+}
+
+int web_focus_node(int node)
+{
+    int i = field_of_node(node);
+    if (i >= 0 && (fields[i].type == FIELD_TEXT || fields[i].type == FIELD_PASSWORD || fields[i].type == FIELD_TEXTAREA))
+    {
+        focus = i;
+        editing = 0;
+        return 1;
+    }
+    return 0;
+}
+
+void web_scroll_to(int node)
+{
+    for (int i = 0; i < box_count; i++)
+        if (boxes[i].node == node)
+        {
+            scroll = boxes[i].y - BAR_H - 20;
+            if (scroll > content_h - HEIGHT) scroll = content_h - HEIGHT;
+            if (scroll < 0) scroll = 0;
+            return;
+        }
+}
+
+/* A script changed the page: write it out again and lay it out. */
+static void dom_relayout(void)
+{
+    for (int i = 0; i < field_count; i++)
+        if (fields[i].node >= 0)
+            dom_field_sync(fields[i].node, field_value(&fields[i]), fields[i].checked);
+    int focus_node = focus >= 0 && focus < field_count ? fields[focus].node : -1;
+
+    for (int i = 0; i < image_count_on_page; i++)
+        saved_images[i] = images[i];
+    saved_image_count = image_count_on_page;
+
+    dom_serialize(page, MAX_PAGE);
+    dom_relaying = 1;
+    fields_fresh = 1;
+    relayout();
+    dom_relaying = 0;
+    focus = field_of_node(focus_node);
+
+    const char *t = dom_title();
+    if (t)
+        str_copy(title, t, sizeof(title));
+}
+
+static void replace_fragment(char *url, const char *hash)
+{
+    for (int i = 0; url[i]; i++)
+        if (url[i] == '#')
+        {
+            url[i] = 0;
+            break;
+        }
+    if (hash[1])
+        str_append(url, hash, URL_MAX);
+}
+
+/* What the page's scripts asked for, once they've finished running. */
+static void dom_sync(void)
+{
+    if (!dom_active())
+        return;
+
+    const char *nav = dom_take_navigation();
+    if (nav)
+    {
+        static char where[URL_MAX + 1600];
+        str_copy(where, nav, sizeof(where));
+
+        if (starts_with(where, "#push ") || starts_with(where, "#replace "))
+        {
+            const char *url = where + (where[1] == 'p' ? 6 : 9);
+            if (where[1] == 'p')
+                remember(url);
+            else if (history_pos >= 0)
+                str_copy(history[history_pos], url, URL_MAX);
+            str_copy(path, url, sizeof(path));
+        }
+        else if (str_eq(where, "#back"))
+            go_back(-1);
+        else if (str_eq(where, "#forward"))
+            go_back(1);
+        else if (where[0] == '#')
+            replace_fragment(path, where);
+        else if (starts_with(where, "POST "))
+        {
+            char *body = where + 5;
+            while (*body && *body != '\n')
+                body++;
+            if (*body)
+                *body++ = 0;
+            load_post(where + 5, 1, body);
+            return;
+        }
+        else
+        {
+            load(where, 1);
+            return;
+        }
+    }
+
+    if (dom_dirty())
+        dom_relayout();
+    update_timer();
+}
+
+/* The page's own internet requests (fetch, XMLHttpRequest), one at a time. */
+static void start_js_request(void)
+{
+    if (js_request_id >= 0 || loading || img_loading >= 0 || sheet_fetch_id >= 0 || script_fetch_id >= 0 || scripts_waiting)
+        return;
+
+    for (;;)
+    {
+        int id;
+        const char *method, *body;
+        const char *url = dom_next_request(&id, &method, &body);
+        if (!url)
+            return;
+
+        char where[URL_MAX];
+        resolve_link(url, path, where, sizeof(where));
+        if (is_web(where))
+        {
+            js_request_id = str_eq(method, "POST") ? net_post(where, body ? body : "") : net_fetch(where);
+            js_request_num = id;
+            if (js_request_id >= 0)
+                return;
+            dom_request_done(id, 0, where, "", 0, 0);
+        }
+        else
+        {
+            int n = file_read(where, script_buf, SCRIPT_MAX);
+            dom_request_done(id, n >= 0 ? 200 : 404, where, contains(where, ".json") ? "application/json" : "text/plain",
+                             script_buf, n);
+        }
+        dom_sync();
+    }
+}
+
+static void js_request_arrived(void)
+{
+    struct app_fetch_info info;
+    int n = 0;
+
+    net_result(js_request_id, &info, 0, 0);
+    if (info.state == FETCH_LOADING)
+        return;
+    if (info.state == FETCH_DONE)
+        n = net_result(js_request_id, &info, script_buf, SCRIPT_MAX);
+    js_request_id = -1;
+    dom_request_done(js_request_num, info.state == FETCH_DONE ? info.status : 0, info.url, info.type,
+                     script_buf, n > 0 ? n : 0);
+    dom_sync();
+    next_picture();
+}
+
+static void script_arrived(void)
+{
+    struct app_fetch_info info;
+    int n = -1;
+
+    net_result(script_fetch_id, &info, 0, 0);
+    if (info.state == FETCH_LOADING)
+        return;
+    if (info.state == FETCH_DONE && info.status < 400)
+        n = net_result(script_fetch_id, &info, script_buf, SCRIPT_MAX);
+    script_fetch_id = -1;
+    dom_script_arrived(script_buf, n);
+    next_picture();
+}
+
+/* The page's scripts: fetch them (one at a time), then run them all. 1 = still busy. */
+static int scripts_step(void)
+{
+    if (!scripts_waiting)
+        return 0;
+    if (script_fetch_id >= 0)
+        return 1;
+
+    const char *u;
+    while ((u = dom_next_script_url()))
+    {
+        char where[URL_MAX];
+        resolve_link(u, path, where, sizeof(where));
+        if (is_web(where))
+        {
+            script_fetch_id = net_fetch(where);
+            if (script_fetch_id >= 0)
+                return 1;
+            dom_script_arrived(0, -1);
+        }
+        else
+        {
+            int n = file_read(where, script_buf, SCRIPT_MAX);
+            dom_script_arrived(script_buf, n);
+        }
+    }
+
+    scripts_waiting = 0;
+    int gen = page_generation;
+    dom_run_scripts();
+    if (!dom_active() || gen != page_generation)
+        return 1;
+    dom_relayout();                 /* now every element has its number */
+    dom_sync();
+    return gen != page_generation;
+}
+
 static void next_picture(void)
 {
-    if (loading || img_loading >= 0 || sheet_fetch_id >= 0)
+    if (loading || img_loading >= 0 || sheet_fetch_id >= 0 || js_request_id >= 0)
         return;
+
+    /* Scripts first: they can change everything. */
+    if (scripts_step())
+        return;
+    if (dom_active() && dom_next_request(&(int){0}, &(const char *){0}, &(const char *){0}))
+    {
+        start_js_request();
+        if (js_request_id >= 0)
+            return;
+    }
 
     /* Style sheets first: they change how everything looks. */
     while (sheet_next < sheet_count)
@@ -3298,6 +3717,7 @@ static void next_picture(void)
     /* All done. */
     if (relayout_needed)
         relayout();
+    start_js_request();
 }
 
 /* A style sheet arrived from the internet. */
@@ -3669,7 +4089,7 @@ static void show_tab(int i)
         return;
     }
 
-    if (t->html_ok)
+    if (t->html_ok && !t->had_js)
     {
         mem_release(page_memory);
         download = 0;
@@ -4727,6 +5147,32 @@ static void click(int x, int y)
         return;
     }
 
+    /* Pages with scripts: the element clicked hears about it first. */
+    if (dom_active() && !scripts_waiting)
+    {
+        int node = -1;
+        for (int pass = 0; pass < 2 && node < 0; pass++)
+            for (int i = box_count - 1; i >= 0; i--)
+            {
+                struct box *b = &boxes[i];
+                if (b->node >= 0 && (pass == 1 || b->type != BOX_BACK) &&
+                    inside(x, y, b->x - 2, b->y - scroll - 2, b->w + 4, b->h + 4))
+                {
+                    node = b->node;
+                    break;
+                }
+            }
+        if (node >= 0)
+        {
+            int gen = page_generation;
+            int stopped = dom_click(node);
+            dom_sync();
+            next_picture();
+            if (stopped || gen != page_generation)
+                return;
+        }
+    }
+
     editing = 0;
     focus = -1;
 
@@ -4819,7 +5265,10 @@ static void field_key(int k)
     int n = str_len(f->value);
 
     if (k == '\n' && f->type != FIELD_TEXTAREA)
-        submit(f->form, -1);
+    {
+        if (f->form >= 0)
+            submit(f->form, -1);       /* a box outside any form: Enter does nothing */
+    }
     else if (k == 27)
         focus = -1;
     else if (k == '\t')
@@ -4934,8 +5383,35 @@ static void key(int k)
 
     if (focus >= 0 && focus < field_count && !editing)
     {
+        int node = fields[focus].node, gen = page_generation;
+
+        if (dom_active() && node >= 0)
+        {
+            int stopped = dom_key(node, k);
+            dom_sync();
+            if (stopped || gen != page_generation || focus < 0 || focus >= field_count)
+                return;
+        }
+        char before[VALUE_MAX];
+        str_copy(before, fields[focus].value, sizeof(before));
         field_key(k);
+        if (dom_active() && gen == page_generation && focus >= 0 && focus < field_count &&
+            fields[focus].node == node && node >= 0 && !str_eq(before, fields[focus].value))
+        {
+            dom_input(node);
+            dom_sync();
+            next_picture();
+        }
         return;
+    }
+
+    if (dom_active() && !editing)
+    {
+        int gen = page_generation;
+        int stopped = dom_key(-1, k);
+        dom_sync();
+        if (stopped || gen != page_generation)
+            return;
     }
 
     if (editing)
@@ -5011,8 +5487,14 @@ int main(void)
     /* Room to keep each tab's page. */
     for (int i = 0; i < MAX_TABS; i++)
         tabs[i].html = mem_alloc(MAX_PAGE + 1);
-    frame_buf = mem_alloc(FRAME_MAX);
+    script_buf = mem_alloc(SCRIPT_MAX + 1);
     tabs[0].uid = cur_uid;
+
+    /* JavaScript's memory. */
+    u32 heap = 11u << 20;
+    if (mem_free() < heap + (6u << 20))
+        heap = mem_free() > (8u << 20) ? mem_free() - (6u << 20) : mem_free() / 2;
+    heap_init(mem_alloc(heap), heap);
     page_memory = mem_mark();
 
     /* Opened with a page (double-clicked in Files)? Show that. */
@@ -5020,26 +5502,8 @@ int main(void)
     if (get_arg(start, sizeof(start)) <= 0)
         str_copy(start, HOME, sizeof(start));
 
-    /* Is the Chrome bridge running on the computer this runs on? */
-    if (str_eq(start, HOME) || is_web(start))
-    {
-        cur_bridge = 1;                     /* "Connecting to Chrome..." meanwhile */
-        bridge_hello = net_fetch(BRIDGE "/hello");
-        bridge_asked = ticks();
-        set_timer(5);
-        if (bridge_hello < 0)
-        {
-            bridge_ok = 0;
-            cur_bridge = 0;
-            set_timer(0);
-            load(start, 1);
-        }
-    }
-    else
-    {
-        bridge_ok = 0;
-        load(start, 1);
-    }
+    bridge_ok = 0;
+    load(start, 1);
     draw();
 
     for (;;)
@@ -5113,8 +5577,10 @@ int main(void)
                 if (bridge_ok != 1)
                     set_timer(0);
             }
-            else if (frame_fetch >= 0 && e.key == frame_fetch)
-                frame_arrived();
+            else if (script_fetch_id >= 0 && e.key == script_fetch_id)
+                script_arrived();
+            else if (js_request_id >= 0 && e.key == js_request_id)
+                js_request_arrived();
             else if (loading && e.key == loading_id)
                 finish_load();
             else if (sheet_fetch_id >= 0 && e.key == sheet_fetch_id)
@@ -5125,25 +5591,14 @@ int main(void)
             break;
 
         case EVENT_APP_TIMER:
-            if (bridge_hello >= 0 && ticks() - bridge_asked > 250)
+            if (dom_wants_timer())
             {
-                /* No answer: this engine shows the pages. */
-                bridge_hello = -1;
-                bridge_ok = 0;
-                cur_bridge = 0;
-                set_timer(0);
-                load(start, 1);
+                dom_tick();
+                dom_sync();
+                next_picture();
+                start_js_request();
             }
-            if (frame_fetch >= 0 && ticks() - frame_sent > 1500)
-            {
-                frame_fetch = -1;           /* lost: ask again */
-                if (++bridge_failures >= 3)
-                    bridge_lost();
-            }
-            if (bridge_ok == 1 && frame_fetch < 0 && (close_count || (cur_bridge && ticks() - frame_sent >= 6)))
-                bridge_send();
-            if (loading || cur_bridge || bridge_hello >= 0)
-                draw();                     /* progress */
+            draw();
             break;
         }
     }
