@@ -371,6 +371,7 @@ static struct box *add_box(int type, int x, int y, int w, int h, u32 color)
     b->text = -1;
     b->font = FONT_UI;
     b->underline = 0;
+    b->pad = 0;                 /* backgrounds: corner radius + 1 (0 = the usual 6) */
     b->node = current_node();
     return b;
 }
@@ -712,14 +713,27 @@ static int attribute_text(const char *tag, int n, const char *name, char *out, i
  * display: none, color, background(-color), font-weight, font-style,
  * font-size (big or not), text-decoration, text-align, visibility: hidden.
  */
+#define TRACKS 12
+
 struct css_props
 {
-    signed char display;        /* 0 not set, 1 none, 2 block, 3 inline */
+    signed char display;        /* 0 not set, 1 none, 2 block, 3 inline, 4 flex (a row), 5 grid */
     signed char bold, italic, underline;    /* 0 not set, 1 on, 2 off */
     signed char align;          /* 0 not set, 1 left, 2 center, 3 right */
     signed char big;            /* 0 not set, 1 larger, 2 heading size */
     unsigned char has_color, has_bg;
     u32 color, bg;
+
+    /* Boxes (MatrixOS 2.0). Lengths in pixels; *_pct: a percentage instead. */
+    short width, max_width, basis;
+    unsigned char width_pct, max_pct, basis_pct, has_width, has_max, has_basis;
+    signed char pad[4];         /* top right bottom left, -1 = not set */
+    unsigned char has_pad, margin_auto, radius, has_radius;
+    unsigned char has_border, wrap, column, justify, gap, has_gap, grow;
+    u32 border;
+    signed char grid_n;         /* columns (0 = as many as fit grid_min) */
+    short grid_min;
+    short track[TRACKS];        /* > 0 pixels, < 0 fr units */
 };
 
 struct css_rule
@@ -727,6 +741,7 @@ struct css_rule
     char tag[12];
     char cls[2][28];
     char id[28];
+    char a_tag[12], a_cls[28], a_id[28];    /* "A B": the element must be inside one like A */
     struct css_props p;
 };
 
@@ -861,6 +876,105 @@ static int font_size_class(const char *v, int n)
 }
 
 /* "color: red; display: none" -> props. */
+/* "12px" "1.5em" "2rem" "50%" "0" -> pixels (or the percentage, *pct = 1). -9999: not a length. */
+static int css_length(const char *v, int vl, int *pct)
+{
+    int whole = 0, frac = 0, fdig = 0, k = 0, neg = 0, any = 0;
+
+    *pct = 0;
+    if (k < vl && v[k] == '-') { neg = 1; k++; }
+    for (; k < vl && v[k] >= '0' && v[k] <= '9'; k++) { whole = whole * 10 + v[k] - '0'; any = 1; if (whole > 100000) whole = 100000; }
+    if (k < vl && v[k] == '.')
+        for (k++; k < vl && v[k] >= '0' && v[k] <= '9'; k++)
+            if (fdig < 2) { frac = frac * 10 + v[k] - '0'; fdig++; any = 1; }
+    if (!any)
+        return starts_with(v, "auto") ? -9998 : -9999;
+    while (fdig < 2) { frac *= 10; fdig++; }
+    int hundredths = whole * 100 + frac;
+    int px;
+    if (k < vl && v[k] == '%') { *pct = 1; px = hundredths / 100; }
+    else if (k + 1 < vl && (v[k] == 'e' || v[k] == 'r') && (v[k + 1] == 'm' || v[k + 1] == 'e'))
+        px = hundredths * 16 / 100;                     /* em / rem */
+    else if (k + 1 < vl && v[k] == 'v' && v[k + 1] == 'w')
+    {
+        *pct = 1;
+        px = hundredths / 100;
+    }
+    else if (k + 1 < vl && v[k] == 'c' && v[k + 1] == 'h')
+        px = hundredths * 8 / 100;
+    else if (k + 1 < vl && v[k] == 'p' && v[k + 1] == 't')
+        px = hundredths * 4 / 300;
+    else
+        px = hundredths / 100;
+    return neg ? -px : px;
+}
+
+/* The next word of a value ("10px 20px"): its start and length. */
+static int css_word(const char *v, int vl, int *k, int *len)
+{
+    while (*k < vl && (is_space(v[*k]) || v[*k] == ','))
+        (*k)++;
+    if (*k >= vl)
+        return 0;
+    int s = *k, par = 0;
+    while (*k < vl && ((!is_space(v[*k]) && v[*k] != ',') || par))
+    {
+        if (v[*k] == '(') par++;
+        if (v[*k] == ')' && par) par--;
+        (*k)++;
+    }
+    *len = *k - s;
+    *k = s;
+    return 1;
+}
+
+static void css_tracks(const char *v, int vl, struct css_props *p)
+{
+    int k = 0, len, n = 0;
+
+    p->grid_n = 0;
+    p->grid_min = 0;
+    while (n < TRACKS && css_word(v, vl, &k, &len))
+    {
+        const char *w = v + k;
+        if (starts_with(w, "repeat("))
+        {
+            /* repeat(3, 1fr) / repeat(auto-fill, minmax(200px, 1fr)) */
+            const char *a = w + 7;
+            int pct;
+            if (starts_with(a, "auto-fill") || starts_with(a, "auto-fit"))
+            {
+                const char *m = a;
+                while (m < w + len && !(*m >= '0' && *m <= '9'))
+                    m++;
+                int min = css_length(m, (int)(w + len - m), &pct);
+                p->grid_min = (short)(min > 40 && !pct ? min : 200);
+                p->grid_n = 0;
+                return;
+            }
+            int count = 0;
+            while (*a >= '0' && *a <= '9') count = count * 10 + *a++ - '0';
+            while (*a == ',' || *a == ' ') a++;
+            int t = -1;
+            if (!starts_with(a, "minmax"))
+            {
+                int l = css_length(a, (int)(w + len - a), &pct);
+                if (l > 0 && !pct && !contains(a, "fr")) t = l;
+            }
+            for (int i = 0; i < count && n < TRACKS; i++)
+                p->track[n++] = (short)t;
+        }
+        else
+        {
+            int pct, l = css_length(w, len, &pct);
+            int fr = len > 2 && w[len - 2] == 'f' && w[len - 1] == 'r';
+            p->track[n++] = (short)(fr || l <= 0 || pct || starts_with(w, "minmax") || starts_with(w, "auto") ? -1 : l);
+        }
+        k += len;
+    }
+    p->grid_n = (signed char)n;
+}
+
 static void parse_decls(const char *d, int n, struct css_props *p)
 {
     int i = 0;
@@ -906,10 +1020,118 @@ static void parse_decls(const char *d, int n, struct css_props *p)
         int nl = ne - ns, vl = ve - vs;
         #define PROP(s) (nl == str_len(s) && starts_with(name, s))
 
+        int pct;
         if (PROP("display"))
             p->display = starts_with(v, "none") ? 1 : (starts_with(v, "inline") ? 3 :
-                         (starts_with(v, "block") || starts_with(v, "flex") || starts_with(v, "grid") ||
-                          starts_with(v, "list-item") || starts_with(v, "table")) ? 2 : p->display);
+                         starts_with(v, "flex") ? 4 : starts_with(v, "grid") ? 5 :
+                         (starts_with(v, "block") || starts_with(v, "list-item") || starts_with(v, "table")) ? 2 : p->display);
+        else if (PROP("flex-direction"))
+            p->column = (unsigned char)(starts_with(v, "column") ? 1 : 2);
+        else if (PROP("flex-wrap"))
+            p->wrap = (unsigned char)(starts_with(v, "wrap") ? 1 : 2);
+        else if (PROP("flex-flow"))
+        {
+            if (contains(v, "column")) p->column = 1; else if (contains(v, "row")) p->column = 2;
+            if (contains(v, "nowrap")) p->wrap = 2; else if (contains(v, "wrap")) p->wrap = 1;
+        }
+        else if (PROP("justify-content"))
+            p->justify = (unsigned char)(contains(v, "center") ? 2 : contains(v, "between") || contains(v, "around") ||
+                                         contains(v, "evenly") ? 3 : contains(v, "end") ? 4 : 1);
+        else if (PROP("gap") || PROP("column-gap") || PROP("grid-gap") || PROP("grid-column-gap"))
+        {
+            int k = 0, len;
+            if (PROP("gap") && css_word(v, vl, &k, &len) && k + len < vl)
+            {
+                k += len;                       /* gap: rows columns */
+                css_word(v, vl, &k, &len);
+            }
+            int g = css_length(v + k, vl - k, &pct);
+            if (g >= 0 && !pct) { p->gap = (unsigned char)(g > 80 ? 80 : g); p->has_gap = 1; }
+        }
+        else if (PROP("grid-template-columns"))
+            css_tracks(v, vl, p);
+        else if (PROP("width") || PROP("max-width") || PROP("flex-basis") || PROP("min-width"))
+        {
+            int l = css_length(v, vl, &pct);
+            if (l > 0 && l < 4000)
+            {
+                if (PROP("width")) { p->width = (short)l; p->width_pct = (unsigned char)pct; p->has_width = 1; }
+                else if (PROP("max-width")) { p->max_width = (short)l; p->max_pct = (unsigned char)pct; p->has_max = 1; }
+                else if (PROP("flex-basis")) { p->basis = (short)l; p->basis_pct = (unsigned char)pct; p->has_basis = 1; }
+            }
+        }
+        else if (PROP("flex-grow"))
+            p->grow = (unsigned char)(v[0] >= '1' && v[0] <= '9' ? 1 : 2);
+        else if (PROP("flex"))
+        {
+            p->grow = (unsigned char)((v[0] >= '1' && v[0] <= '9') || starts_with(v, "auto") ? 1 : 2);
+            /* flex: 0 0 240px -> the last word is the size */
+            int k = 0, len, last = -1, last_len = 0;
+            while (css_word(v, vl, &k, &len)) { last = k; last_len = len; k += len; }
+            if (last >= 0)
+            {
+                int l = css_length(v + last, last_len, &pct);
+                int unit = last_len > 0 && (v[last + last_len - 1] == 'x' || v[last + last_len - 1] == '%' ||
+                                            v[last + last_len - 1] == 'm');
+                if (l > 0 && unit) { p->basis = (short)l; p->basis_pct = (unsigned char)pct; p->has_basis = 1; }
+            }
+        }
+        else if (PROP("padding") || PROP("padding-top") || PROP("padding-right") || PROP("padding-bottom") ||
+                 PROP("padding-left") || PROP("padding-inline") || PROP("padding-block"))
+        {
+            int val[4], cnt = 0, k = 0, len;
+            while (cnt < 4 && css_word(v, vl, &k, &len))
+            {
+                int l = css_length(v + k, len, &pct);
+                val[cnt++] = l < 0 || pct ? 0 : l > 100 ? 100 : l;
+                k += len;
+            }
+            if (!cnt) continue;
+            if (!p->has_pad)
+                for (int q = 0; q < 4; q++) p->pad[q] = -1;
+            p->has_pad = 1;
+            if (PROP("padding"))
+            {
+                int t = val[0], r = cnt > 1 ? val[1] : t, b = cnt > 2 ? val[2] : t, l = cnt > 3 ? val[3] : r;
+                p->pad[0] = (signed char)t; p->pad[1] = (signed char)r; p->pad[2] = (signed char)b; p->pad[3] = (signed char)l;
+            }
+            else if (PROP("padding-inline")) { p->pad[1] = p->pad[3] = (signed char)val[0]; if (cnt > 1) p->pad[1] = (signed char)val[1]; }
+            else if (PROP("padding-block")) { p->pad[0] = p->pad[2] = (signed char)val[0]; if (cnt > 1) p->pad[2] = (signed char)val[1]; }
+            else p->pad[PROP("padding-top") ? 0 : PROP("padding-right") ? 1 : PROP("padding-bottom") ? 2 : 3] = (signed char)val[0];
+        }
+        else if (PROP("margin") || PROP("margin-inline"))
+        {
+            /* Only "auto" on both sides matters: centred. */
+            int k = 0, len, words[4], cnt = 0;
+            while (cnt < 4 && css_word(v, vl, &k, &len))
+            {
+                words[cnt++] = starts_with(v + k, "auto");
+                k += len;
+            }
+            if (cnt == 1 || (PROP("margin-inline") && cnt == 1)) p->margin_auto = (unsigned char)words[0];
+            else if (cnt >= 2) p->margin_auto = (unsigned char)(words[1] && (cnt < 4 || words[3]));
+        }
+        else if (PROP("margin-left") || PROP("margin-right"))
+        {
+            if (starts_with(v, "auto")) p->margin_auto = 1;
+        }
+        else if (PROP("border-radius"))
+        {
+            int l = css_length(v, vl, &pct);
+            if (l >= 0) { p->radius = (unsigned char)(pct ? 24 : l > 40 ? 40 : l); p->has_radius = 1; }
+        }
+        else if (PROP("border") || PROP("border-top") || PROP("border-bottom") || PROP("outline"))
+        {
+            u32 c;
+            int k = 0, len;
+            if (starts_with(v, "none") || starts_with(v, "0"))
+                continue;
+            while (css_word(v, vl, &k, &len))
+            {
+                if (parse_color(v + k, len, &c)) { p->border = c; p->has_border = PROP("border") ? 1 : 2; break; }
+                k += len;
+            }
+        }
         else if (PROP("visibility"))
         {
             if (starts_with(v, "hidden"))
@@ -986,26 +1208,51 @@ static void merge_props(struct css_props *to, const struct css_props *from)
     if (from->big) to->big = from->big;
     if (from->has_color) { to->has_color = 1; to->color = from->color; }
     if (from->has_bg) { to->has_bg = 1; to->bg = from->bg; }
+    if (from->has_width) { to->has_width = 1; to->width = from->width; to->width_pct = from->width_pct; }
+    if (from->has_max) { to->has_max = 1; to->max_width = from->max_width; to->max_pct = from->max_pct; }
+    if (from->has_basis) { to->has_basis = 1; to->basis = from->basis; to->basis_pct = from->basis_pct; }
+    if (from->has_pad)
+    {
+        if (!to->has_pad)
+            for (int q = 0; q < 4; q++) to->pad[q] = -1;
+        to->has_pad = 1;
+        for (int q = 0; q < 4; q++)
+            if (from->pad[q] >= 0) to->pad[q] = from->pad[q];
+    }
+    if (from->margin_auto) to->margin_auto = from->margin_auto;
+    if (from->has_radius) { to->has_radius = 1; to->radius = from->radius; }
+    if (from->has_border) { to->has_border = from->has_border; to->border = from->border; }
+    if (from->wrap) to->wrap = from->wrap;
+    if (from->grow) to->grow = from->grow;
+    if (from->column) to->column = from->column;
+    if (from->justify) to->justify = from->justify;
+    if (from->has_gap) { to->has_gap = 1; to->gap = from->gap; }
+    if (from->grid_n || from->grid_min)
+    {
+        to->grid_n = from->grid_n;
+        to->grid_min = from->grid_min;
+        for (int q = 0; q < TRACKS; q++) to->track[q] = from->track[q];
+    }
 }
 
 /* One simple selector ("div.note", ".x", "#main", "p") -> a rule; 0 if it isn't simple. */
-static int parse_selector(const char *s, int n, struct css_rule *r)
+/* One compound ("div.card#main") into tag / classes / id. 0 = can't use it. */
+static int parse_compound(const char *s, int n, char *tag, char cls[][28], int max_cls, char *id)
 {
-    while (n > 0 && is_space(*s)) { s++; n--; }
-    while (n > 0 && is_space(s[n - 1])) n--;
-    if (n <= 0)
-        return 0;
-
-    r->tag[0] = r->cls[0][0] = r->cls[1][0] = r->id[0] = 0;
     int i = 0, classes = 0;
 
+    tag[0] = id[0] = 0;
+    for (int k = 0; k < max_cls; k++)
+        cls[k][0] = 0;
+    if (n <= 0)
+        return 0;
     while (i < n)
     {
         char kind = 't';
         if (s[i] == '.' || s[i] == '#')
             kind = s[i++];
         else if (i > 0)
-            return 0;
+            return 0;               /* :hover, [attr], ::before...: not used */
 
         int st = i;
         while (i < n && ((s[i] >= 'a' && s[i] <= 'z') || (s[i] >= 'A' && s[i] <= 'Z') ||
@@ -1013,13 +1260,9 @@ static int parse_selector(const char *s, int n, struct css_rule *r)
             i++;
         int len = i - st;
         if (len <= 0)
-        {
-            if (kind == 't' && s[i] == '*' && n == 1)
-                return 0;               /* "*": everything; not worth it */
             return 0;
-        }
 
-        char *to = kind == 't' ? r->tag : kind == '#' ? r->id : classes < 2 ? r->cls[classes++] : 0;
+        char *to = kind == 't' ? tag : kind == '#' ? id : classes < max_cls ? cls[classes++] : 0;
         int max = kind == 't' ? 12 : 28;
         if (!to || len >= max)
             return 0;
@@ -1027,8 +1270,85 @@ static int parse_selector(const char *s, int n, struct css_rule *r)
             to[k] = (char)lower(s[st + k]);
         to[len] = 0;
     }
+    return 1;
+}
 
-    /* html, body: the page background lives there. */
+static int parse_selector(const char *s, int n, struct css_rule *r)
+{
+    while (n > 0 && is_space(*s)) { s++; n--; }
+    while (n > 0 && is_space(s[n - 1])) n--;
+    if (n <= 0)
+        return 0;
+
+    /* The last compound is the element; the one before it (if any) an ancestor. */
+    int end = n, start = n;
+    while (start > 0 && !is_space(s[start - 1]) && s[start - 1] != '>' && s[start - 1] != '+' && s[start - 1] != '~')
+        start--;
+    if (!parse_compound(s + start, end - start, r->tag, r->cls, 2, r->id))
+        return 0;
+
+    r->a_tag[0] = r->a_cls[0] = r->a_id[0] = 0;
+    int k = start;
+    while (k > 0 && (is_space(s[k - 1]) || s[k - 1] == '>'))
+        k--;
+    if (k > 0)
+    {
+        if (s[k - 1] == '+' || s[k - 1] == '~')
+            return 0;               /* siblings: not followed */
+        int a_end = k;
+        while (k > 0 && !is_space(s[k - 1]) && s[k - 1] != '>' && s[k - 1] != '+' && s[k - 1] != '~')
+            k--;
+        char cls[1][28];
+        if (!parse_compound(s + k, a_end - k, r->a_tag, cls, 1, r->a_id))
+            return 0;
+        str_copy(r->a_cls, cls[0], sizeof(r->a_cls));
+        if (!r->a_tag[0] && !r->a_cls[0] && !r->a_id[0])
+            return 0;
+        /* "html body", "body .x": every element is inside those. */
+        if (!r->a_cls[0] && !r->a_id[0] && (str_eq(r->a_tag, "html") || str_eq(r->a_tag, "body")))
+            r->a_tag[0] = 0;
+    }
+    return 1;
+}
+
+/* "(min-width: 768px) and (max-width: 1200px)", "screen", "print"... */
+static const char *strstr_local(const char *h, const char *w)
+{
+    for (; *h; h++)
+        if (starts_with(h, w))
+            return h;
+    return 0;
+}
+
+static int media_matches(const char *c, int n)
+{
+    char q[160];
+    int k = n < 159 ? n : 159;
+    for (int i = 0; i < k; i++)
+        q[i] = (char)lower(c[i]);
+    q[k] = 0;
+    int room = WIDTH - side_w();
+
+    if (contains(q, "print") && !contains(q, "screen"))
+        return 0;
+    if (contains(q, "prefers-color-scheme"))
+        return contains(q, "dark") ? !theme.light : theme.light;
+    if (contains(q, "prefers-reduced-motion") || contains(q, "hover: none") || contains(q, "pointer: coarse") ||
+        contains(q, "orientation: portrait"))
+        return 0;
+    for (const char *p = q; (p = strstr_local(p, "width")); p += 5)
+    {
+        int is_min = p >= q + 4 && starts_with(p - 4, "min-");
+        int is_max = p >= q + 4 && starts_with(p - 4, "max-");
+        const char *v = p + 5;
+        while (*v == ':' || *v == ' ')
+            v++;
+        int pct, px = css_length(v, str_len(v), &pct);
+        if (px <= 0 || pct)
+            continue;
+        if (is_min && room < px) return 0;
+        if (is_max && room > px) return 0;
+    }
     return 1;
 }
 
@@ -1060,9 +1380,22 @@ static void parse_css(const char *t, int n)
 
         if (t[i] == '@')
         {
-            /* @media, @font-face ...: skip the whole block (or the statement). */
+            /* @media for this window's width: its rules count. Other @ blocks: skipped. */
+            int at = i;
             while (i < n && t[i] != '{' && t[i] != ';')
                 i++;
+            if (i < n && t[i] == '{' && starts_with(t + at, "@media") && media_matches(t + at + 6, i - at - 6))
+            {
+                int nest = 0, start = i + 1;
+                for (; i < n; i++)
+                {
+                    if (t[i] == '{') nest++;
+                    else if (t[i] == '}' && --nest == 0) break;
+                }
+                parse_css(t + start, i - start);
+                i++;
+                continue;
+            }
             if (i < n && t[i] == '{')
             {
                 int nest = 0;
@@ -1094,7 +1427,10 @@ static void parse_css(const char *t, int n)
         struct css_props props = { 0 };
         parse_decls(t + dec, dec_end - dec, &props);
         if (!props.display && !props.bold && !props.italic && !props.underline && !props.align &&
-            !props.big && !props.has_color && !props.has_bg)
+            !props.big && !props.has_color && !props.has_bg && !props.has_width && !props.has_max &&
+            !props.has_basis && !props.has_pad && !props.margin_auto && !props.has_radius &&
+            !props.has_border && !props.wrap && !props.column && !props.justify && !props.has_gap && !props.grow &&
+            !props.grid_n && !props.grid_min)
             continue;
 
         /* "a, b, c { }": each selector on its own. */
@@ -1161,6 +1497,8 @@ static int has_class(const char *list, const char *word)
 }
 
 /* What CSS says about this element (tag name, then the tag's text for its attributes). */
+static int inside_like(const char *a_tag, const char *a_cls, const char *a_id);
+
 static void element_props(const char *name, int name_len, const char *tag, int n, struct css_props *out)
 {
     char cls[160], id[40], st[512];
@@ -1181,6 +1519,8 @@ static void element_props(const char *name, int name_len, const char *tag, int n
         if (rule->cls[0][0] && (!have_cls || !has_class(cls, rule->cls[0])))
             continue;
         if (rule->cls[1][0] && (!have_cls || !has_class(cls, rule->cls[1])))
+            continue;
+        if ((rule->a_tag[0] || rule->a_cls[0] || rule->a_id[0]) && !inside_like(rule->a_tag, rule->a_cls, rule->a_id))
             continue;
         merge_props(out, &rule->p);
     }
@@ -1701,6 +2041,9 @@ static void image_tag(const char *tag, int n, struct style *st)
 struct frame
 {
     char tag[12];
+    char cls[64], id[28];       /* for CSS rules like ".card h2" */
+    int flex;                   /* a flex / grid container: its tables[] entry, -1 = no */
+    int pad_bottom;
     struct style saved;         /* the style before the element */
     int back_box, back_y;       /* its background box (being stretched), -1 = none */
     int made_block;             /* display: block on something inline */
@@ -1709,6 +2052,26 @@ struct frame
 
 static struct frame frames[MAX_FRAMES];
 static int frame_count;
+
+static int flex_open(const struct css_props *cp, const char *after);
+static void flex_close(int ti);
+
+/* Is the element being laid out inside one like this (tag / class / id)? */
+static int inside_like(const char *a_tag, const char *a_cls, const char *a_id)
+{
+    for (int i = frame_count - 1; i >= 0; i--)
+    {
+        struct frame *f = &frames[i];
+        if (a_tag[0] && !str_eq(f->tag, a_tag))
+            continue;
+        if (a_id[0] && !str_eq(f->id, a_id))
+            continue;
+        if (a_cls[0] && !has_class(f->cls, a_cls))
+            continue;
+        return 1;
+    }
+    return 0;
+}
 
 static int name_is(const char *name, int nl, const char *word)
 {
@@ -1797,10 +2160,17 @@ static const char *skip_element(const char *name, int nl, const char *p)
 
 static void finish_frame(struct frame *f, struct style *s)
 {
+    if (f->flex >= 0)
+        flex_close(f->flex);
+    if (f->pad_bottom)
+    {
+        new_line();
+        cursor_y += f->pad_bottom;
+    }
     if (f->back_box >= 0 && f->back_box < box_count)
     {
         new_line();
-        int h = cursor_y - f->back_y + 4;
+        int h = cursor_y - f->back_y + (f->pad_bottom ? 0 : 4);
         boxes[f->back_box].h = (short)(h > 0 ? h : 1);
         cursor_y += 6;
     }
@@ -1877,7 +2247,7 @@ static void auto_close(const char *name, int nl, struct style *s)
 
 /* An element starts: its CSS takes effect until it ends. */
 static void push_frame(const char *name, int nl, const struct style *before, const struct css_props *cp,
-                       struct style *s)
+                       struct style *s, const char *tag, int n, const char *after)
 {
     if (frame_count >= MAX_FRAMES)
         return;
@@ -1891,14 +2261,50 @@ static void push_frame(const char *name, int nl, const struct style *before, con
     f->back_box = -1;
     f->made_block = 0;
     f->edges = 0;
+    f->flex = -1;
+    f->pad_bottom = 0;
+    if (!attribute(tag, n, "class", f->cls, sizeof(f->cls)))
+        f->cls[0] = 0;
+    if (!attribute(tag, n, "id", f->id, sizeof(f->id)))
+        f->id[0] = 0;
+    for (int i = 0; f->id[i]; i++)
+        f->id[i] = (char)lower(f->id[i]);
 
     int block = is_block(name, nl);
 
-    if (cp->display == 2 && !block)
+    if ((cp->display == 2 || cp->display == 4 || cp->display == 5) && !block)
     {
         new_line();
         f->made_block = 1;
         block = 1;
+    }
+    int cell = name_is(name, nl, "td") || name_is(name, nl, "th") || name_is(name, nl, "tr") ||
+               name_is(name, nl, "table") || name_is(name, nl, "body") || name_is(name, nl, "html");
+
+    /* width / max-width, and margin: auto (centred). */
+    if (block && !cell && (cp->has_width || cp->has_max))
+    {
+        new_line();
+        int room = right_edge - left_edge();
+        int w = room;
+        if (cp->has_width)
+            w = cp->width_pct ? room * cp->width / 100 : cp->width;
+        if (cp->has_max)
+        {
+            int m = cp->max_pct ? room * cp->max_width / 100 : cp->max_width;
+            if (w > m)
+                w = m;
+        }
+        if (w >= 40 && w < room - 1)
+        {
+            f->edges = 1;
+            f->saved_left = block_left;
+            f->saved_right = right_edge;
+            int x = left_edge() + (cp->margin_auto ? (room - w) / 2 : 0);
+            block_left = x - list_depth * 26;
+            right_edge = x + w;
+            cursor_x = line_start = left_edge();
+        }
     }
 
     if (cp->bold) s->bold = cp->bold == 1;
@@ -1924,16 +2330,67 @@ static void push_frame(const char *name, int nl, const struct style *before, con
         else if (block)
         {
             /* A box behind the element, stretched to its end later. */
-            int x = left_edge() - 6, w = right_edge - left_edge() + 12;
-            struct box *b = add_box(BOX_BACK, x, cursor_y - 4, w, 0, cp->bg);
+            int boxed = f->edges || cp->has_pad;
+            int x = boxed ? left_edge() : left_edge() - 6, w = right_edge - left_edge() + (boxed ? 0 : 12);
+            int y = cp->has_pad ? cursor_y : cursor_y - 4;
+            struct box *b = add_box(BOX_BACK, x, y, w, 0, cp->bg);
             if (b)
             {
                 f->back_box = box_count - 1;
-                f->back_y = cursor_y - 4;
+                f->back_y = y;
                 s->bg = cp->bg;
+                if (cp->has_radius)
+                    b->pad = (unsigned char)(cp->radius + 1);
+                if (cp->has_border == 1)
+                {
+                    b->underline = 3;           /* with a border */
+                    b->text = (int)cp->border;
+                }
             }
         }
     }
+    else if (block && cp->has_border == 1 && !cell)
+    {
+        /* Only a border: an outline, stretched to the end later. */
+        new_line();
+        int y = cp->has_pad ? cursor_y : cursor_y - 4;
+        struct box *b = add_box(BOX_BACK, left_edge() - (f->edges || cp->has_pad ? 0 : 6), y,
+                                right_edge - left_edge() + (f->edges || cp->has_pad ? 0 : 12), 0, cp->border);
+        if (b)
+        {
+            f->back_box = box_count - 1;
+            f->back_y = y;
+            b->underline = 2;
+            b->text = (int)s->bg;
+            if (cp->has_radius)
+                b->pad = (unsigned char)(cp->radius + 1);
+        }
+    }
+
+    /* padding: the content moves in. */
+    if (block && !cell && cp->has_pad)
+    {
+        new_line();
+        if (!f->edges)
+        {
+            f->edges = 1;
+            f->saved_left = block_left;
+            f->saved_right = right_edge;
+        }
+        int t = cp->pad[0] > 0 ? cp->pad[0] : 0, r = cp->pad[1] > 0 ? cp->pad[1] : 0;
+        int b = cp->pad[2] > 0 ? cp->pad[2] : 0, l = cp->pad[3] > 0 ? cp->pad[3] : 0;
+        if (right_edge - left_edge() - l - r < 60)
+            l = r = 0;
+        cursor_y += t;
+        block_left += l;
+        right_edge -= r;
+        f->pad_bottom = b;
+        cursor_x = line_start = left_edge();
+    }
+
+    /* display: flex (a row) or grid: the children side by side. */
+    if ((cp->display == 4 && cp->column != 1) || cp->display == 5)
+        f->flex = flex_open(cp, after);
 
     /* Quotes: indented. */
     if (name_is(name, nl, "blockquote"))
@@ -1952,11 +2409,12 @@ static void push_frame(const char *name, int nl, const struct style *before, con
 
 /* ---------- tables: cells side by side ---------- */
 
-#define MAX_TABLES 6
+#define MAX_TABLES 12
 #define MAX_COLS   16
 
 struct table_ctx
 {
+    int flex, gap;              /* a flex / grid container (CSS), its gap */
     int left, right, cols;
     int col_x[MAX_COLS + 1];
     int row_y, row_max, col, in_row, in_cell;
@@ -2055,7 +2513,7 @@ static void finish_row(struct table_ctx *t)
     finish_cell(t);
     if (t->in_row)
     {
-        cursor_y = t->row_max + 2;
+        cursor_y = t->row_max + (t->flex ? t->gap : 2);
         t->in_row = 0;
     }
     block_left = t->left;
@@ -2072,6 +2530,8 @@ static void table_open(const char *tag, int n, const char *p)
     struct table_ctx *t = &tables[table_depth++];
     char v[16];
 
+    t->flex = 0;
+    t->gap = 0;
     t->saved_left = block_left;
     t->saved_right = right_edge;
     t->saved_depth = list_depth;
@@ -2157,6 +2617,312 @@ static void table_close(void)
     cursor_y += 6;
 }
 
+
+/* ---------- flex and grid (CSS): laid out like a table's columns ---------- */
+
+struct flex_child
+{
+    int w;                      /* its own width (pixels), 0 = none given */
+    int content;                /* how wide its words are */
+    int grow;                   /* flex: 1 - takes what's left */
+};
+
+/* The container's children, from the HTML after its tag. */
+static int flex_children(const char *q, int room, struct flex_child *out, int max)
+{
+    int depth = 0, count = 0, text_run = 0;
+    char words[160];
+    int wl = 0, cur = -1, pad = 0;
+
+    #define CHILD_DONE() do { if (cur >= 0) { words[wl] = 0; \
+        int cw = text_width(words, FONT_UI) + pad + 4; out[cur].content = cw > room ? room : cw; } \
+        cur = -1; wl = 0; } while (0)
+
+    while (*q && count < max)
+    {
+        if (*q != '<')
+        {
+            if (depth == 0 && !is_space(*q) && !text_run)
+            {
+                CHILD_DONE();
+                out[count].w = 0;
+                out[count].grow = 0;
+                out[count].content = 0;
+                cur = count++;
+                pad = 0;
+                text_run = 1;
+            }
+            if (cur >= 0 && wl < 150 && !(is_space(*q) && (wl == 0 || words[wl - 1] == ' ')))
+            {
+                if (*q == '&')
+                {
+                    while (*q && *q != ';' && *q != '<') q++;   /* an entity: one letter's room */
+                    words[wl++] = 'x';
+                    if (*q == ';') q++;
+                    continue;
+                }
+                words[wl++] = is_space(*q) ? ' ' : *q;
+            }
+            q++;
+            continue;
+        }
+        if (starts_with(q, "<!--"))
+        {
+            while (*q && !starts_with(q, "-->"))
+                q++;
+            continue;
+        }
+        text_run = 0;
+        const char *tg = q + 1;
+        int tn = 0;
+        while (tg[tn] && tg[tn] != '>')
+            tn++;
+        int cl = tg[0] == '/';
+        const char *nm = cl ? tg + 1 : tg;
+        int nml = 0;
+        while (nm + nml < tg + tn && !is_space(nm[nml]) && nm[nml] != '/' && nm[nml] != '>')
+            nml++;
+        q = tg + tn + (tg[tn] ? 1 : 0);
+        if (!nml || nm[0] == '!')
+            continue;
+
+        if (cl)
+        {
+            if (depth == 0)
+                break;
+            depth--;
+            if (depth == 0)
+                CHILD_DONE();
+            continue;
+        }
+        if (depth == 0)
+        {
+            CHILD_DONE();
+            struct css_props cp = { 0 };
+            element_props(nm, nml, tg, tn, &cp);
+            if (cp.display != 1 && !name_is(nm, nml, "script") && !name_is(nm, nml, "style") &&
+                !name_is(nm, nml, "template") && !(name_is(nm, nml, "input") && contains(tg, "hidden")) &&
+                !name_is(nm, nml, "br"))
+            {
+                int w = 0;
+                if (cp.has_basis) w = cp.basis_pct ? room * cp.basis / 100 : cp.basis;
+                else if (cp.has_width) w = cp.width_pct ? room * cp.width / 100 : cp.width;
+                else if (name_is(nm, nml, "img")) w = number_attr(tg, tn, "width");
+                if (cp.has_max)
+                {
+                    int m = cp.max_pct ? room * cp.max_width / 100 : cp.max_width;
+                    if (w > m) w = m;
+                }
+                out[count].w = w > room ? room : w;
+                out[count].grow = cp.grow == 1;
+                out[count].content = name_is(nm, nml, "img") ? (w ? w : 120) :
+                                     name_is(nm, nml, "input") || name_is(nm, nml, "select") ? 180 :
+                                     name_is(nm, nml, "button") ? 60 : 0;
+                pad = cp.has_pad ? (cp.pad[1] > 0 ? cp.pad[1] : 0) + (cp.pad[3] > 0 ? cp.pad[3] : 0) : 0;
+                cur = is_void(nm, nml) ? -1 : count;
+                wl = 0;
+                count++;
+            }
+        }
+        else if (cur >= 0 && wl > 0 && wl < 150 && is_block(nm, nml))
+            words[wl++] = ' ';
+        /* Elements whose insides are text: skip to their end. */
+        if (name_is(nm, nml, "script") || name_is(nm, nml, "style") || name_is(nm, nml, "textarea") ||
+            name_is(nm, nml, "title"))
+        {
+            for (; *q; q++)
+            {
+                if (q[0] != '<' || q[1] != '/')
+                    continue;
+                int k = 0;
+                while (k < nml && q[2 + k] && lower(q[2 + k]) == lower(nm[k]))
+                    k++;
+                if (k == nml)
+                    break;
+            }
+            continue;
+        }
+        if (!is_void(nm, nml) && tg[tn - 1] != '/')
+            depth++;
+    }
+    CHILD_DONE();
+    #undef CHILD_DONE
+    return count;
+}
+
+static void plan_flex(struct table_ctx *t, const struct css_props *cp, const char *after)
+{
+    struct flex_child kids[64];
+    int room = t->right - t->left, gap = t->gap;
+    int n = flex_children(after, room, kids, 64);
+    int widths[MAX_COLS];
+    int cols;
+
+    if (cp->display == 5)
+    {
+        /* grid-template-columns */
+        if (cp->grid_n > 0)
+        {
+            cols = cp->grid_n > MAX_COLS ? MAX_COLS : cp->grid_n;
+            for (int i = 0; i < cols; i++)
+                widths[i] = cp->track[i] > 0 ? cp->track[i] : 0;
+        }
+        else if (cp->grid_min > 0)
+        {
+            cols = (room + gap) / (cp->grid_min + gap);
+            if (cols > n && n > 0) cols = n;
+            for (int i = 0; i < MAX_COLS; i++)
+                widths[i] = 0;
+        }
+        else
+        {
+            cols = 1;
+            widths[0] = 0;
+        }
+    }
+    else
+    {
+        cols = n > 0 ? n : 1;
+        if (cols > MAX_COLS) cols = MAX_COLS;
+
+        /* Each item's width: its own, or its words' (flex: 1 items share what's left). */
+        int want[MAX_COLS + 1];
+        int fit = 0, used = 0;
+        for (int i = 0; i < n && fit < MAX_COLS; i++)
+        {
+            int w = kids[i].w ? kids[i].w : kids[i].content ? kids[i].content : 160;
+            if (fit && used + gap + w > room && (cp->wrap == 1 || room / (fit + 1) < 50))
+                break;
+            want[fit] = w;
+            used += (fit ? gap : 0) + w;
+            fit++;
+        }
+        if (fit && fit < cols)
+            cols = fit;
+
+        /* Fits on the row as they are: keep their widths (growing ones share the rest). */
+        int all_fit = used <= room && cols == fit;
+        for (int i = 0; i < cols; i++)
+        {
+            if (i >= n) widths[i] = 0;
+            else if (kids[i].grow) widths[i] = 0;
+            else if (kids[i].w) widths[i] = kids[i].w;
+            else widths[i] = all_fit && cp->wrap != 1 ? want[i] : 0;
+        }
+    }
+    if (cols < 1)
+        cols = 1;
+    if (cols > MAX_COLS)
+        cols = MAX_COLS;
+
+    /* Fixed widths keep theirs (if they fit); the rest share what's left. */
+    int room_left = room - gap * (cols - 1);
+    int fixed = 0, flexible = 0;
+    for (int i = 0; i < cols; i++)
+        if (widths[i] > 0) fixed += widths[i]; else flexible++;
+    if (fixed > room_left)
+    {
+        for (int i = 0; i < cols; i++)
+            widths[i] = widths[i] * room_left / (fixed ? fixed : 1);
+        fixed = room_left;
+    }
+    int share = flexible ? (room_left - fixed) / flexible : 0;
+
+    int x = t->left, extra_gap = 0;
+    if (!flexible && fixed < room_left)
+    {
+        int spare = room_left - fixed;
+        if (cp->justify == 2) x += spare / 2;
+        else if (cp->justify == 4) x += spare;
+        else if (cp->justify == 3 && cols > 1) extra_gap = spare / (cols - 1);
+    }
+    for (int i = 0; i < cols; i++)
+    {
+        t->col_x[i] = x;
+        x += (widths[i] > 0 ? widths[i] : share) + gap + extra_gap;
+    }
+    t->col_x[cols] = x;
+    t->gap = gap + extra_gap;
+    t->cols = cols;
+}
+
+static int flex_open(const struct css_props *cp, const char *after)
+{
+    new_line();
+    if (table_depth >= MAX_TABLES)
+        return -1;
+
+    struct table_ctx *t = &tables[table_depth++];
+    t->flex = 1;
+    t->gap = cp->has_gap ? cp->gap : (cp->display == 5 ? 0 : 0);
+    t->saved_left = block_left;
+    t->saved_right = right_edge;
+    t->saved_depth = list_depth;
+    t->left = left_edge();
+    t->right = right_edge;
+    list_depth = 0;
+    block_left = t->left;
+    right_edge = t->right;
+    t->in_row = t->in_cell = 0;
+    t->row_y = t->row_max = cursor_y;
+    t->col = 0;
+    plan_flex(t, cp, after);
+    return table_depth - 1;
+}
+
+/* A child of a flex / grid container starts: the next column (or row). */
+static void flex_item(int ti)
+{
+    struct table_ctx *t = &tables[ti];
+
+    if (ti != table_depth - 1)
+        return;                     /* a <table> inside was left open */
+    if (!t->in_row || t->col >= t->cols)
+    {
+        finish_row(t);
+        t->in_row = 1;
+        t->row_y = t->row_max = cursor_y;
+        t->col = 0;
+    }
+    finish_cell(t);
+
+    int c = t->col;
+    block_left = t->col_x[c];
+    right_edge = t->col_x[c + 1] - t->gap;
+    if (right_edge < block_left + 24)
+        right_edge = block_left + 24;
+    cursor_y = t->row_y;
+    cursor_x = line_start = left_edge();
+    line_h = font_height(FONT_UI) + 4;
+    pending_space = 0;
+    line_first_box = box_count;
+    line_pad = 0;
+    t->in_cell = 1;
+    t->col = c + 1;
+}
+
+static void flex_close(int ti)
+{
+    while (table_depth > ti && table_depth > 0)
+    {
+        struct table_ctx *t = &tables[--table_depth];
+        int had_row = t->in_row;
+        finish_row(t);
+        if (had_row && t->flex)
+            cursor_y -= t->gap;
+        block_left = t->saved_left;
+        right_edge = t->saved_right;
+        list_depth = t->saved_depth;
+        cursor_x = line_start = left_edge();
+        new_line();
+    }
+}
+
+static int top_flex(void)
+{
+    return frame_count > 0 ? frames[frame_count - 1].flex : -1;
+}
+
 static void layout(void)
 {
     struct style s = { FONT_UI, 0, 0, 0, 0, 0, -1, 0, 0, 0, 0, 0, 0, 0, 0 };
@@ -2199,6 +2965,15 @@ static void layout(void)
             const char *start = p;
             while (*p && *p != '<')
                 p++;
+            if (top_flex() >= 0 && !tables[top_flex()].in_cell)
+            {
+                int blank = 1;
+                for (const char *q = start; q < p; q++)
+                    if (!is_space(*q))
+                        blank = 0;
+                if (!blank)
+                    flex_item(top_flex());
+            }
             add_text(start, (int)(p - start), &s);
             continue;
         }
@@ -2268,6 +3043,11 @@ static void layout(void)
         struct style before = s;
         if (framed && !closing && cp.display == 1)
             s.hidden = 1;                   /* until it ends */
+
+        /* A child of a flex / grid container: its own column. */
+        if (!closing && nl > 0 && top_flex() >= 0 && !no_frame(name, nl) && !(IS("br") || IS("wbr")) &&
+            !(IS("input") && contains(tag, "hidden")))
+            flex_item(top_flex());
 
         if (IS("title"))
         {
@@ -2548,7 +3328,7 @@ static void layout(void)
 
         /* The element's own style, until it ends. */
         if (framed && !closing)
-            push_frame(name, nl, &before, &cp, &s);
+            push_frame(name, nl, &before, &cp, &s, tag, n, p);
         else if (framed && closing)
             pop_frames(name, nl, &s);
     }
@@ -4484,8 +5264,24 @@ static void draw(void)
         switch (b->type)
         {
         case BOX_BACK:
-            round_rect(b->x, y, b->w, b->h, 6, b->color, 255);
+        {
+            int r = b->pad ? b->pad - 1 : 6;
+            if (r * 2 > b->h) r = b->h / 2;
+            if (b->underline == 2)
+            {
+                /* an outline: the border, then what's inside it */
+                round_rect(b->x, y, b->w, b->h, r, b->color, 255);
+                round_rect(b->x + 1, y + 1, b->w - 2, b->h - 2, r > 0 ? r - 1 : 0, (u32)b->text, 255);
+            }
+            else if (b->underline == 3)
+            {
+                round_rect(b->x, y, b->w, b->h, r, (u32)b->text, 255);
+                round_rect(b->x + 1, y + 1, b->w - 2, b->h - 2, r > 0 ? r - 1 : 0, b->color, 255);
+            }
+            else
+                round_rect(b->x, y, b->w, b->h, r, b->color, 255);
             break;
+        }
         case BOX_RULE:
             fill(b->x, y, b->w, b->h, b->color, 255);
             break;
