@@ -36,6 +36,7 @@ enum app_icon
     APP_ICON_GENERIC, APP_ICON_CALCULATOR, APP_ICON_CLOCK, APP_ICON_PHOTOS,
     APP_ICON_MUSIC, APP_ICON_WEB, APP_ICON_NOTES,
     APP_ICON_SNAKE,         /* 4.9 */
+    APP_ICON_VIDEOS,
 };
 
 /* System calls. */
@@ -98,6 +99,8 @@ enum
                            -> 1 queued, 0 no room yet (try again soon), -1 can't play */
     SYS_AUDIO_STATUS,   /* () -> samples still to play (per channel), 0 = done */
     SYS_AUDIO_STOP,     /* () */
+    SYS_FILE_READ_AT,   /* (path, buffer, size, offset) -> bytes, -1  part of a (big) file */
+    SYS_RUN_APP,        /* (name) open an app (or Files, Terminal, Settings) -> 0, -1 */
 };
 
 /* Fetching a web page (http:// only for now). */
@@ -154,7 +157,6 @@ struct app_net_info
 #define KEY_NEXT_TAB    0x17        /* Ctrl + Tab */
 #define KEY_ALT_TAB     0x15        /* Alt + Tab: switch windows (the desktop handles it) */
 #define KEY_ALT_UP      0x07        /* Alt let go (ends the window switcher) */
-#define KEY_BACK        0x08 + 0x100 /* (unused: Backspace is '\b') */
 
 /* One note for SYS_SOUND_PLAY: a frequency (0 = rest) and how long. */
 struct app_note

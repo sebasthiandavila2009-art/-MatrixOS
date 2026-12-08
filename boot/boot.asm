@@ -48,7 +48,7 @@ bpb_sec_per_fat     dw 9
 bpb_sec_per_track   dw 63
 bpb_heads           dw 255
 bpb_hidden          dd 0
-bpb_total_big       dd 131072
+bpb_total_big       dd 278528
 bpb_drive           db 0
 bpb_reserved2       db 0
 bpb_signature       db 0x29
@@ -203,7 +203,7 @@ msg_error           db 'MatrixOS: disk read error', 0
 
 ; A partition table, so a PC treats a USB stick with MatrixOS on it as a
 ; hard disk (not a floppy): one active partition, from sector 1 to the end
-; of the 64MB image (type 0xDA: data, no filesystem a PC would recognise).
+; of the 136MB image (type 0xDA: data, no filesystem a PC would recognise).
 times 446-($-$$) db 0
 partition_table:
     db 0x80                             ; active (bootable)
@@ -211,6 +211,6 @@ partition_table:
     db 0xDA                             ; type
     db 0xFE, 0xFF, 0xFF                 ; end: past what CHS can say
     dd 1                                ; first sector (LBA)
-    dd 131071                           ; sectors
+    dd 278527                           ; sectors
     times 48 db 0                       ; the other three entries: empty
 dw 0xAA55

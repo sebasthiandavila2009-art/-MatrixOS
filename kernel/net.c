@@ -1096,7 +1096,7 @@ static void tcp_timer(void)
 
 /* ---------- HTTP ---------- */
 
-#define FETCH_LIMIT (4352 * 1024)      /* as big as a file can be */
+#define FETCH_LIMIT (24 * 1024 * 1024)  /* downloads (videos) up to 24MB */
 
 enum { F_IDLE, F_WAIT_NET, F_DNS, F_CONNECTING, F_DONE, F_ERROR };
 

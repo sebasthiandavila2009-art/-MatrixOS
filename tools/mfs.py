@@ -23,7 +23,8 @@ DIRECT = 12
 PER_INDIRECT = BLOCK // 4
 NAME_MAX = 64
 TYPE_FILE, TYPE_DIR = 1, 2
-INODE_FMT = '<BBBBII12II64s'       # used type flags pad size parent direct[12] indirect name
+INODE_FMT = '<BBBBII12II64s'       # used type flags big size parent direct[12] indirect name
+# big = 1: indirect is a list of lists of blocks (files over ~4MB, MatrixOS 1.9)
 
 
 class Disk:
@@ -88,11 +89,23 @@ class Disk:
                 return i
         sys.exit('No room for more files (2048 at most).')
 
+    def lists_of(self, i):
+        """The list blocks a file uses (for freeing)."""
+        n = self.inodes[i]
+        if not n[18]:
+            return []
+        if not n[3]:
+            return [n[18]]
+        tops = [b for b in struct.unpack('<%dI' % PER_INDIRECT, self.read_block(n[18])) if b]
+        return [n[18]] + tops
+
     def blocks_of(self, i):
         n = self.inodes[i]
         blocks = [b for b in n[6:6 + DIRECT] if b]
         if n[18]:
-            blocks += [b for b in struct.unpack('<%dI' % PER_INDIRECT, self.read_block(n[18])) if b]
+            lists = self.lists_of(i)[1:] if n[3] else [n[18]]
+            for l in lists:
+                blocks += [b for b in struct.unpack('<%dI' % PER_INDIRECT, self.read_block(l)) if b]
         return blocks
 
     def read_file(self, i):
@@ -102,21 +115,30 @@ class Disk:
     def write_file(self, i, data):
         n = self.inodes[i]
         need = (len(data) + BLOCK - 1) // BLOCK
-        if need > DIRECT + PER_INDIRECT:
-            sys.exit('Too big: MatrixFS files can be up to %d KB.' % ((DIRECT + PER_INDIRECT) * 4))
-        for b in self.blocks_of(i):
+        big = need > DIRECT + PER_INDIRECT
+        if need > DIRECT + PER_INDIRECT * PER_INDIRECT:
+            sys.exit('Too big for MatrixFS.')
+        for b in self.blocks_of(i) + self.lists_of(i):
             self.free_block(b)
-        if n[18]:
-            self.free_block(n[18])
         blocks = [self.alloc_block() for _ in range(need)]
         for k, b in enumerate(blocks):
             self.write_block(b, data[k * BLOCK:(k + 1) * BLOCK])
         direct = blocks[:DIRECT] + [0] * (DIRECT - len(blocks[:DIRECT]))
         indirect = 0
-        if len(blocks) > DIRECT:
+        rest = blocks[DIRECT:]
+        if rest and not big:
             indirect = self.alloc_block()
-            rest = blocks[DIRECT:]
             self.write_block(indirect, struct.pack('<%dI' % len(rest), *rest))
+        elif rest:
+            tops = []
+            for k in range(0, len(rest), PER_INDIRECT):
+                part = rest[k:k + PER_INDIRECT]
+                l = self.alloc_block()
+                self.write_block(l, struct.pack('<%dI' % len(part), *part))
+                tops.append(l)
+            indirect = self.alloc_block()
+            self.write_block(indirect, struct.pack('<%dI' % len(tops), *tops))
+        n[3] = 1 if big else 0
         n[4] = len(data)
         n[6:6 + DIRECT] = direct
         n[18] = indirect

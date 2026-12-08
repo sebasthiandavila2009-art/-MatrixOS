@@ -29,7 +29,7 @@ enum { PROC_FREE, PROC_READY, PROC_WAITING, PROC_RUNNING };
 struct app_entry
 {
     char name[24];
-    int slot;
+    int slot;                   /* >= 0: a disk slot; < 0: -1 - the file (/System/Apps) */
     int icon;
 };
 
@@ -84,34 +84,118 @@ enum { LEAVE_WAITING = 1, LEAVE_EXITED, LEAVE_CRASHED, LEAVE_TIMEOUT };
    Finding apps on the disk
    ======================================== */
 
+/* Is this header something we can run? */
+static int header_ok(const struct app_header *h, unsigned int max_image)
+{
+    unsigned int memory = h->memory > APP_SIZE ? h->memory : APP_SIZE;
+
+    if (memory > APP_SIZE_MAX)
+        memory = APP_SIZE_MAX;
+    return h->magic == APP_MAGIC && h->version == APP_ABI_VERSION &&
+           h->image_size >= sizeof(struct app_header) && h->image_size <= max_image &&
+           h->image_size <= memory - 0x10000 &&
+           h->memory_end > APP_BASE && h->memory_end <= APP_BASE + memory - 0x10000;
+}
+
+static int app_named(const char *name)
+{
+    for (int i = 0; i < installed; i++)
+    {
+        int k = 0;
+        while (k < 23 && apps[i].name[k] == name[k] && name[k])
+            k++;
+        if (k == 23 || apps[i].name[k] == name[k])
+            return i;
+    }
+    return -1;
+}
+
+static void add_app(const struct app_header *h, int slot)
+{
+    int i = app_named(h->name);
+
+    if (i < 0)
+    {
+        if (installed >= MAX_APPS)
+            return;
+        i = installed++;
+    }
+    else if (slot >= 0)
+        return;                 /* two slots with one name: the first */
+
+    for (int k = 0; k < 23; k++)
+        apps[i].name[k] = h->name[k];
+    apps[i].name[23] = 0;
+    apps[i].slot = slot;
+    apps[i].icon = (int)h->icon;
+}
+
+/* Apps kept as files: /System/Apps/NAME.app, any size (MatrixOS 2.0). */
+static void apps_from_files(void)
+{
+    int system = matrixfs_find(FS_ROOT, "System");
+    int folder = system >= 0 ? matrixfs_find(system, "Apps") : -1;
+    int all[64];
+    int n = folder >= 0 ? matrixfs_list(folder, all, 64) : 0;
+    struct app_header h;
+
+    for (int i = 0; i < n; i++)
+    {
+        const char *name = matrixfs_name(all[i]);
+        int len = 0;
+
+        while (name[len])
+            len++;
+        if (matrixfs_is_directory(all[i]) || len < 5 || name[len - 4] != '.' ||
+            name[len - 3] != 'a' || name[len - 2] != 'p' || name[len - 1] != 'p')
+            continue;
+        if (matrixfs_read_at(all[i], 0, &h, sizeof(h)) != (int)sizeof(h))
+            continue;
+        if (header_ok(&h, (unsigned int)matrixfs_size(all[i])))
+            add_app(&h, -1 - all[i]);
+    }
+}
+
 void apps_init(void)
 {
     static unsigned char sector[512];
 
     installed = 0;
 
-    if (!ata_present())
-        return;
-
-    for (int slot = 0; slot < APP_SLOTS && installed < MAX_APPS; slot++)
+    for (int slot = 0; ata_present() && slot < APP_SLOTS && installed < MAX_APPS; slot++)
     {
         struct app_header *h = (struct app_header *)sector;
 
         if (!ata_read(APP_SLOT_SECTOR + slot * APP_SLOT_SECTORS, 1, sector))
             continue;
 
-        if (h->magic != APP_MAGIC || h->version != APP_ABI_VERSION ||
-            h->image_size == 0 || h->image_size > APP_SLOT_SECTORS * 512 ||
-            h->memory_end > APP_BASE + APP_SIZE - 0x10000)
-            continue;           /* it must at least run in the smallest size */
+        if (!header_ok(h, APP_SLOT_SECTORS * 512))
+            continue;
 
-        for (int i = 0; i < 23; i++)
-            apps[installed].name[i] = h->name[i];
-        apps[installed].name[23] = 0;
-        apps[installed].slot = slot;
-        apps[installed].icon = (int)h->icon;
-        installed++;
+        add_app(h, slot);
     }
+
+    /* Then /System/Apps: a file takes the place of the slot app of that name. */
+    apps_from_files();
+
+    /* The usual order in the dock, wherever each app came from. */
+    static const char *const order[] = { "Calculator", "Clock", "Photos", "Music", "Web", "Notes", "Snake", "Videos" };
+    for (int i = 0; i < installed; i++)
+        for (int j = i + 1; j < installed; j++)
+        {
+            int a = 99, b = 99;
+            for (int k = 0; k < 8; k++)
+            {
+                if (app_named(order[k]) == i) a = k;
+                if (app_named(order[k]) == j) b = k;
+            }
+            if (b < a)
+            {
+                struct app_entry t = apps[i];
+                apps[i] = apps[j];
+                apps[j] = t;
+            }
+        }
 }
 
 int app_count(void) { return installed; }
@@ -279,9 +363,19 @@ int proc_launch_arg(int app_index, const char *arg)
     static unsigned char sector[512];
     struct app_header first;
 
-    if (!ata_read(APP_SLOT_SECTOR + apps[app_index].slot * APP_SLOT_SECTORS, 1, sector))
-        return -1;
-    first = *(struct app_header *)sector;
+    int file = apps[app_index].slot < 0 ? -1 - apps[app_index].slot : -1;
+
+    if (file >= 0)
+    {
+        if (matrixfs_read_at(file, 0, &first, sizeof(first)) != (int)sizeof(first))
+            return -1;
+    }
+    else
+    {
+        if (!ata_read(APP_SLOT_SECTOR + apps[app_index].slot * APP_SLOT_SECTORS, 1, sector))
+            return -1;
+        first = *(struct app_header *)sector;
+    }
 
     /* Memory: what the app asks for (in 4MB steps), or less if there isn't enough. */
     unsigned int size = first.memory > APP_SIZE ? (first.memory + APP_SIZE - 1) & ~(APP_SIZE - 1) : APP_SIZE;
@@ -303,19 +397,34 @@ int proc_launch_arg(int app_index, const char *arg)
     for (unsigned int i = 0; i < size / 4; i++)
         words[i] = 0;
 
-    unsigned int sectors = APP_SLOT_SECTORS;
-
-    if (!ata_read(APP_SLOT_SECTOR + apps[app_index].slot * APP_SLOT_SECTORS, sectors, mem))
+    if (first.memory_end > APP_BASE + size - 0x10000 || first.image_size > size - 0x10000)
     {
-        kfree(p->memory_raw);
+        kfree(p->memory_raw);           /* not enough memory for this app */
         return -1;
     }
 
-    struct app_header *h = (struct app_header *)mem;
+    if (file >= 0)
+    {
+        if (matrixfs_read_at(file, 0, mem, first.image_size) != (int)first.image_size)
+        {
+            kfree(p->memory_raw);
+            return -1;
+        }
+    }
+    else
+    {
+        unsigned int sectors = APP_SLOT_SECTORS;
 
-    /* Clear anything past the image (the slot may hold leftovers). */
-    for (unsigned int i = h->image_size; i < sectors * 512; i++)
-        mem[i] = 0;
+        if (!ata_read(APP_SLOT_SECTOR + apps[app_index].slot * APP_SLOT_SECTORS, sectors, mem))
+        {
+            kfree(p->memory_raw);
+            return -1;
+        }
+
+        /* Clear anything past the image (the slot may hold leftovers). */
+        for (unsigned int i = first.image_size; i < sectors * 512; i++)
+            mem[i] = 0;
+    }
 
     p->state = PROC_READY;
     p->app = app_index;
@@ -337,7 +446,7 @@ int proc_launch_arg(int app_index, const char *arg)
     for (unsigned int i = 0; i < sizeof(p->frame); i++)
         f[i] = 0;
 
-    p->frame.eip = h->entry;
+    p->frame.eip = first.entry;
     p->frame.user_esp = APP_BASE + size - 16;
     p->frame.eflags = 0x202;                    /* interrupts on */
 
@@ -1061,6 +1170,33 @@ void syscall_dispatch(struct interrupt_frame *f)
         result = user_range(a, b * 2 * ((c >> 24) == 2 ? 2 : 1))
                ? sound_stream((const short *)a, (int)b, (int)(c & 0xFFFFFF), (int)(c >> 24), current + 1) : 0;
         break;
+
+    case SYS_FILE_READ_AT:
+    {
+        int index = user_string(a, text, sizeof(text)) ? matrixfs_resolve(FS_ROOT, text) : -1;
+
+        result = index < 0 || matrixfs_is_directory(index) || !user_range(b, c) ? -1
+               : matrixfs_read_at(index, d, (void *)b, c);
+        break;
+    }
+
+    case SYS_RUN_APP:
+    {
+        result = -1;
+        if (!user_string(a, text, sizeof(text)))
+            break;
+        if (str_eq_nocase(text, "Files")) { window_open(APP_FILES); result = 0; break; }
+        if (str_eq_nocase(text, "Terminal")) { window_open(APP_TERMINAL); result = 0; break; }
+        if (str_eq_nocase(text, "Settings")) { window_open(APP_SETTINGS); result = 0; break; }
+        for (int i = 0; i < app_count(); i++)
+            if (str_eq_nocase(app_name(i), text))
+            {
+                launch_item(100 + i);
+                result = 0;
+                break;
+            }
+        break;
+    }
 
     case SYS_AUDIO_STATUS:
         result = sound_stream_left(current + 1);

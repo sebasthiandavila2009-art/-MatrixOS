@@ -5,8 +5,9 @@
  *
  *   - up to 2048 files and folders, each pointing at its folder by
  *     number, so folders can be nested without name mix-ups
- *   - files up to ~4MB, stored in 4KB blocks (12 direct blocks + one
- *     block listing further blocks)
+ *   - files stored in 4KB blocks: 12 direct blocks, then one block listing
+ *     further blocks (up to ~4MB); bigger files (videos) list *lists* of
+ *     blocks instead ("big" files, 4.9), up to the whole disk
  *   - every change is written to disk straight away
  *
  * On-disk layout, starting at sector FS_START (a block is 4KB = 8 sectors):
@@ -35,7 +36,9 @@
 #define FIRST_DATA      (INODE_BLOCK + INODE_BLOCKS)
 #define DIRECT          12
 #define PER_INDIRECT    (BLOCK / 4)
-#define MAX_FILE_BLOCKS (DIRECT + PER_INDIRECT)
+#define MAX_FILE_BLOCKS (DIRECT + PER_INDIRECT)          /* a normal file */
+#define MAX_BIG_BLOCKS  (DIRECT + PER_INDIRECT * PER_INDIRECT)   /* a big file */
+#define CACHE_LIMIT     (4u * 1024 * 1024)      /* bigger files are read in pieces, not kept */
 #define MEMORY_BLOCKS   2048            /* 8MB "disk" without a real one */
 
 #define V1_START        1024            /* MatrixFS 1, for migration */
@@ -57,7 +60,7 @@ struct inode
     unsigned char used;
     unsigned char type;
     unsigned char flags;
-    unsigned char pad;
+    unsigned char big;                  /* 1: indirect lists lists of blocks */
     unsigned int size;
     unsigned int parent;
     unsigned int direct[DIRECT];
@@ -276,12 +279,41 @@ static unsigned int allocate_block(void)
     return 0;
 }
 
-/* How many blocks a file currently holds (contents + block list). */
+static unsigned int block_of(int i, unsigned int k);
+
+/* How many list blocks a file of `blocks` blocks needs. */
+static unsigned int list_blocks(unsigned int blocks, int big)
+{
+    if (blocks <= DIRECT)
+        return 0;
+    if (!big)
+        return 1;
+    return 1 + (blocks - DIRECT + PER_INDIRECT - 1) / PER_INDIRECT;
+}
+
+/* How many blocks a file currently holds (contents + block lists). */
 static unsigned int blocks_held(int i)
 {
     unsigned int blocks = (inodes[i].size + BLOCK - 1) / BLOCK;
 
-    return blocks + (inodes[i].indirect ? 1 : 0);
+    return blocks + (inodes[i].indirect ? list_blocks(blocks, inodes[i].big) : 0);
+}
+
+/* Free the data blocks in a list block (and, for a list of lists, the lists too). */
+static void release_list(unsigned int block, int depth)
+{
+    unsigned int *list = kmalloc(BLOCK);
+
+    if (list && read_block(block, list))
+        for (int k = 0; k < PER_INDIRECT; k++)
+            if (list[k] >= FIRST_DATA && list[k] < block_count)
+            {
+                if (depth > 1)
+                    release_list(list[k], depth - 1);
+                set_block(list[k], 0);
+            }
+
+    kfree(list);
 }
 
 /* Give back every block a file uses. */
@@ -298,27 +330,77 @@ static void release_blocks(int i)
 
     if (n->indirect)
     {
-        unsigned int *list = kmalloc(BLOCK);
-
-        if (list && read_block(n->indirect, list))
-            for (int k = 0; k < PER_INDIRECT; k++)
-                if (list[k] >= FIRST_DATA)
-                    set_block(list[k], 0);
-
-        kfree(list);
+        release_list(n->indirect, n->big ? 2 : 1);
         set_block(n->indirect, 0);
         n->indirect = 0;
     }
 
+    n->big = 0;
     n->size = 0;
+    block_of(-1, 0);                    /* its lists are gone */
 }
 
+/* The disk block holding block k of file i (0 = none). Keeps the last list read. */
+static unsigned int block_of(int i, unsigned int k)
+{
+    static unsigned int list[PER_INDIRECT];
+    static unsigned int list_at = 0;            /* which list block is in `list` */
+    static unsigned int top[PER_INDIRECT];
+    static unsigned int top_at = 0;
+    if (i < 0)
+    {
+        list_at = top_at = 0;           /* forget_lists() */
+        return 0;
+    }
+
+    struct inode *n = &inodes[i];
+
+    if (k < DIRECT)
+        return n->direct[k];
+    if (!n->indirect)
+        return 0;
+
+    k -= DIRECT;
+    unsigned int list_block = n->indirect;
+
+    if (n->big)
+    {
+        if (k / PER_INDIRECT >= PER_INDIRECT)
+            return 0;
+        if (top_at != n->indirect)
+        {
+            if (!read_block(n->indirect, top))
+                return 0;
+            top_at = n->indirect;
+        }
+        list_block = top[k / PER_INDIRECT];
+        k %= PER_INDIRECT;
+        if (list_block < FIRST_DATA)
+            return 0;
+    }
+    else if (k >= PER_INDIRECT)
+        return 0;
+
+    if (list_at != list_block)
+    {
+        if (!read_block(list_block, list))
+            return 0;
+        list_at = list_block;
+    }
+    return list[k];
+}
+
+/* After a file's lists change, the remembered lists may be out of date. */
+static void forget_lists(void)
+{
+    block_of(-1, 0);
+}
 
 /* ========================================
    File contents
    ======================================== */
 
-/* Read a whole file into memory (cached). Always NUL-terminated. */
+/* Read a whole file into memory (cached, unless it's big). Always NUL-terminated. */
 static char *load(int i)
 {
     if (cache[i])
@@ -327,35 +409,69 @@ static char *load(int i)
     struct inode *n = &inodes[i];
     unsigned int blocks = (n->size + BLOCK - 1) / BLOCK;
     char *data = kmalloc(blocks * BLOCK + 1);
-    unsigned int *list = 0;
 
     if (!data)
         return 0;
 
-    if (blocks > DIRECT)
-    {
-        list = kmalloc(BLOCK);
-
-        if (!list || !read_block(n->indirect, list))
-        {
-            kfree(list);
-            kfree(data);
-            return 0;
-        }
-    }
-
     for (unsigned int k = 0; k < blocks; k++)
     {
-        unsigned int b = k < DIRECT ? n->direct[k] : list[k - DIRECT];
+        unsigned int b = block_of(i, k);
 
         if (b < FIRST_DATA || !read_block(b, data + k * BLOCK))
             zero(data + k * BLOCK, BLOCK);
     }
 
-    kfree(list);
     data[n->size] = 0;
-    cache[i] = data;
+    if (n->size <= CACHE_LIMIT)
+        cache[i] = data;
+    else
+    {
+        /* Too big to keep: the caller gets it once (kept until the next big read). */
+        static char *last_big = 0;
+        kfree(last_big);
+        last_big = data;
+    }
     return data;
+}
+
+/* Part of a file: bytes [offset, offset + max) into buf. Returns how many. */
+int matrixfs_read_at(int i, unsigned int offset, void *buf, unsigned int max)
+{
+    if (!valid(i) || inodes[i].type != TYPE_FILE || offset >= inodes[i].size)
+        return 0;
+
+    unsigned int size = inodes[i].size;
+    if (max > size - offset)
+        max = size - offset;
+
+    if (cache[i])
+    {
+        copy(buf, cache[i] + offset, max);
+        return (int)max;
+    }
+
+    unsigned char *block = kmalloc(BLOCK);
+    if (!block)
+        return 0;
+
+    unsigned char *out = buf;
+    unsigned int done = 0;
+
+    while (done < max)
+    {
+        unsigned int at = offset + done;
+        unsigned int k = at / BLOCK, in = at % BLOCK;
+        unsigned int chunk = BLOCK - in < max - done ? BLOCK - in : max - done;
+        unsigned int b = block_of(i, k);
+
+        if (b < FIRST_DATA || !read_block(b, block))
+            zero(block, BLOCK);
+        copy(out + done, block + in, chunk);
+        done += chunk;
+    }
+
+    kfree(block);
+    return (int)done;
 }
 
 int matrixfs_write_bytes(int i, const void *bytes, unsigned int size)
@@ -365,29 +481,36 @@ int matrixfs_write_bytes(int i, const void *bytes, unsigned int size)
 
     struct inode *n = &inodes[i];
     unsigned int blocks = (size + BLOCK - 1) / BLOCK;
-    unsigned int needed = blocks + (blocks > DIRECT ? 1 : 0);
+    int big = blocks > MAX_FILE_BLOCKS;
+    unsigned int needed = blocks + list_blocks(blocks, big);
 
-    if (blocks > MAX_FILE_BLOCKS || needed > free_blocks() + blocks_held(i))
+    if (blocks > MAX_BIG_BLOCKS || needed > free_blocks() + blocks_held(i))
         return 0;                       /* too big, or the disk is full */
 
     unsigned char *block = kmalloc(BLOCK);
     unsigned int *list = blocks > DIRECT ? kmalloc(BLOCK) : 0;
-    char *copy_of = kmalloc(size + 1);
+    unsigned int *top = big ? kmalloc(BLOCK) : 0;
+    char *copy_of = size <= CACHE_LIMIT ? kmalloc(size + 1) : 0;
 
-    if (!block || !copy_of || (blocks > DIRECT && !list))
+    if (!block || (size <= CACHE_LIMIT && !copy_of) || (blocks > DIRECT && !list) || (big && !top))
     {
         kfree(block);
         kfree(list);
+        kfree(top);
         kfree(copy_of);
         return 0;
     }
 
     release_blocks(i);
+    forget_lists();
 
     if (list)
         zero(list, BLOCK);
+    if (top)
+        zero(top, BLOCK);
 
     const unsigned char *src = bytes;
+    unsigned int list_block = 0;
 
     for (unsigned int k = 0; k < blocks; k++)
     {
@@ -400,28 +523,52 @@ int matrixfs_write_bytes(int i, const void *bytes, unsigned int size)
 
         if (k < DIRECT)
             n->direct[k] = b;
-        else
+        else if (!big)
             list[k - DIRECT] = b;
+        else
+        {
+            /* Big: lists of 1024 blocks, each listed in the top block. */
+            unsigned int j = k - DIRECT;
+            list[j % PER_INDIRECT] = b;
+            if (j % PER_INDIRECT == PER_INDIRECT - 1 || k == blocks - 1)
+            {
+                list_block = allocate_block();
+                write_block(list_block, list);
+                top[j / PER_INDIRECT] = list_block;
+                zero(list, BLOCK);
+            }
+        }
     }
 
-    if (list)
+    if (list && !big)
     {
         n->indirect = allocate_block();
         write_block(n->indirect, list);
     }
+    if (big)
+    {
+        n->indirect = allocate_block();
+        write_block(n->indirect, top);
+    }
 
     n->size = size;
+    n->big = (unsigned char)big;
     kfree(block);
     kfree(list);
+    kfree(top);
 
     save_inode(i);
     save_bitmap();
 
-    /* Keep the new contents cached. */
-    copy(copy_of, src, size);
-    copy_of[size] = 0;
+    /* Keep the new contents cached (not big ones). */
     kfree(cache[i]);
-    cache[i] = copy_of;
+    cache[i] = 0;
+    if (copy_of)
+    {
+        copy(copy_of, src, size);
+        copy_of[size] = 0;
+        cache[i] = copy_of;
+    }
     return 1;
 }
 
@@ -538,7 +685,9 @@ static int mount(void)
         if (inodes[i].parent >= MAX_INODES || (int)inodes[i].parent == i)
             inodes[i].parent = 0;
 
-        if (inodes[i].size > (unsigned int)MAX_FILE_BLOCKS * BLOCK)
+        if (inodes[i].big > 1)
+            inodes[i].big = 0;
+        if ((inodes[i].size + BLOCK - 1) / BLOCK > (unsigned int)(inodes[i].big ? MAX_BIG_BLOCKS : MAX_FILE_BLOCKS))
             inodes[i].size = 0;
     }
 

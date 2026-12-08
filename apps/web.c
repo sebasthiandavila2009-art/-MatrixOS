@@ -20,14 +20,22 @@
  * be resized and snapped.
  */
 #include "matrix.h"
+#include "webdom.h"
 
-APP_WITH_MEMORY("Web", APP_ICON_WEB, 24);
+APP_WITH_MEMORY("Web", APP_ICON_WEB, 32);
+void heap_init(void *memory, unsigned int bytes);
 
 static int WIDTH = 900, HEIGHT = 600;    /* the window: it can be resized */
-#define TAB_H     36
+#define TAB_H     44
 #define TOOL_H    58
 #define BAR_H     (TAB_H + TOOL_H)
 #define TOOL_CY   (TAB_H + TOOL_H / 2)
+#define SIDE_FULL 220                   /* the sidebar (Home, Bookmarks... and the tabs) */
+#define TABS_X    112                   /* tabs start after "M Web" */
+
+/* The Chrome bridge (bridge/matrix_bridge.py on the PC, reached at 10.0.2.2). */
+#define BRIDGE    "http://10.0.2.2:8765"
+#define FRAME_MAX (900 * 1024)
 #define MARGIN    40
 #define MAX_PAGE  (512 * 1024)
 #define MAX_BOXES 16000
@@ -40,7 +48,7 @@ static int WIDTH = 900, HEIGHT = 600;    /* the window: it can be resized */
 #define BOOKMARKS "/System/Web/bookmarks.txt"
 #define HISTORY   "/System/Web/history.txt"
 
-enum { BOX_TEXT, BOX_RULE, BOX_BULLET, BOX_BACK, BOX_INPUT, BOX_BUTTON, BOX_CHECK, BOX_SELECT, BOX_IMAGE };
+enum { BOX_TEXT, BOX_RULE, BOX_BULLET, BOX_BACK, BOX_INPUT, BOX_BUTTON, BOX_CHECK, BOX_SELECT, BOX_IMAGE, BOX_VIDEO };
 
 struct box
 {
@@ -49,6 +57,7 @@ struct box
     u32 color;
     short link;                 /* -1 = not a link */
     int text;                   /* offset into the pool */
+    int node;                   /* its element in the document (scripts), -1 = none */
 };
 
 static struct app_theme theme;
@@ -79,6 +88,7 @@ struct form
 {
     int action;                 /* pool offset of the action address, -1 = this page */
     int post;
+    int node;                   /* the <form> element (scripts) */
 };
 
 struct field
@@ -90,6 +100,7 @@ struct field
     int first_option, options;  /* <select>: option_value/option_text indexes */
     int chosen;
     int label;                  /* <button>'s text, -1 = use value */
+    int node;                   /* its element (scripts), -1 = none */
     char value[VALUE_MAX];
 };
 
@@ -122,6 +133,8 @@ struct webimg
 
 static struct webimg images[MAX_IMAGES];
 static int image_count_on_page;
+static struct webimg saved_images[MAX_IMAGES];  /* the pictures before a script's change */
+static int saved_image_count;
 static int img_fetch_id = -1, img_loading = -1;
 static int relayout_needed = 0;
 static u32 page_memory;             /* app memory from here on belongs to this page */
@@ -153,10 +166,35 @@ struct tab
     int scroll;
     char *html;                 /* its page, kept so switching back is instant */
     int html_ok;
+    int uid;                    /* its number at the bridge */
+    int bridge;                 /* shown by real Chrome (the bridge), not this engine */
+    int had_js;                 /* its page ran scripts: open it again to get them back */
 };
 static struct tab tabs[MAX_TABS];
 static int tab_count = 1, tab_current = 0;
 static int bookmarked = 0;          /* is the page shown in the bookmarks? */
+static int play_after_download = 0; /* a video was clicked: open it once it's saved */
+
+static int sidebar_open = 1;
+static int bridge_ok = -1;          /* -1 still asking, 0 no bridge, 1 the bridge is there */
+static int bridge_hello = -1;       /* the fetch asking */
+static u32 bridge_asked;
+static int cur_uid = 1, next_uid = 2;
+static int cur_bridge = 0;          /* this tab is shown by the bridge */
+static char cmds[1400];             /* clicks, keys... waiting to go to the bridge */
+static int cmd_len = 0;
+static int frame_fetch = -1;
+static u32 frame_sent;
+static char *frame_buf;
+static struct pic frame_pic;        /* the latest picture of the page */
+static int frame_ok = 0;
+static int bridge_loading = 0;
+static int move_x = -1, move_y = -1, move_pending = 0;
+static int wheel_pending = 0;
+static int close_uids[MAX_TABS], close_count = 0;
+static char last_recorded[URL_MAX];
+
+static int side_w(void) { return sidebar_open && WIDTH >= 820 ? SIDE_FULL : 0; }
 
 static int editing = 0;
 static char address[URL_MAX];
@@ -171,6 +209,18 @@ static void resolve_link(const char *href, const char *from, char *out, int max)
 static int is_web(const char *p);
 static int is_bookmarked(const char *url);
 static void next_picture(void);
+static void update_timer(void);
+static void dom_sync(void);
+#define SCRIPT_MAX (1536 * 1024)
+static char *script_buf;                /* a script or a page's request, as it arrives */
+static int script_fetch_id = -1;
+static int scripts_waiting = 0;         /* the page's scripts: still to fetch and run */
+static int js_request_id = -1, js_request_num = -1;
+static int page_generation = 0;         /* goes up each time a new page is shown */
+static void go_back(int delta);
+static void remember(const char *where);
+static void load(const char *where, int keep);
+static void load_post(const char *where, int keep, const char *post);
 static void file_page(const char *url, int keep);
 struct webimg;
 static int store_picture(struct webimg *im, u32 mark, unsigned char *data, int length, int keep_data);
@@ -233,7 +283,7 @@ struct style
 
 static int cursor_x, cursor_y, line_h, line_start;
 static int right_edge;
-static int block_left = MARGIN;     /* left side of the current block (a table cell, a quote) */
+static int block_left = 22;         /* left side of the current block (a table cell, a quote) */
 static int cur_align;               /* how the current line lines up */
 static int list_depth, list_number[8], list_ordered[8];
 static int pending_space;
@@ -280,6 +330,30 @@ static void gap(int pixels)
     cursor_y += pixels;
 }
 
+/* Which document element the layout is inside (pages with scripts). */
+static int node_stack[256], node_name[256], node_depth;
+static int void_node = -1;
+static int dom_relaying = 0;            /* laying out after a script changed the page */
+
+static int mx_number(const char *tag, int n)
+{
+    const char *m = 0;
+    for (int k = 0; k + 9 <= n; k++)
+        if (tag[k] == 'd' && starts_with(tag + k, "data-mx=\""))
+            m = tag + k + 9;
+    if (!m)
+        return -1;
+    int v = 0;
+    while (*m >= '0' && *m <= '9')
+        v = v * 10 + *m++ - '0';
+    return v;
+}
+
+static int current_node(void)
+{
+    return void_node >= 0 ? void_node : node_depth ? node_stack[node_depth - 1] : -1;
+}
+
 static struct box *add_box(int type, int x, int y, int w, int h, u32 color)
 {
     if (box_count >= MAX_BOXES)
@@ -297,6 +371,8 @@ static struct box *add_box(int type, int x, int y, int w, int h, u32 color)
     b->text = -1;
     b->font = FONT_UI;
     b->underline = 0;
+    b->pad = 0;                 /* backgrounds: corner radius + 1 (0 = the usual 6) */
+    b->node = current_node();
     return b;
 }
 
@@ -637,14 +713,27 @@ static int attribute_text(const char *tag, int n, const char *name, char *out, i
  * display: none, color, background(-color), font-weight, font-style,
  * font-size (big or not), text-decoration, text-align, visibility: hidden.
  */
+#define TRACKS 12
+
 struct css_props
 {
-    signed char display;        /* 0 not set, 1 none, 2 block, 3 inline */
+    signed char display;        /* 0 not set, 1 none, 2 block, 3 inline, 4 flex (a row), 5 grid */
     signed char bold, italic, underline;    /* 0 not set, 1 on, 2 off */
     signed char align;          /* 0 not set, 1 left, 2 center, 3 right */
     signed char big;            /* 0 not set, 1 larger, 2 heading size */
     unsigned char has_color, has_bg;
     u32 color, bg;
+
+    /* Boxes (MatrixOS 2.0). Lengths in pixels; *_pct: a percentage instead. */
+    short width, max_width, basis;
+    unsigned char width_pct, max_pct, basis_pct, has_width, has_max, has_basis;
+    signed char pad[4];         /* top right bottom left, -1 = not set */
+    unsigned char has_pad, margin_auto, radius, has_radius;
+    unsigned char has_border, wrap, column, justify, gap, has_gap, grow;
+    u32 border;
+    signed char grid_n;         /* columns (0 = as many as fit grid_min) */
+    short grid_min;
+    short track[TRACKS];        /* > 0 pixels, < 0 fr units */
 };
 
 struct css_rule
@@ -652,6 +741,7 @@ struct css_rule
     char tag[12];
     char cls[2][28];
     char id[28];
+    char a_tag[12], a_cls[28], a_id[28];    /* "A B": the element must be inside one like A */
     struct css_props p;
 };
 
@@ -786,6 +876,105 @@ static int font_size_class(const char *v, int n)
 }
 
 /* "color: red; display: none" -> props. */
+/* "12px" "1.5em" "2rem" "50%" "0" -> pixels (or the percentage, *pct = 1). -9999: not a length. */
+static int css_length(const char *v, int vl, int *pct)
+{
+    int whole = 0, frac = 0, fdig = 0, k = 0, neg = 0, any = 0;
+
+    *pct = 0;
+    if (k < vl && v[k] == '-') { neg = 1; k++; }
+    for (; k < vl && v[k] >= '0' && v[k] <= '9'; k++) { whole = whole * 10 + v[k] - '0'; any = 1; if (whole > 100000) whole = 100000; }
+    if (k < vl && v[k] == '.')
+        for (k++; k < vl && v[k] >= '0' && v[k] <= '9'; k++)
+            if (fdig < 2) { frac = frac * 10 + v[k] - '0'; fdig++; any = 1; }
+    if (!any)
+        return starts_with(v, "auto") ? -9998 : -9999;
+    while (fdig < 2) { frac *= 10; fdig++; }
+    int hundredths = whole * 100 + frac;
+    int px;
+    if (k < vl && v[k] == '%') { *pct = 1; px = hundredths / 100; }
+    else if (k + 1 < vl && (v[k] == 'e' || v[k] == 'r') && (v[k + 1] == 'm' || v[k + 1] == 'e'))
+        px = hundredths * 16 / 100;                     /* em / rem */
+    else if (k + 1 < vl && v[k] == 'v' && v[k + 1] == 'w')
+    {
+        *pct = 1;
+        px = hundredths / 100;
+    }
+    else if (k + 1 < vl && v[k] == 'c' && v[k + 1] == 'h')
+        px = hundredths * 8 / 100;
+    else if (k + 1 < vl && v[k] == 'p' && v[k + 1] == 't')
+        px = hundredths * 4 / 300;
+    else
+        px = hundredths / 100;
+    return neg ? -px : px;
+}
+
+/* The next word of a value ("10px 20px"): its start and length. */
+static int css_word(const char *v, int vl, int *k, int *len)
+{
+    while (*k < vl && (is_space(v[*k]) || v[*k] == ','))
+        (*k)++;
+    if (*k >= vl)
+        return 0;
+    int s = *k, par = 0;
+    while (*k < vl && ((!is_space(v[*k]) && v[*k] != ',') || par))
+    {
+        if (v[*k] == '(') par++;
+        if (v[*k] == ')' && par) par--;
+        (*k)++;
+    }
+    *len = *k - s;
+    *k = s;
+    return 1;
+}
+
+static void css_tracks(const char *v, int vl, struct css_props *p)
+{
+    int k = 0, len, n = 0;
+
+    p->grid_n = 0;
+    p->grid_min = 0;
+    while (n < TRACKS && css_word(v, vl, &k, &len))
+    {
+        const char *w = v + k;
+        if (starts_with(w, "repeat("))
+        {
+            /* repeat(3, 1fr) / repeat(auto-fill, minmax(200px, 1fr)) */
+            const char *a = w + 7;
+            int pct;
+            if (starts_with(a, "auto-fill") || starts_with(a, "auto-fit"))
+            {
+                const char *m = a;
+                while (m < w + len && !(*m >= '0' && *m <= '9'))
+                    m++;
+                int min = css_length(m, (int)(w + len - m), &pct);
+                p->grid_min = (short)(min > 40 && !pct ? min : 200);
+                p->grid_n = 0;
+                return;
+            }
+            int count = 0;
+            while (*a >= '0' && *a <= '9') count = count * 10 + *a++ - '0';
+            while (*a == ',' || *a == ' ') a++;
+            int t = -1;
+            if (!starts_with(a, "minmax"))
+            {
+                int l = css_length(a, (int)(w + len - a), &pct);
+                if (l > 0 && !pct && !contains(a, "fr")) t = l;
+            }
+            for (int i = 0; i < count && n < TRACKS; i++)
+                p->track[n++] = (short)t;
+        }
+        else
+        {
+            int pct, l = css_length(w, len, &pct);
+            int fr = len > 2 && w[len - 2] == 'f' && w[len - 1] == 'r';
+            p->track[n++] = (short)(fr || l <= 0 || pct || starts_with(w, "minmax") || starts_with(w, "auto") ? -1 : l);
+        }
+        k += len;
+    }
+    p->grid_n = (signed char)n;
+}
+
 static void parse_decls(const char *d, int n, struct css_props *p)
 {
     int i = 0;
@@ -831,10 +1020,118 @@ static void parse_decls(const char *d, int n, struct css_props *p)
         int nl = ne - ns, vl = ve - vs;
         #define PROP(s) (nl == str_len(s) && starts_with(name, s))
 
+        int pct;
         if (PROP("display"))
             p->display = starts_with(v, "none") ? 1 : (starts_with(v, "inline") ? 3 :
-                         (starts_with(v, "block") || starts_with(v, "flex") || starts_with(v, "grid") ||
-                          starts_with(v, "list-item") || starts_with(v, "table")) ? 2 : p->display);
+                         starts_with(v, "flex") ? 4 : starts_with(v, "grid") ? 5 :
+                         (starts_with(v, "block") || starts_with(v, "list-item") || starts_with(v, "table")) ? 2 : p->display);
+        else if (PROP("flex-direction"))
+            p->column = (unsigned char)(starts_with(v, "column") ? 1 : 2);
+        else if (PROP("flex-wrap"))
+            p->wrap = (unsigned char)(starts_with(v, "wrap") ? 1 : 2);
+        else if (PROP("flex-flow"))
+        {
+            if (contains(v, "column")) p->column = 1; else if (contains(v, "row")) p->column = 2;
+            if (contains(v, "nowrap")) p->wrap = 2; else if (contains(v, "wrap")) p->wrap = 1;
+        }
+        else if (PROP("justify-content"))
+            p->justify = (unsigned char)(contains(v, "center") ? 2 : contains(v, "between") || contains(v, "around") ||
+                                         contains(v, "evenly") ? 3 : contains(v, "end") ? 4 : 1);
+        else if (PROP("gap") || PROP("column-gap") || PROP("grid-gap") || PROP("grid-column-gap"))
+        {
+            int k = 0, len;
+            if (PROP("gap") && css_word(v, vl, &k, &len) && k + len < vl)
+            {
+                k += len;                       /* gap: rows columns */
+                css_word(v, vl, &k, &len);
+            }
+            int g = css_length(v + k, vl - k, &pct);
+            if (g >= 0 && !pct) { p->gap = (unsigned char)(g > 80 ? 80 : g); p->has_gap = 1; }
+        }
+        else if (PROP("grid-template-columns"))
+            css_tracks(v, vl, p);
+        else if (PROP("width") || PROP("max-width") || PROP("flex-basis") || PROP("min-width"))
+        {
+            int l = css_length(v, vl, &pct);
+            if (l > 0 && l < 4000)
+            {
+                if (PROP("width")) { p->width = (short)l; p->width_pct = (unsigned char)pct; p->has_width = 1; }
+                else if (PROP("max-width")) { p->max_width = (short)l; p->max_pct = (unsigned char)pct; p->has_max = 1; }
+                else if (PROP("flex-basis")) { p->basis = (short)l; p->basis_pct = (unsigned char)pct; p->has_basis = 1; }
+            }
+        }
+        else if (PROP("flex-grow"))
+            p->grow = (unsigned char)(v[0] >= '1' && v[0] <= '9' ? 1 : 2);
+        else if (PROP("flex"))
+        {
+            p->grow = (unsigned char)((v[0] >= '1' && v[0] <= '9') || starts_with(v, "auto") ? 1 : 2);
+            /* flex: 0 0 240px -> the last word is the size */
+            int k = 0, len, last = -1, last_len = 0;
+            while (css_word(v, vl, &k, &len)) { last = k; last_len = len; k += len; }
+            if (last >= 0)
+            {
+                int l = css_length(v + last, last_len, &pct);
+                int unit = last_len > 0 && (v[last + last_len - 1] == 'x' || v[last + last_len - 1] == '%' ||
+                                            v[last + last_len - 1] == 'm');
+                if (l > 0 && unit) { p->basis = (short)l; p->basis_pct = (unsigned char)pct; p->has_basis = 1; }
+            }
+        }
+        else if (PROP("padding") || PROP("padding-top") || PROP("padding-right") || PROP("padding-bottom") ||
+                 PROP("padding-left") || PROP("padding-inline") || PROP("padding-block"))
+        {
+            int val[4], cnt = 0, k = 0, len;
+            while (cnt < 4 && css_word(v, vl, &k, &len))
+            {
+                int l = css_length(v + k, len, &pct);
+                val[cnt++] = l < 0 || pct ? 0 : l > 100 ? 100 : l;
+                k += len;
+            }
+            if (!cnt) continue;
+            if (!p->has_pad)
+                for (int q = 0; q < 4; q++) p->pad[q] = -1;
+            p->has_pad = 1;
+            if (PROP("padding"))
+            {
+                int t = val[0], r = cnt > 1 ? val[1] : t, b = cnt > 2 ? val[2] : t, l = cnt > 3 ? val[3] : r;
+                p->pad[0] = (signed char)t; p->pad[1] = (signed char)r; p->pad[2] = (signed char)b; p->pad[3] = (signed char)l;
+            }
+            else if (PROP("padding-inline")) { p->pad[1] = p->pad[3] = (signed char)val[0]; if (cnt > 1) p->pad[1] = (signed char)val[1]; }
+            else if (PROP("padding-block")) { p->pad[0] = p->pad[2] = (signed char)val[0]; if (cnt > 1) p->pad[2] = (signed char)val[1]; }
+            else p->pad[PROP("padding-top") ? 0 : PROP("padding-right") ? 1 : PROP("padding-bottom") ? 2 : 3] = (signed char)val[0];
+        }
+        else if (PROP("margin") || PROP("margin-inline"))
+        {
+            /* Only "auto" on both sides matters: centred. */
+            int k = 0, len, words[4], cnt = 0;
+            while (cnt < 4 && css_word(v, vl, &k, &len))
+            {
+                words[cnt++] = starts_with(v + k, "auto");
+                k += len;
+            }
+            if (cnt == 1 || (PROP("margin-inline") && cnt == 1)) p->margin_auto = (unsigned char)words[0];
+            else if (cnt >= 2) p->margin_auto = (unsigned char)(words[1] && (cnt < 4 || words[3]));
+        }
+        else if (PROP("margin-left") || PROP("margin-right"))
+        {
+            if (starts_with(v, "auto")) p->margin_auto = 1;
+        }
+        else if (PROP("border-radius"))
+        {
+            int l = css_length(v, vl, &pct);
+            if (l >= 0) { p->radius = (unsigned char)(pct ? 24 : l > 40 ? 40 : l); p->has_radius = 1; }
+        }
+        else if (PROP("border") || PROP("border-top") || PROP("border-bottom") || PROP("outline"))
+        {
+            u32 c;
+            int k = 0, len;
+            if (starts_with(v, "none") || starts_with(v, "0"))
+                continue;
+            while (css_word(v, vl, &k, &len))
+            {
+                if (parse_color(v + k, len, &c)) { p->border = c; p->has_border = PROP("border") ? 1 : 2; break; }
+                k += len;
+            }
+        }
         else if (PROP("visibility"))
         {
             if (starts_with(v, "hidden"))
@@ -911,26 +1208,51 @@ static void merge_props(struct css_props *to, const struct css_props *from)
     if (from->big) to->big = from->big;
     if (from->has_color) { to->has_color = 1; to->color = from->color; }
     if (from->has_bg) { to->has_bg = 1; to->bg = from->bg; }
+    if (from->has_width) { to->has_width = 1; to->width = from->width; to->width_pct = from->width_pct; }
+    if (from->has_max) { to->has_max = 1; to->max_width = from->max_width; to->max_pct = from->max_pct; }
+    if (from->has_basis) { to->has_basis = 1; to->basis = from->basis; to->basis_pct = from->basis_pct; }
+    if (from->has_pad)
+    {
+        if (!to->has_pad)
+            for (int q = 0; q < 4; q++) to->pad[q] = -1;
+        to->has_pad = 1;
+        for (int q = 0; q < 4; q++)
+            if (from->pad[q] >= 0) to->pad[q] = from->pad[q];
+    }
+    if (from->margin_auto) to->margin_auto = from->margin_auto;
+    if (from->has_radius) { to->has_radius = 1; to->radius = from->radius; }
+    if (from->has_border) { to->has_border = from->has_border; to->border = from->border; }
+    if (from->wrap) to->wrap = from->wrap;
+    if (from->grow) to->grow = from->grow;
+    if (from->column) to->column = from->column;
+    if (from->justify) to->justify = from->justify;
+    if (from->has_gap) { to->has_gap = 1; to->gap = from->gap; }
+    if (from->grid_n || from->grid_min)
+    {
+        to->grid_n = from->grid_n;
+        to->grid_min = from->grid_min;
+        for (int q = 0; q < TRACKS; q++) to->track[q] = from->track[q];
+    }
 }
 
 /* One simple selector ("div.note", ".x", "#main", "p") -> a rule; 0 if it isn't simple. */
-static int parse_selector(const char *s, int n, struct css_rule *r)
+/* One compound ("div.card#main") into tag / classes / id. 0 = can't use it. */
+static int parse_compound(const char *s, int n, char *tag, char cls[][28], int max_cls, char *id)
 {
-    while (n > 0 && is_space(*s)) { s++; n--; }
-    while (n > 0 && is_space(s[n - 1])) n--;
-    if (n <= 0)
-        return 0;
-
-    r->tag[0] = r->cls[0][0] = r->cls[1][0] = r->id[0] = 0;
     int i = 0, classes = 0;
 
+    tag[0] = id[0] = 0;
+    for (int k = 0; k < max_cls; k++)
+        cls[k][0] = 0;
+    if (n <= 0)
+        return 0;
     while (i < n)
     {
         char kind = 't';
         if (s[i] == '.' || s[i] == '#')
             kind = s[i++];
         else if (i > 0)
-            return 0;
+            return 0;               /* :hover, [attr], ::before...: not used */
 
         int st = i;
         while (i < n && ((s[i] >= 'a' && s[i] <= 'z') || (s[i] >= 'A' && s[i] <= 'Z') ||
@@ -938,13 +1260,9 @@ static int parse_selector(const char *s, int n, struct css_rule *r)
             i++;
         int len = i - st;
         if (len <= 0)
-        {
-            if (kind == 't' && s[i] == '*' && n == 1)
-                return 0;               /* "*": everything; not worth it */
             return 0;
-        }
 
-        char *to = kind == 't' ? r->tag : kind == '#' ? r->id : classes < 2 ? r->cls[classes++] : 0;
+        char *to = kind == 't' ? tag : kind == '#' ? id : classes < max_cls ? cls[classes++] : 0;
         int max = kind == 't' ? 12 : 28;
         if (!to || len >= max)
             return 0;
@@ -952,8 +1270,85 @@ static int parse_selector(const char *s, int n, struct css_rule *r)
             to[k] = (char)lower(s[st + k]);
         to[len] = 0;
     }
+    return 1;
+}
 
-    /* html, body: the page background lives there. */
+static int parse_selector(const char *s, int n, struct css_rule *r)
+{
+    while (n > 0 && is_space(*s)) { s++; n--; }
+    while (n > 0 && is_space(s[n - 1])) n--;
+    if (n <= 0)
+        return 0;
+
+    /* The last compound is the element; the one before it (if any) an ancestor. */
+    int end = n, start = n;
+    while (start > 0 && !is_space(s[start - 1]) && s[start - 1] != '>' && s[start - 1] != '+' && s[start - 1] != '~')
+        start--;
+    if (!parse_compound(s + start, end - start, r->tag, r->cls, 2, r->id))
+        return 0;
+
+    r->a_tag[0] = r->a_cls[0] = r->a_id[0] = 0;
+    int k = start;
+    while (k > 0 && (is_space(s[k - 1]) || s[k - 1] == '>'))
+        k--;
+    if (k > 0)
+    {
+        if (s[k - 1] == '+' || s[k - 1] == '~')
+            return 0;               /* siblings: not followed */
+        int a_end = k;
+        while (k > 0 && !is_space(s[k - 1]) && s[k - 1] != '>' && s[k - 1] != '+' && s[k - 1] != '~')
+            k--;
+        char cls[1][28];
+        if (!parse_compound(s + k, a_end - k, r->a_tag, cls, 1, r->a_id))
+            return 0;
+        str_copy(r->a_cls, cls[0], sizeof(r->a_cls));
+        if (!r->a_tag[0] && !r->a_cls[0] && !r->a_id[0])
+            return 0;
+        /* "html body", "body .x": every element is inside those. */
+        if (!r->a_cls[0] && !r->a_id[0] && (str_eq(r->a_tag, "html") || str_eq(r->a_tag, "body")))
+            r->a_tag[0] = 0;
+    }
+    return 1;
+}
+
+/* "(min-width: 768px) and (max-width: 1200px)", "screen", "print"... */
+static const char *strstr_local(const char *h, const char *w)
+{
+    for (; *h; h++)
+        if (starts_with(h, w))
+            return h;
+    return 0;
+}
+
+static int media_matches(const char *c, int n)
+{
+    char q[160];
+    int k = n < 159 ? n : 159;
+    for (int i = 0; i < k; i++)
+        q[i] = (char)lower(c[i]);
+    q[k] = 0;
+    int room = WIDTH - side_w();
+
+    if (contains(q, "print") && !contains(q, "screen"))
+        return 0;
+    if (contains(q, "prefers-color-scheme"))
+        return contains(q, "dark") ? !theme.light : theme.light;
+    if (contains(q, "prefers-reduced-motion") || contains(q, "hover: none") || contains(q, "pointer: coarse") ||
+        contains(q, "orientation: portrait"))
+        return 0;
+    for (const char *p = q; (p = strstr_local(p, "width")); p += 5)
+    {
+        int is_min = p >= q + 4 && starts_with(p - 4, "min-");
+        int is_max = p >= q + 4 && starts_with(p - 4, "max-");
+        const char *v = p + 5;
+        while (*v == ':' || *v == ' ')
+            v++;
+        int pct, px = css_length(v, str_len(v), &pct);
+        if (px <= 0 || pct)
+            continue;
+        if (is_min && room < px) return 0;
+        if (is_max && room > px) return 0;
+    }
     return 1;
 }
 
@@ -985,9 +1380,22 @@ static void parse_css(const char *t, int n)
 
         if (t[i] == '@')
         {
-            /* @media, @font-face ...: skip the whole block (or the statement). */
+            /* @media for this window's width: its rules count. Other @ blocks: skipped. */
+            int at = i;
             while (i < n && t[i] != '{' && t[i] != ';')
                 i++;
+            if (i < n && t[i] == '{' && starts_with(t + at, "@media") && media_matches(t + at + 6, i - at - 6))
+            {
+                int nest = 0, start = i + 1;
+                for (; i < n; i++)
+                {
+                    if (t[i] == '{') nest++;
+                    else if (t[i] == '}' && --nest == 0) break;
+                }
+                parse_css(t + start, i - start);
+                i++;
+                continue;
+            }
             if (i < n && t[i] == '{')
             {
                 int nest = 0;
@@ -1019,7 +1427,10 @@ static void parse_css(const char *t, int n)
         struct css_props props = { 0 };
         parse_decls(t + dec, dec_end - dec, &props);
         if (!props.display && !props.bold && !props.italic && !props.underline && !props.align &&
-            !props.big && !props.has_color && !props.has_bg)
+            !props.big && !props.has_color && !props.has_bg && !props.has_width && !props.has_max &&
+            !props.has_basis && !props.has_pad && !props.margin_auto && !props.has_radius &&
+            !props.has_border && !props.wrap && !props.column && !props.justify && !props.has_gap && !props.grow &&
+            !props.grid_n && !props.grid_min)
             continue;
 
         /* "a, b, c { }": each selector on its own. */
@@ -1086,6 +1497,8 @@ static int has_class(const char *list, const char *word)
 }
 
 /* What CSS says about this element (tag name, then the tag's text for its attributes). */
+static int inside_like(const char *a_tag, const char *a_cls, const char *a_id);
+
 static void element_props(const char *name, int name_len, const char *tag, int n, struct css_props *out)
 {
     char cls[160], id[40], st[512];
@@ -1106,6 +1519,8 @@ static void element_props(const char *name, int name_len, const char *tag, int n
         if (rule->cls[0][0] && (!have_cls || !has_class(cls, rule->cls[0])))
             continue;
         if (rule->cls[1][0] && (!have_cls || !has_class(cls, rule->cls[1])))
+            continue;
+        if ((rule->a_tag[0] || rule->a_cls[0] || rule->a_id[0]) && !inside_like(rule->a_tag, rule->a_cls, rule->a_id))
             continue;
         merge_props(out, &rule->p);
     }
@@ -1192,6 +1607,7 @@ static int new_field(int type, const char *tag, int n)
 
     f->form = (short)current_form;
     f->type = (unsigned char)type;
+    f->node = mx_number(tag, n);
     f->box = -1;
     f->options = 0;
     f->label = -1;
@@ -1243,6 +1659,7 @@ static const char *form_tag(const char *name, const char *tag, int n, int closin
             f->action = attribute_text(tag, n, "action", buf, sizeof(buf)) && buf[0]
                       ? pool_add(buf, str_len(buf)) : -1;
             f->post = attribute(tag, n, "method", buf, sizeof(buf)) && starts_with(buf, "post");
+            f->node = mx_number(tag, n);
             current_form = form_count++;
             new_line();
         }
@@ -1574,6 +1991,18 @@ static void image_tag(const char *tag, int n, struct style *st)
             im->nat_w = im->nat_h = 0;
             im->state = IMG_WAITING;
             im->pic.pixels = 0;
+
+            /* A script changed the page: pictures already here stay. */
+            for (int k = 0; dom_relaying && k < saved_image_count; k++)
+                if ((saved_images[k].state == IMG_READY || saved_images[k].state == IMG_FAILED) &&
+                    str_eq(saved_images[k].url, im->url) && !im->data_len)
+                {
+                    im->nat_w = saved_images[k].nat_w;
+                    im->nat_h = saved_images[k].nat_h;
+                    im->state = saved_images[k].state;
+                    im->pic = saved_images[k].pic;
+                    break;
+                }
         }
     }
 
@@ -1612,6 +2041,9 @@ static void image_tag(const char *tag, int n, struct style *st)
 struct frame
 {
     char tag[12];
+    char cls[64], id[28];       /* for CSS rules like ".card h2" */
+    int flex;                   /* a flex / grid container: its tables[] entry, -1 = no */
+    int pad_bottom;
     struct style saved;         /* the style before the element */
     int back_box, back_y;       /* its background box (being stretched), -1 = none */
     int made_block;             /* display: block on something inline */
@@ -1620,6 +2052,26 @@ struct frame
 
 static struct frame frames[MAX_FRAMES];
 static int frame_count;
+
+static int flex_open(const struct css_props *cp, const char *after);
+static void flex_close(int ti);
+
+/* Is the element being laid out inside one like this (tag / class / id)? */
+static int inside_like(const char *a_tag, const char *a_cls, const char *a_id)
+{
+    for (int i = frame_count - 1; i >= 0; i--)
+    {
+        struct frame *f = &frames[i];
+        if (a_tag[0] && !str_eq(f->tag, a_tag))
+            continue;
+        if (a_id[0] && !str_eq(f->id, a_id))
+            continue;
+        if (a_cls[0] && !has_class(f->cls, a_cls))
+            continue;
+        return 1;
+    }
+    return 0;
+}
 
 static int name_is(const char *name, int nl, const char *word)
 {
@@ -1708,10 +2160,17 @@ static const char *skip_element(const char *name, int nl, const char *p)
 
 static void finish_frame(struct frame *f, struct style *s)
 {
+    if (f->flex >= 0)
+        flex_close(f->flex);
+    if (f->pad_bottom)
+    {
+        new_line();
+        cursor_y += f->pad_bottom;
+    }
     if (f->back_box >= 0 && f->back_box < box_count)
     {
         new_line();
-        int h = cursor_y - f->back_y + 4;
+        int h = cursor_y - f->back_y + (f->pad_bottom ? 0 : 4);
         boxes[f->back_box].h = (short)(h > 0 ? h : 1);
         cursor_y += 6;
     }
@@ -1788,7 +2247,7 @@ static void auto_close(const char *name, int nl, struct style *s)
 
 /* An element starts: its CSS takes effect until it ends. */
 static void push_frame(const char *name, int nl, const struct style *before, const struct css_props *cp,
-                       struct style *s)
+                       struct style *s, const char *tag, int n, const char *after)
 {
     if (frame_count >= MAX_FRAMES)
         return;
@@ -1802,14 +2261,50 @@ static void push_frame(const char *name, int nl, const struct style *before, con
     f->back_box = -1;
     f->made_block = 0;
     f->edges = 0;
+    f->flex = -1;
+    f->pad_bottom = 0;
+    if (!attribute(tag, n, "class", f->cls, sizeof(f->cls)))
+        f->cls[0] = 0;
+    if (!attribute(tag, n, "id", f->id, sizeof(f->id)))
+        f->id[0] = 0;
+    for (int i = 0; f->id[i]; i++)
+        f->id[i] = (char)lower(f->id[i]);
 
     int block = is_block(name, nl);
 
-    if (cp->display == 2 && !block)
+    if ((cp->display == 2 || cp->display == 4 || cp->display == 5) && !block)
     {
         new_line();
         f->made_block = 1;
         block = 1;
+    }
+    int cell = name_is(name, nl, "td") || name_is(name, nl, "th") || name_is(name, nl, "tr") ||
+               name_is(name, nl, "table") || name_is(name, nl, "body") || name_is(name, nl, "html");
+
+    /* width / max-width, and margin: auto (centred). */
+    if (block && !cell && (cp->has_width || cp->has_max))
+    {
+        new_line();
+        int room = right_edge - left_edge();
+        int w = room;
+        if (cp->has_width)
+            w = cp->width_pct ? room * cp->width / 100 : cp->width;
+        if (cp->has_max)
+        {
+            int m = cp->max_pct ? room * cp->max_width / 100 : cp->max_width;
+            if (w > m)
+                w = m;
+        }
+        if (w >= 40 && w < room - 1)
+        {
+            f->edges = 1;
+            f->saved_left = block_left;
+            f->saved_right = right_edge;
+            int x = left_edge() + (cp->margin_auto ? (room - w) / 2 : 0);
+            block_left = x - list_depth * 26;
+            right_edge = x + w;
+            cursor_x = line_start = left_edge();
+        }
     }
 
     if (cp->bold) s->bold = cp->bold == 1;
@@ -1835,16 +2330,67 @@ static void push_frame(const char *name, int nl, const struct style *before, con
         else if (block)
         {
             /* A box behind the element, stretched to its end later. */
-            int x = left_edge() - 6, w = right_edge - left_edge() + 12;
-            struct box *b = add_box(BOX_BACK, x, cursor_y - 4, w, 0, cp->bg);
+            int boxed = f->edges || cp->has_pad;
+            int x = boxed ? left_edge() : left_edge() - 6, w = right_edge - left_edge() + (boxed ? 0 : 12);
+            int y = cp->has_pad ? cursor_y : cursor_y - 4;
+            struct box *b = add_box(BOX_BACK, x, y, w, 0, cp->bg);
             if (b)
             {
                 f->back_box = box_count - 1;
-                f->back_y = cursor_y - 4;
+                f->back_y = y;
                 s->bg = cp->bg;
+                if (cp->has_radius)
+                    b->pad = (unsigned char)(cp->radius + 1);
+                if (cp->has_border == 1)
+                {
+                    b->underline = 3;           /* with a border */
+                    b->text = (int)cp->border;
+                }
             }
         }
     }
+    else if (block && cp->has_border == 1 && !cell)
+    {
+        /* Only a border: an outline, stretched to the end later. */
+        new_line();
+        int y = cp->has_pad ? cursor_y : cursor_y - 4;
+        struct box *b = add_box(BOX_BACK, left_edge() - (f->edges || cp->has_pad ? 0 : 6), y,
+                                right_edge - left_edge() + (f->edges || cp->has_pad ? 0 : 12), 0, cp->border);
+        if (b)
+        {
+            f->back_box = box_count - 1;
+            f->back_y = y;
+            b->underline = 2;
+            b->text = (int)s->bg;
+            if (cp->has_radius)
+                b->pad = (unsigned char)(cp->radius + 1);
+        }
+    }
+
+    /* padding: the content moves in. */
+    if (block && !cell && cp->has_pad)
+    {
+        new_line();
+        if (!f->edges)
+        {
+            f->edges = 1;
+            f->saved_left = block_left;
+            f->saved_right = right_edge;
+        }
+        int t = cp->pad[0] > 0 ? cp->pad[0] : 0, r = cp->pad[1] > 0 ? cp->pad[1] : 0;
+        int b = cp->pad[2] > 0 ? cp->pad[2] : 0, l = cp->pad[3] > 0 ? cp->pad[3] : 0;
+        if (right_edge - left_edge() - l - r < 60)
+            l = r = 0;
+        cursor_y += t;
+        block_left += l;
+        right_edge -= r;
+        f->pad_bottom = b;
+        cursor_x = line_start = left_edge();
+    }
+
+    /* display: flex (a row) or grid: the children side by side. */
+    if ((cp->display == 4 && cp->column != 1) || cp->display == 5)
+        f->flex = flex_open(cp, after);
 
     /* Quotes: indented. */
     if (name_is(name, nl, "blockquote"))
@@ -1863,11 +2409,12 @@ static void push_frame(const char *name, int nl, const struct style *before, con
 
 /* ---------- tables: cells side by side ---------- */
 
-#define MAX_TABLES 6
+#define MAX_TABLES 12
 #define MAX_COLS   16
 
 struct table_ctx
 {
+    int flex, gap;              /* a flex / grid container (CSS), its gap */
     int left, right, cols;
     int col_x[MAX_COLS + 1];
     int row_y, row_max, col, in_row, in_cell;
@@ -1966,7 +2513,7 @@ static void finish_row(struct table_ctx *t)
     finish_cell(t);
     if (t->in_row)
     {
-        cursor_y = t->row_max + 2;
+        cursor_y = t->row_max + (t->flex ? t->gap : 2);
         t->in_row = 0;
     }
     block_left = t->left;
@@ -1983,6 +2530,8 @@ static void table_open(const char *tag, int n, const char *p)
     struct table_ctx *t = &tables[table_depth++];
     char v[16];
 
+    t->flex = 0;
+    t->gap = 0;
     t->saved_left = block_left;
     t->saved_right = right_edge;
     t->saved_depth = list_depth;
@@ -2068,6 +2617,312 @@ static void table_close(void)
     cursor_y += 6;
 }
 
+
+/* ---------- flex and grid (CSS): laid out like a table's columns ---------- */
+
+struct flex_child
+{
+    int w;                      /* its own width (pixels), 0 = none given */
+    int content;                /* how wide its words are */
+    int grow;                   /* flex: 1 - takes what's left */
+};
+
+/* The container's children, from the HTML after its tag. */
+static int flex_children(const char *q, int room, struct flex_child *out, int max)
+{
+    int depth = 0, count = 0, text_run = 0;
+    char words[160];
+    int wl = 0, cur = -1, pad = 0;
+
+    #define CHILD_DONE() do { if (cur >= 0) { words[wl] = 0; \
+        int cw = text_width(words, FONT_UI) + pad + 4; out[cur].content = cw > room ? room : cw; } \
+        cur = -1; wl = 0; } while (0)
+
+    while (*q && count < max)
+    {
+        if (*q != '<')
+        {
+            if (depth == 0 && !is_space(*q) && !text_run)
+            {
+                CHILD_DONE();
+                out[count].w = 0;
+                out[count].grow = 0;
+                out[count].content = 0;
+                cur = count++;
+                pad = 0;
+                text_run = 1;
+            }
+            if (cur >= 0 && wl < 150 && !(is_space(*q) && (wl == 0 || words[wl - 1] == ' ')))
+            {
+                if (*q == '&')
+                {
+                    while (*q && *q != ';' && *q != '<') q++;   /* an entity: one letter's room */
+                    words[wl++] = 'x';
+                    if (*q == ';') q++;
+                    continue;
+                }
+                words[wl++] = is_space(*q) ? ' ' : *q;
+            }
+            q++;
+            continue;
+        }
+        if (starts_with(q, "<!--"))
+        {
+            while (*q && !starts_with(q, "-->"))
+                q++;
+            continue;
+        }
+        text_run = 0;
+        const char *tg = q + 1;
+        int tn = 0;
+        while (tg[tn] && tg[tn] != '>')
+            tn++;
+        int cl = tg[0] == '/';
+        const char *nm = cl ? tg + 1 : tg;
+        int nml = 0;
+        while (nm + nml < tg + tn && !is_space(nm[nml]) && nm[nml] != '/' && nm[nml] != '>')
+            nml++;
+        q = tg + tn + (tg[tn] ? 1 : 0);
+        if (!nml || nm[0] == '!')
+            continue;
+
+        if (cl)
+        {
+            if (depth == 0)
+                break;
+            depth--;
+            if (depth == 0)
+                CHILD_DONE();
+            continue;
+        }
+        if (depth == 0)
+        {
+            CHILD_DONE();
+            struct css_props cp = { 0 };
+            element_props(nm, nml, tg, tn, &cp);
+            if (cp.display != 1 && !name_is(nm, nml, "script") && !name_is(nm, nml, "style") &&
+                !name_is(nm, nml, "template") && !(name_is(nm, nml, "input") && contains(tg, "hidden")) &&
+                !name_is(nm, nml, "br"))
+            {
+                int w = 0;
+                if (cp.has_basis) w = cp.basis_pct ? room * cp.basis / 100 : cp.basis;
+                else if (cp.has_width) w = cp.width_pct ? room * cp.width / 100 : cp.width;
+                else if (name_is(nm, nml, "img")) w = number_attr(tg, tn, "width");
+                if (cp.has_max)
+                {
+                    int m = cp.max_pct ? room * cp.max_width / 100 : cp.max_width;
+                    if (w > m) w = m;
+                }
+                out[count].w = w > room ? room : w;
+                out[count].grow = cp.grow == 1;
+                out[count].content = name_is(nm, nml, "img") ? (w ? w : 120) :
+                                     name_is(nm, nml, "input") || name_is(nm, nml, "select") ? 180 :
+                                     name_is(nm, nml, "button") ? 60 : 0;
+                pad = cp.has_pad ? (cp.pad[1] > 0 ? cp.pad[1] : 0) + (cp.pad[3] > 0 ? cp.pad[3] : 0) : 0;
+                cur = is_void(nm, nml) ? -1 : count;
+                wl = 0;
+                count++;
+            }
+        }
+        else if (cur >= 0 && wl > 0 && wl < 150 && is_block(nm, nml))
+            words[wl++] = ' ';
+        /* Elements whose insides are text: skip to their end. */
+        if (name_is(nm, nml, "script") || name_is(nm, nml, "style") || name_is(nm, nml, "textarea") ||
+            name_is(nm, nml, "title"))
+        {
+            for (; *q; q++)
+            {
+                if (q[0] != '<' || q[1] != '/')
+                    continue;
+                int k = 0;
+                while (k < nml && q[2 + k] && lower(q[2 + k]) == lower(nm[k]))
+                    k++;
+                if (k == nml)
+                    break;
+            }
+            continue;
+        }
+        if (!is_void(nm, nml) && tg[tn - 1] != '/')
+            depth++;
+    }
+    CHILD_DONE();
+    #undef CHILD_DONE
+    return count;
+}
+
+static void plan_flex(struct table_ctx *t, const struct css_props *cp, const char *after)
+{
+    struct flex_child kids[64];
+    int room = t->right - t->left, gap = t->gap;
+    int n = flex_children(after, room, kids, 64);
+    int widths[MAX_COLS];
+    int cols;
+
+    if (cp->display == 5)
+    {
+        /* grid-template-columns */
+        if (cp->grid_n > 0)
+        {
+            cols = cp->grid_n > MAX_COLS ? MAX_COLS : cp->grid_n;
+            for (int i = 0; i < cols; i++)
+                widths[i] = cp->track[i] > 0 ? cp->track[i] : 0;
+        }
+        else if (cp->grid_min > 0)
+        {
+            cols = (room + gap) / (cp->grid_min + gap);
+            if (cols > n && n > 0) cols = n;
+            for (int i = 0; i < MAX_COLS; i++)
+                widths[i] = 0;
+        }
+        else
+        {
+            cols = 1;
+            widths[0] = 0;
+        }
+    }
+    else
+    {
+        cols = n > 0 ? n : 1;
+        if (cols > MAX_COLS) cols = MAX_COLS;
+
+        /* Each item's width: its own, or its words' (flex: 1 items share what's left). */
+        int want[MAX_COLS + 1];
+        int fit = 0, used = 0;
+        for (int i = 0; i < n && fit < MAX_COLS; i++)
+        {
+            int w = kids[i].w ? kids[i].w : kids[i].content ? kids[i].content : 160;
+            if (fit && used + gap + w > room && (cp->wrap == 1 || room / (fit + 1) < 50))
+                break;
+            want[fit] = w;
+            used += (fit ? gap : 0) + w;
+            fit++;
+        }
+        if (fit && fit < cols)
+            cols = fit;
+
+        /* Fits on the row as they are: keep their widths (growing ones share the rest). */
+        int all_fit = used <= room && cols == fit;
+        for (int i = 0; i < cols; i++)
+        {
+            if (i >= n) widths[i] = 0;
+            else if (kids[i].grow) widths[i] = 0;
+            else if (kids[i].w) widths[i] = kids[i].w;
+            else widths[i] = all_fit && cp->wrap != 1 ? want[i] : 0;
+        }
+    }
+    if (cols < 1)
+        cols = 1;
+    if (cols > MAX_COLS)
+        cols = MAX_COLS;
+
+    /* Fixed widths keep theirs (if they fit); the rest share what's left. */
+    int room_left = room - gap * (cols - 1);
+    int fixed = 0, flexible = 0;
+    for (int i = 0; i < cols; i++)
+        if (widths[i] > 0) fixed += widths[i]; else flexible++;
+    if (fixed > room_left)
+    {
+        for (int i = 0; i < cols; i++)
+            widths[i] = widths[i] * room_left / (fixed ? fixed : 1);
+        fixed = room_left;
+    }
+    int share = flexible ? (room_left - fixed) / flexible : 0;
+
+    int x = t->left, extra_gap = 0;
+    if (!flexible && fixed < room_left)
+    {
+        int spare = room_left - fixed;
+        if (cp->justify == 2) x += spare / 2;
+        else if (cp->justify == 4) x += spare;
+        else if (cp->justify == 3 && cols > 1) extra_gap = spare / (cols - 1);
+    }
+    for (int i = 0; i < cols; i++)
+    {
+        t->col_x[i] = x;
+        x += (widths[i] > 0 ? widths[i] : share) + gap + extra_gap;
+    }
+    t->col_x[cols] = x;
+    t->gap = gap + extra_gap;
+    t->cols = cols;
+}
+
+static int flex_open(const struct css_props *cp, const char *after)
+{
+    new_line();
+    if (table_depth >= MAX_TABLES)
+        return -1;
+
+    struct table_ctx *t = &tables[table_depth++];
+    t->flex = 1;
+    t->gap = cp->has_gap ? cp->gap : (cp->display == 5 ? 0 : 0);
+    t->saved_left = block_left;
+    t->saved_right = right_edge;
+    t->saved_depth = list_depth;
+    t->left = left_edge();
+    t->right = right_edge;
+    list_depth = 0;
+    block_left = t->left;
+    right_edge = t->right;
+    t->in_row = t->in_cell = 0;
+    t->row_y = t->row_max = cursor_y;
+    t->col = 0;
+    plan_flex(t, cp, after);
+    return table_depth - 1;
+}
+
+/* A child of a flex / grid container starts: the next column (or row). */
+static void flex_item(int ti)
+{
+    struct table_ctx *t = &tables[ti];
+
+    if (ti != table_depth - 1)
+        return;                     /* a <table> inside was left open */
+    if (!t->in_row || t->col >= t->cols)
+    {
+        finish_row(t);
+        t->in_row = 1;
+        t->row_y = t->row_max = cursor_y;
+        t->col = 0;
+    }
+    finish_cell(t);
+
+    int c = t->col;
+    block_left = t->col_x[c];
+    right_edge = t->col_x[c + 1] - t->gap;
+    if (right_edge < block_left + 24)
+        right_edge = block_left + 24;
+    cursor_y = t->row_y;
+    cursor_x = line_start = left_edge();
+    line_h = font_height(FONT_UI) + 4;
+    pending_space = 0;
+    line_first_box = box_count;
+    line_pad = 0;
+    t->in_cell = 1;
+    t->col = c + 1;
+}
+
+static void flex_close(int ti)
+{
+    while (table_depth > ti && table_depth > 0)
+    {
+        struct table_ctx *t = &tables[--table_depth];
+        int had_row = t->in_row;
+        finish_row(t);
+        if (had_row && t->flex)
+            cursor_y -= t->gap;
+        block_left = t->saved_left;
+        right_edge = t->saved_right;
+        list_depth = t->saved_depth;
+        cursor_x = line_start = left_edge();
+        new_line();
+    }
+}
+
+static int top_flex(void)
+{
+    return frame_count > 0 ? frames[frame_count - 1].flex : -1;
+}
+
 static void layout(void)
 {
     struct style s = { FONT_UI, 0, 0, 0, 0, 0, -1, 0, 0, 0, 0, 0, 0, 0, 0 };
@@ -2078,7 +2933,7 @@ static void layout(void)
     s.bg = page_bg;
     frame_count = 0;
     table_depth = 0;
-    block_left = MARGIN;
+    block_left = side_w() + MARGIN;
     cur_align = 0;
 
     box_count = 0;
@@ -2088,7 +2943,7 @@ static void layout(void)
     title[0] = 0;
     right_edge = WIDTH - MARGIN;
     cursor_y = BAR_H + 24;
-    cursor_x = line_start = MARGIN;
+    cursor_x = line_start = left_edge();
     line_h = font_height(FONT_UI) + 4;
     pending_space = 0;
     back_box = -1;
@@ -2099,14 +2954,26 @@ static void layout(void)
     current_form = -1;
     field_count = 0;
     option_count = 0;
+    node_depth = 0;
+    void_node = -1;
 
     while (*p)
     {
+        void_node = -1;
         if (*p != '<')
         {
             const char *start = p;
             while (*p && *p != '<')
                 p++;
+            if (top_flex() >= 0 && !tables[top_flex()].in_cell)
+            {
+                int blank = 1;
+                for (const char *q = start; q < p; q++)
+                    if (!is_space(*q))
+                        blank = 0;
+                if (!blank)
+                    flex_item(top_flex());
+            }
             add_text(start, (int)(p - start), &s);
             continue;
         }
@@ -2132,6 +2999,35 @@ static void layout(void)
         int framed = nl > 0 && !is_void(name, nl) && !no_frame(name, nl) && tag[n - 1] != '/';
         struct css_props cp = { 0 };
 
+        /* Pages with scripts: which element this is (data-mx="N"). */
+        if (dom_active() && nl > 0)
+        {
+            int h = 0;
+            for (int k = 0; k < nl; k++)
+                h = h * 31 + lower(name[k]);
+            if (!closing)
+            {
+                int id = mx_number(tag, n);
+                if (is_void(name, nl) || tag[n - 1] == '/')
+                    void_node = id;
+                else if (node_depth < 256)
+                {
+                    node_stack[node_depth] = id;
+                    node_name[node_depth++] = h;
+                    if (IS("textarea") || IS("select") || IS("button") || IS("option"))
+                        void_node = id;
+                }
+            }
+            else
+            {
+                int k = node_depth;
+                while (k > 0 && node_name[k - 1] != h)
+                    k--;
+                if (k > 0)
+                    node_depth = k - 1;
+            }
+        }
+
         if (framed && !closing)
         {
             auto_close(name, nl, &s);
@@ -2147,6 +3043,11 @@ static void layout(void)
         struct style before = s;
         if (framed && !closing && cp.display == 1)
             s.hidden = 1;                   /* until it ends */
+
+        /* A child of a flex / grid container: its own column. */
+        if (!closing && nl > 0 && top_flex() >= 0 && !no_frame(name, nl) && !(IS("br") || IS("wbr")) &&
+            !(IS("input") && contains(tag, "hidden")))
+            flex_item(top_flex());
 
         if (IS("title"))
         {
@@ -2315,6 +3216,61 @@ static void layout(void)
                     p++;
             }
         }
+        else if (IS("video") && !closing)
+        {
+            /* A video: a box to click, which downloads it and plays it in Videos. */
+            char src[IMG_URL], best[IMG_URL] = "";
+            if (attribute(tag, n, "src", src, sizeof(src)) && src[0])
+                str_copy(best, src, sizeof(best));
+
+            /* <source> tags inside: an MPEG-1 one if there is one (that's what plays). */
+            const char *end = p;
+            while (*end && !starts_with(end, "</video"))
+                end++;
+            for (const char *q = p; q < end; q++)
+                if (starts_with(q, "<source"))
+                {
+                    const char *st = q + 1;
+                    int sn = 0;
+                    while (st + sn < end && st[sn] != '>')
+                        sn++;
+                    if (attribute(st, sn, "src", src, sizeof(src)) && src[0] &&
+                        (!best[0] || contains(src, ".mpg") || contains(src, ".mpeg")))
+                        str_copy(best, src, sizeof(best));
+                }
+            p = *end ? end : p;
+
+            if (best[0] && link_count < MAX_LINKS && !s.hidden)
+            {
+                char full[IMG_URL + 16];
+                str_copy(full, "matrix:play:", sizeof(full));
+                resolve_link(best, path, full + 12, (int)sizeof(full) - 12);
+                links[link_count] = pool_add(full, str_len(full));
+
+                int vw = right_edge - left_edge();
+                if (vw > 560) vw = 560;
+                int vh = vw * 9 / 16;
+                new_line();
+                struct box *b = add_box(BOX_VIDEO, left_edge(), cursor_y + 4, vw, vh, 0);
+                if (b)
+                {
+                    b->link = (short)link_count;
+                    /* Its name, shown on it. */
+                    const char *nm = best;
+                    for (const char *q = best; *q && *q != '?'; q++)
+                        if (*q == '/')
+                            nm = q + 1;
+                    char label[64];
+                    int k = 0;
+                    while (nm[k] && nm[k] != '?' && k < 63) { label[k] = nm[k]; k++; }
+                    label[k] = 0;
+                    b->text = pool_add(label, k);
+                }
+                link_count++;
+                cursor_y += vh + 12;
+                cursor_x = line_start = left_edge();
+            }
+        }
         else if (IS("img"))
             image_tag(tag, n, &s);
         else if (IS("table"))
@@ -2356,7 +3312,7 @@ static void layout(void)
         {
             /* A style sheet: fetched after the page, then the page is laid out again. */
             char rel[32], href[IMG_URL], media[32];
-            if (fields_fresh && sheet_count < MAX_SHEETS && attribute(tag, n, "rel", rel, sizeof(rel)) &&
+            if (fields_fresh && !dom_relaying && sheet_count < MAX_SHEETS && attribute(tag, n, "rel", rel, sizeof(rel)) &&
                 contains(rel, "stylesheet") && attribute(tag, n, "href", href, sizeof(href)) && href[0] &&
                 !(attribute(tag, n, "media", media, sizeof(media)) && contains(media, "print")))
                 resolve_link(href, path, sheet_urls[sheet_count++], IMG_URL);
@@ -2372,7 +3328,7 @@ static void layout(void)
 
         /* The element's own style, until it ends. */
         if (framed && !closing)
-            push_frame(name, nl, &before, &cp, &s);
+            push_frame(name, nl, &before, &cp, &s, tag, n, p);
         else if (framed && closing)
             pop_frames(name, nl, &s);
     }
@@ -2604,11 +3560,24 @@ static void shown(const char *where, int keep)
     img_loading = -1;
     img_fetch_id = -1;
     relayout_needed = 0;
+    page_generation++;
+    scripts_waiting = 0;
+    script_fetch_id = -1;
+    js_request_id = -1;
     layout();
 
     if (keep)
         remember(where);
     bookmarked = is_bookmarked(where);
+
+    /* A page with scripts: they run once their files are here (next_picture). */
+    tabs[tab_current].had_js = 0;
+    if (!starts_with(where, "matrix:") && dom_start(page, where))
+    {
+        scripts_waiting = 1;
+        tabs[tab_current].had_js = 1;
+    }
+    update_timer();
 }
 
 /* Escape text for putting inside an HTML page we make ourselves. */
@@ -2658,6 +3627,9 @@ static void error_page(const char *heading, const char *message, const char *url
 static int internal_page(const char *where);
 static int is_bookmarked(const char *url);
 static void record_history(const char *url, const char *name);
+static void bridge_go(const char *where);
+static void bridge_send(void);
+static int sent_w = 0, sent_h = 0;
 
 static void load_post(const char *where, int keep, const char *post)
 {
@@ -2665,11 +3637,26 @@ static void load_post(const char *where, int keep, const char *post)
 
     str_copy(target, where, sizeof(target));
 
+    /* With the bridge, websites (and the start page) are shown by Chrome. */
+    if (bridge_ok == 1 && !post && (str_eq(target, HOME) || is_web(target)))
+    {
+        loading = 0;
+        img_loading = -1;
+        bridge_go(str_eq(target, HOME) ? "home" : target);
+        return;
+    }
+    if (cur_bridge)
+    {
+        cur_bridge = 0;                     /* a page of ours, in this tab */
+        tabs[tab_current].bridge = 0;
+    }
+
     /* Pages made here: bookmarks, history, downloads. */
     if (starts_with(target, "matrix:"))
     {
         loading = 0;
         img_loading = -1;
+        dom_stop();
         mem_release(page_memory);
         download = 0;
         page_secure = -1;
@@ -2689,7 +3676,8 @@ static void load_post(const char *where, int keep, const char *post)
         loading = 1;
         loading_remember = keep;
         str_copy(loading_url, target, sizeof(loading_url));
-        set_timer(15);
+        js_request_id = script_fetch_id = -1;   /* the new page's fetch replaced them */
+        update_timer();
         return;
     }
 
@@ -2705,6 +3693,7 @@ static void load_post(const char *where, int keep, const char *post)
         return;
     }
 
+    dom_stop();
     mem_release(page_memory);
     download = 0;
     page_secure = -1;
@@ -2738,6 +3727,20 @@ static void submit(int form, int button)
 {
     static char data[1536];
     char url[URL_MAX];
+
+    if (form < 0)
+        return;                     /* a button outside any form: only scripts use it */
+
+    /* The page's scripts get to see it first (and can stop it). */
+    if (dom_active() && forms[form].node >= 0)
+    {
+        int gen = page_generation;
+        int stopped = dom_submit(forms[form].node);
+        dom_sync();
+        next_picture();
+        if (stopped || gen != page_generation)
+            return;
+    }
 
     data[0] = 0;
 
@@ -2797,7 +3800,8 @@ static void finish_load(void)
         return;
 
     loading = 0;
-    set_timer(0);
+    dom_stop();
+    update_timer();
     mem_release(page_memory);       /* the last page's pictures */
     download = 0;
     page_secure = net_security(loading_id, page_security, sizeof(page_security));
@@ -2841,6 +3845,7 @@ static void finish_load(void)
 
     if (fetch_info.state == FETCH_FAILED)
     {
+        play_after_download = 0;
         error_page("Couldn't open this page", fetch_info.error,
                    fetch_info.location[0] ? fetch_info.location : fetch_info.url);
     }
@@ -3017,9 +4022,18 @@ static void file_page(const char *url, int keep)
         int ok = save_download();
         system_sound(ok ? "notification" : "error");
         build_file_page(ok ? 1 : -1);
+
+        if (ok && play_after_download)
+        {
+            char where[96];
+            str_copy(where, "/Downloads/", sizeof(where));
+            str_append(where, download_name, sizeof(where));
+            open_file(where);
+        }
     }
     else
         build_file_page(is_web(url) ? 0 : 2);
+    play_after_download = 0;
 
     shown(url, keep);
 
@@ -3111,10 +4125,307 @@ static void relayout(void)
 }
 
 /* Start on the next picture still to load (one internet fetch at a time). */
+
+/* ---------- scripts (the document and JavaScript are in webdom.c) ---------- */
+
+
+static void update_timer(void)
+{
+    set_timer(dom_wants_timer() ? 2 : loading ? 5 : 0);
+}
+
+int web_file_read(const char *file, void *buf, int size) { return file_read(file, buf, size); }
+
+int web_file_write(const char *file, const void *data, int size)
+{
+    folder_create("/System/Web/Storage");
+    return file_write(file, data, size);
+}
+
+static int field_of_node(int node)
+{
+    if (node < 0)
+        return -1;
+    for (int i = 0; i < field_count; i++)
+        if (fields[i].node == node)
+            return i;
+    return -1;
+}
+
+int web_field_value(int node, char *out, int max)
+{
+    int i = field_of_node(node);
+    if (i < 0)
+        return -1;
+    str_copy(out, field_value(&fields[i]), max);
+    return 0;
+}
+
+int web_field_set_value(int node, const char *value)
+{
+    int i = field_of_node(node);
+    if (i < 0)
+        return 0;
+    struct field *f = &fields[i];
+    if (f->type == FIELD_SELECT)
+    {
+        for (int k = 0; k < f->options; k++)
+            if (str_eq(pool + option_value[f->first_option + k], value))
+                f->chosen = k;
+    }
+    else
+        str_copy(f->value, value, VALUE_MAX);
+    return 1;
+}
+
+int web_field_checked(int node)
+{
+    int i = field_of_node(node);
+    if (i < 0 || (fields[i].type != FIELD_CHECK && fields[i].type != FIELD_RADIO))
+        return -1;
+    return fields[i].checked;
+}
+
+void web_field_set_checked(int node, int on)
+{
+    int i = field_of_node(node);
+    if (i < 0)
+        return;
+    struct field *f = &fields[i];
+    if (on && f->type == FIELD_RADIO && f->name >= 0)
+        for (int j = 0; j < field_count; j++)
+            if (fields[j].type == FIELD_RADIO && fields[j].form == f->form && fields[j].name >= 0 &&
+                str_eq(pool + fields[j].name, pool + f->name))
+                fields[j].checked = 0;
+    f->checked = (unsigned char)(on != 0);
+}
+
+int web_focus_node(int node)
+{
+    int i = field_of_node(node);
+    if (i >= 0 && (fields[i].type == FIELD_TEXT || fields[i].type == FIELD_PASSWORD || fields[i].type == FIELD_TEXTAREA))
+    {
+        focus = i;
+        editing = 0;
+        return 1;
+    }
+    return 0;
+}
+
+void web_scroll_to(int node)
+{
+    for (int i = 0; i < box_count; i++)
+        if (boxes[i].node == node)
+        {
+            scroll = boxes[i].y - BAR_H - 20;
+            if (scroll > content_h - HEIGHT) scroll = content_h - HEIGHT;
+            if (scroll < 0) scroll = 0;
+            return;
+        }
+}
+
+/* A script changed the page: write it out again and lay it out. */
+static void dom_relayout(void)
+{
+    for (int i = 0; i < field_count; i++)
+        if (fields[i].node >= 0)
+            dom_field_sync(fields[i].node, field_value(&fields[i]), fields[i].checked);
+    int focus_node = focus >= 0 && focus < field_count ? fields[focus].node : -1;
+
+    for (int i = 0; i < image_count_on_page; i++)
+        saved_images[i] = images[i];
+    saved_image_count = image_count_on_page;
+
+    dom_serialize(page, MAX_PAGE);
+    dom_relaying = 1;
+    fields_fresh = 1;
+    relayout();
+    dom_relaying = 0;
+    focus = field_of_node(focus_node);
+
+    const char *t = dom_title();
+    if (t)
+        str_copy(title, t, sizeof(title));
+}
+
+static void replace_fragment(char *url, const char *hash)
+{
+    for (int i = 0; url[i]; i++)
+        if (url[i] == '#')
+        {
+            url[i] = 0;
+            break;
+        }
+    if (hash[1])
+        str_append(url, hash, URL_MAX);
+}
+
+/* What the page's scripts asked for, once they've finished running. */
+static void dom_sync(void)
+{
+    if (!dom_active())
+        return;
+
+    const char *nav = dom_take_navigation();
+    if (nav)
+    {
+        static char where[URL_MAX + 1600];
+        str_copy(where, nav, sizeof(where));
+
+        if (starts_with(where, "#push ") || starts_with(where, "#replace "))
+        {
+            const char *url = where + (where[1] == 'p' ? 6 : 9);
+            if (where[1] == 'p')
+                remember(url);
+            else if (history_pos >= 0)
+                str_copy(history[history_pos], url, URL_MAX);
+            str_copy(path, url, sizeof(path));
+        }
+        else if (str_eq(where, "#back"))
+            go_back(-1);
+        else if (str_eq(where, "#forward"))
+            go_back(1);
+        else if (where[0] == '#')
+            replace_fragment(path, where);
+        else if (starts_with(where, "POST "))
+        {
+            char *body = where + 5;
+            while (*body && *body != '\n')
+                body++;
+            if (*body)
+                *body++ = 0;
+            load_post(where + 5, 1, body);
+            return;
+        }
+        else
+        {
+            load(where, 1);
+            return;
+        }
+    }
+
+    if (dom_dirty())
+        dom_relayout();
+    update_timer();
+}
+
+/* The page's own internet requests (fetch, XMLHttpRequest), one at a time. */
+static void start_js_request(void)
+{
+    if (js_request_id >= 0 || loading || img_loading >= 0 || sheet_fetch_id >= 0 || script_fetch_id >= 0 || scripts_waiting)
+        return;
+
+    for (;;)
+    {
+        int id;
+        const char *method, *body;
+        const char *url = dom_next_request(&id, &method, &body);
+        if (!url)
+            return;
+
+        char where[URL_MAX];
+        resolve_link(url, path, where, sizeof(where));
+        if (is_web(where))
+        {
+            js_request_id = str_eq(method, "POST") ? net_post(where, body ? body : "") : net_fetch(where);
+            js_request_num = id;
+            if (js_request_id >= 0)
+                return;
+            dom_request_done(id, 0, where, "", 0, 0);
+        }
+        else
+        {
+            int n = file_read(where, script_buf, SCRIPT_MAX);
+            dom_request_done(id, n >= 0 ? 200 : 404, where, contains(where, ".json") ? "application/json" : "text/plain",
+                             script_buf, n);
+        }
+        dom_sync();
+    }
+}
+
+static void js_request_arrived(void)
+{
+    struct app_fetch_info info;
+    int n = 0;
+
+    net_result(js_request_id, &info, 0, 0);
+    if (info.state == FETCH_LOADING)
+        return;
+    if (info.state == FETCH_DONE)
+        n = net_result(js_request_id, &info, script_buf, SCRIPT_MAX);
+    js_request_id = -1;
+    dom_request_done(js_request_num, info.state == FETCH_DONE ? info.status : 0, info.url, info.type,
+                     script_buf, n > 0 ? n : 0);
+    dom_sync();
+    next_picture();
+}
+
+static void script_arrived(void)
+{
+    struct app_fetch_info info;
+    int n = -1;
+
+    net_result(script_fetch_id, &info, 0, 0);
+    if (info.state == FETCH_LOADING)
+        return;
+    if (info.state == FETCH_DONE && info.status < 400)
+        n = net_result(script_fetch_id, &info, script_buf, SCRIPT_MAX);
+    script_fetch_id = -1;
+    dom_script_arrived(script_buf, n);
+    next_picture();
+}
+
+/* The page's scripts: fetch them (one at a time), then run them all. 1 = still busy. */
+static int scripts_step(void)
+{
+    if (!scripts_waiting)
+        return 0;
+    if (script_fetch_id >= 0)
+        return 1;
+
+    const char *u;
+    while ((u = dom_next_script_url()))
+    {
+        char where[URL_MAX];
+        resolve_link(u, path, where, sizeof(where));
+        if (is_web(where))
+        {
+            script_fetch_id = net_fetch(where);
+            if (script_fetch_id >= 0)
+                return 1;
+            dom_script_arrived(0, -1);
+        }
+        else
+        {
+            int n = file_read(where, script_buf, SCRIPT_MAX);
+            dom_script_arrived(script_buf, n);
+        }
+    }
+
+    scripts_waiting = 0;
+    int gen = page_generation;
+    dom_run_scripts();
+    if (!dom_active() || gen != page_generation)
+        return 1;
+    dom_relayout();                 /* now every element has its number */
+    dom_sync();
+    return gen != page_generation;
+}
+
 static void next_picture(void)
 {
-    if (loading || img_loading >= 0 || sheet_fetch_id >= 0)
+    if (loading || img_loading >= 0 || sheet_fetch_id >= 0 || js_request_id >= 0)
         return;
+
+    /* Scripts first: they can change everything. */
+    if (scripts_step())
+        return;
+    if (dom_active() && dom_next_request(&(int){0}, &(const char *){0}, &(const char *){0}))
+    {
+        start_js_request();
+        if (js_request_id >= 0)
+            return;
+    }
 
     /* Style sheets first: they change how everything looks. */
     while (sheet_next < sheet_count)
@@ -3186,6 +4497,7 @@ static void next_picture(void)
     /* All done. */
     if (relayout_needed)
         relayout();
+    start_js_request();
 }
 
 /* A style sheet arrived from the internet. */
@@ -3521,7 +4833,9 @@ static void save_tab(void)
     t->history_len = history_len;
     t->history_pos = history_pos;
     t->scroll = scroll;
-    t->html_ok = !loading && t->html;
+    t->uid = cur_uid;
+    t->bridge = cur_bridge;
+    t->html_ok = !cur_bridge && !loading && t->html;
     if (t->html_ok)
         str_copy(t->html, page, MAX_PAGE + 1);
 }
@@ -3541,7 +4855,21 @@ static void show_tab(int i)
     history_len = t->history_len;
     history_pos = t->history_pos;
 
-    if (t->html_ok)
+    cur_uid = t->uid;
+    cur_bridge = t->bridge;
+    if (cur_bridge)
+    {
+        /* Chrome still has the page: ask for a new picture of it. */
+        str_copy(path, t->path, sizeof(path));
+        str_copy(title, t->title, sizeof(title));
+        frame_ok = 0;
+        sent_w = 0;                         /* that tab may not know the size */
+        bookmarked = path[0] ? is_bookmarked(path) : 0;
+        bridge_send();
+        return;
+    }
+
+    if (t->html_ok && !t->had_js)
     {
         mem_release(page_memory);
         download = 0;
@@ -3573,6 +4901,12 @@ static void new_tab(const char *where)
     t->history_pos = -1;
     t->scroll = 0;
     t->html_ok = 0;
+    t->uid = next_uid++;
+    t->bridge = 0;
+    cur_uid = t->uid;
+    cur_bridge = 0;
+    frame_ok = 0;
+    sent_w = 0;
     tab_current = tab_count++;
     history_len = 0;
     history_pos = -1;
@@ -3596,6 +4930,14 @@ static void close_tab(int i)
     else
         save_tab();
 
+    if (tabs[i].bridge || (i == tab_current && cur_bridge))
+    {
+        if (close_count < MAX_TABS)
+            close_uids[close_count++] = i == tab_current ? cur_uid : tabs[i].uid;
+    }
+    if (i == tab_current)
+        cur_bridge = 0;
+
     /* The html buffers move with their tabs (they're kept in place, swapped round). */
     char *keep = tabs[i].html;
     for (int k = i; k < tab_count - 1; k++)
@@ -3611,8 +4953,8 @@ static void close_tab(int i)
 
 static int tab_width(void)
 {
-    int w = (WIDTH - 60) / (tab_count ? tab_count : 1);
-    return w > 220 ? 220 : w;
+    int w = (WIDTH - TABS_X - 60) / (tab_count ? tab_count : 1);
+    return w > 240 ? 240 : w;
 }
 
 /* ---------- drawing ---------- */
@@ -3648,16 +4990,15 @@ static void star(int cx, int cy, int r, u32 ink, int filled)
         line(x[i], y[i], x[(i + 1) % 10], y[(i + 1) % 10], 2, ink, 255);
 }
 
-static void toolbar_button(int x, int kind, int enabled)
+static void outline_rect(int x, int y, int w, int h, int r, u32 ink, u32 bg)
 {
-    int cy = TOOL_CY;
-    u32 ink = enabled ? theme.text : theme.text_faint;
-    u32 bar_bg = theme.light ? 0xF3F5F9 : mix(theme.window, 0x000000, 50);
+    round_rect(x, y, w, h, r, ink, 255);
+    round_rect(x + 2, y + 2, w - 4, h - 4, r > 2 ? r - 2 : 0, bg, 255);
+}
 
-    if (enabled && hover(x, cy - 17, 34, 34))
-        circle(x + 17, cy, 17, theme.hover, 60);
-
-    int cx = x + 17;
+static void icon(int kind, int cx, int cy, u32 ink, u32 bar_bg)
+{
+    int x = cx - 17;
 
     switch (kind)
     {
@@ -3691,6 +5032,19 @@ static void toolbar_button(int x, int kind, int enabled)
         line(cx, cy, cx, cy - 5, 2, ink, 255);
         line(cx, cy, cx + 4, cy + 2, 2, ink, 255);
         break;
+    case 7:
+        /* The sidebar: a panel with a line. */
+        outline_rect(cx - 10, cy - 8, 20, 16, 3, ink, bar_bg);
+        fill(cx - 4, cy - 8, 2, 16, ink, 255);
+        break;
+    case 8:
+        /* Bookmarks: a ribbon. */
+        outline_rect(cx - 7, cy - 9, 14, 18, 2, ink, bar_bg);
+        line(cx - 6, cy + 8, cx, cy + 3, 2, bar_bg, 255);
+        line(cx + 6, cy + 8, cx, cy + 3, 2, bar_bg, 255);
+        line(cx - 6, cy + 9, cx, cy + 3, 2, ink, 255);
+        line(cx + 6, cy + 9, cx, cy + 3, 2, ink, 255);
+        break;
     case 6:
         /* Downloads: an arrow into a tray. */
         line(cx, cy - 9, cx, cy + 3, 2, ink, 255);
@@ -3699,6 +5053,19 @@ static void toolbar_button(int x, int kind, int enabled)
         fill(cx - 8, cy + 7, 16, 2, ink, 255);
         break;
     }
+}
+
+static u32 chrome_bg(void) { return theme.light ? 0xEEF2F8 : 0x0A1430; }
+static u32 strip_bg(void) { return theme.light ? 0xDDE4EE : 0x060D22; }
+
+static void toolbar_button(int x, int kind, int enabled)
+{
+    int cy = TOOL_CY;
+    u32 ink = enabled ? theme.text : theme.text_faint;
+
+    if (enabled && hover(x, cy - 17, 34, 34))
+        circle(x + 17, cy, 17, theme.hover, 60);
+    icon(kind, x + 17, cy, ink, chrome_bg());
 }
 
 /* The end of `s` that fits in w pixels. */
@@ -3850,8 +5217,25 @@ static void draw_field(struct box *b, int y)
     }
 }
 
+static void draw_chrome(void);
+
 static void draw(void)
 {
+    if (cur_bridge)
+    {
+        /* Real Chrome: the latest picture of the page. */
+        int sw = side_w();
+        fill(sw, BAR_H, WIDTH - sw, HEIGHT - BAR_H, 0x0B1020, 255);
+        if (frame_ok && frame_pic.pixels)
+            picture(frame_pic.pixels, frame_pic.w, frame_pic.h, sw, BAR_H, frame_pic.w, frame_pic.h);
+        else
+            text_centered(sw + (WIDTH - sw) / 2, BAR_H + (HEIGHT - BAR_H) / 2 - 10,
+                          bridge_ok == 1 ? "Opening..." : "Connecting to Chrome...", 0x8A98B8, FONT_UI);
+        draw_chrome();
+        present();
+        return;
+    }
+
     fill(0, 0, WIDTH, HEIGHT, page_bg, 255);
 
     /* Page. */
@@ -3880,8 +5264,24 @@ static void draw(void)
         switch (b->type)
         {
         case BOX_BACK:
-            round_rect(b->x, y, b->w, b->h, 6, b->color, 255);
+        {
+            int r = b->pad ? b->pad - 1 : 6;
+            if (r * 2 > b->h) r = b->h / 2;
+            if (b->underline == 2)
+            {
+                /* an outline: the border, then what's inside it */
+                round_rect(b->x, y, b->w, b->h, r, b->color, 255);
+                round_rect(b->x + 1, y + 1, b->w - 2, b->h - 2, r > 0 ? r - 1 : 0, (u32)b->text, 255);
+            }
+            else if (b->underline == 3)
+            {
+                round_rect(b->x, y, b->w, b->h, r, (u32)b->text, 255);
+                round_rect(b->x + 1, y + 1, b->w - 2, b->h - 2, r > 0 ? r - 1 : 0, b->color, 255);
+            }
+            else
+                round_rect(b->x, y, b->w, b->h, r, b->color, 255);
             break;
+        }
         case BOX_RULE:
             fill(b->x, y, b->w, b->h, b->color, 255);
             break;
@@ -3891,6 +5291,22 @@ static void draw(void)
         case BOX_INPUT: case BOX_BUTTON: case BOX_CHECK: case BOX_SELECT:
             draw_field(b, y);
             break;
+        case BOX_VIDEO:
+        {
+            int hov = b->link >= 0 && b->link == hovered_link;
+            round_rect(b->x, y, b->w, b->h, 10, 0x0A0E18, 255);
+            int cx = b->x + b->w / 2, cy = y + b->h / 2;
+            circle(cx, cy, 32, theme.accent, hov ? 255 : 210);
+            for (int c = 0; c < 22; c++)
+            {
+                int half = 13 * (22 - c) / 22;
+                fill(cx - 8 + c, cy - half, 1, half * 2 + 1, 0xFFFFFF, 255);
+            }
+            if (b->text >= 0)
+                text(b->x + 14, y + b->h - 28, pool + b->text, 0xC9D2E3, FONT_SMALL);
+            text_right(b->x + b->w - 14, y + b->h - 28, "Play in Videos", 0x8A98B8, FONT_SMALL);
+            break;
+        }
         case BOX_IMAGE:
         {
             struct webimg *im = b->text >= 0 && b->text < image_count_on_page ? &images[b->text] : 0;
@@ -3929,161 +5345,469 @@ static void draw(void)
         round_rect(WIDTH - 9, at + 2, 5, bar - 4, 2, theme.text_faint, 140);
     }
 
-    /* Tabs and toolbar (drawn last so the page scrolls under them). */
-    u32 bar_bg = theme.light ? 0xF3F5F9 : mix(theme.window, 0x000000, 50);
-    u32 strip_bg = theme.light ? 0xE4E8EF : mix(theme.window, 0x000000, 110);
+    draw_chrome();
+    present();
+}
 
-    fill(0, 0, WIDTH, TAB_H, strip_bg, 255);
-    fill(0, TAB_H, WIDTH, TOOL_H, bar_bg, 255);
-    fill(0, BAR_H - 1, WIDTH, 1, theme.divider, 255);
+
+
+
+/* ---------- the Chrome bridge ---------- */
+
+static int frame_is_close = 0;
+static int bridge_failures = 0;
+
+static void bridge_cmd(const char *line)
+{
+    int n = str_len(line);
+    if (cmd_len + n + 2 >= (int)sizeof(cmds))
+        return;
+    for (int i = 0; i < n; i++)
+        cmds[cmd_len++] = line[i];
+    cmds[cmd_len++] = '\n';
+    cmds[cmd_len] = 0;
+}
+
+static void bridge_cmd2(const char *word, int a, int b)
+{
+    char line[48], num[12];
+    str_copy(line, word, sizeof(line));
+    str_append(line, " ", sizeof(line));
+    str_number(num, a);
+    str_append(line, num, sizeof(line));
+    if (b != -99999)
+    {
+        str_append(line, " ", sizeof(line));
+        str_number(num, b);
+        str_append(line, num, sizeof(line));
+    }
+    bridge_cmd(line);
+}
+
+/* Typed text goes as "text" with %XX for anything unusual. */
+static void bridge_text(int c)
+{
+    static const char hex[] = "0123456789ABCDEF";
+    char line[12] = "text ";
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))
+    {
+        line[5] = (char)c;
+        line[6] = 0;
+    }
+    else
+    {
+        line[5] = '%';
+        line[6] = hex[(c >> 4) & 15];
+        line[7] = hex[c & 15];
+        line[8] = 0;
+    }
+    bridge_cmd(line);
+}
+
+static void url_for(char *out, int uid)
+{
+    char num[12];
+    str_copy(out, BRIDGE "/frame?tab=", 64);
+    str_number(num, uid);
+    str_append(out, num, 64);
+}
+
+/* Ask the bridge for the next picture (taking whatever input is waiting). */
+static void bridge_send(void)
+{
+    if (bridge_ok != 1 || frame_fetch >= 0 || loading || img_loading >= 0 || sheet_fetch_id >= 0)
+        return;
+
+    char url[64];
+
+    if (close_count)
+    {
+        url_for(url, close_uids[--close_count]);
+        frame_is_close = 1;
+        frame_fetch = net_post(url, "close\n");
+        return;
+    }
+
+    if (!cur_bridge)
+        return;
+
+    int vw = WIDTH - side_w(), vh = HEIGHT - BAR_H;
+    if (vw != sent_w || vh != sent_h)
+    {
+        /* The size goes first. */
+        char keep[sizeof(cmds)];
+        str_copy(keep, cmds, sizeof(keep));
+        cmd_len = 0;
+        cmds[0] = 0;
+        bridge_cmd2("size", vw, vh);
+        str_append(cmds, keep, sizeof(cmds));
+        cmd_len = str_len(cmds);
+        sent_w = vw;
+        sent_h = vh;
+    }
+    if (move_pending)
+    {
+        bridge_cmd2("move", move_x, move_y);
+        move_pending = 0;
+    }
+    if (wheel_pending)
+    {
+        bridge_cmd2("wheel", wheel_pending, -99999);
+        wheel_pending = 0;
+    }
+
+    url_for(url, cur_uid);
+    frame_is_close = 0;
+    frame_fetch = net_post(url, cmds);
+    cmd_len = 0;
+    cmds[0] = 0;
+    frame_sent = ticks();
+}
+
+/* A tab moves over to the bridge (a web address was opened in it). */
+static void bridge_go(const char *where)
+{
+    cur_bridge = 1;
+    tabs[tab_current].bridge = 1;
+    char line[URL_MAX + 8];
+    str_copy(line, "nav ", sizeof(line));
+    str_append(line, where, sizeof(line));
+    bridge_cmd(line);
+    str_copy(path, str_eq(where, "home") ? "" : where, sizeof(path));
+    title[0] = 0;
+    bridge_loading = 1;
+    editing = 0;
+    bridge_send();
+}
+
+static void bridge_lost(void)
+{
+    /* The bridge went away: this engine takes over. */
+    bridge_ok = 0;
+    frame_ok = 0;
+    for (int i = 0; i < tab_count; i++)
+        tabs[i].bridge = 0;
+    cur_bridge = 0;
+    load(path[0] ? path : HOME, 1);
+}
+
+static void frame_arrived(void)
+{
+    struct app_fetch_info info;
+    net_result(frame_fetch, &info, 0, 0);
+    if (info.state == FETCH_LOADING)
+        return;
+
+    int id = frame_fetch, closing = frame_is_close;
+    frame_fetch = -1;
+
+    if (info.state != FETCH_DONE || info.status != 200)
+    {
+        if (++bridge_failures >= 3)
+            bridge_lost();
+        return;
+    }
+    bridge_failures = 0;
+
+    int n = net_result(id, &info, frame_buf, FRAME_MAX);
+    if (closing || n < 6 || !starts_with(frame_buf, "MXF1"))
+        return;
+
+    /* Five lines: MXF1, address, title, loading, something to do. */
+    char *line[5];
+    char *p = frame_buf;
+    for (int k = 0; k < 5; k++)
+    {
+        line[k] = p;
+        while (p < frame_buf + n && *p != '\n')
+            p++;
+        if (p >= frame_buf + n)
+            return;
+        *p++ = 0;
+    }
+
+    if (!cur_bridge)
+        return;                             /* the tab moved to a page of ours meanwhile */
+
+    char old_path[URL_MAX];
+    str_copy(old_path, path, sizeof(old_path));
+    str_copy(path, line[1], sizeof(path));
+    str_copy(title, line[2], sizeof(title));
+    bridge_loading = line[3][0] == '1';
+
+    if (!str_eq(old_path, path))
+        bookmarked = path[0] ? is_bookmarked(path) : 0;
+    if (!bridge_loading && path[0] && !str_eq(path, last_recorded))
+    {
+        str_copy(last_recorded, path, sizeof(last_recorded));
+        record_history(path, title);
+    }
+
+    if (starts_with(line[4], "open "))
+        run_app(line[4] + 5);
+
+    /* The picture. */
+    int jpeg_len = (int)(frame_buf + n - p);
+    if (jpeg_len > 0)
+    {
+        mem_release(page_memory);
+        frame_ok = pic_decode(p, (u32)jpeg_len, &frame_pic, 2000, 1400) > 0;
+    }
+}
+
+/* ---------- the browser around the page (tabs, toolbar, sidebar) ---------- */
+
+/* The MatrixOS "M", s pixels wide. */
+static void draw_m(int x, int y, int s, u32 color)
+{
+    int h = s * 6 / 10, w = s / 6 + 1;
+    line(x + w / 2, y + h, x + w / 2, y, w, color, 255);
+    line(x + w / 2, y, x + s / 2, y + h * 6 / 10, w, color, 255);
+    line(x + s / 2, y + h * 6 / 10, x + s - w / 2, y, w, color, 255);
+    line(x + s - w / 2, y, x + s - w / 2, y + h, w, color, 255);
+}
+
+static const char *tab_title(int i)
+{
+    if (i == tab_current)
+        return (loading || (cur_bridge && bridge_loading && !title[0])) ? "Loading..." :
+               title[0] ? title : (path[0] ? path : "New Tab");
+    return tabs[i].title[0] ? tabs[i].title : tabs[i].path[0] ? tabs[i].path : "New Tab";
+}
+
+static void fit(char *out, const char *s, int max_w, int font)
+{
+    str_copy(out, s, 96);
+    while (str_len(out) > 3 && text_width(out, font) > max_w)
+    {
+        int n = str_len(out);
+        out[n - 4] = '.'; out[n - 3] = '.'; out[n - 2] = '.'; out[n - 1] = 0;
+    }
+}
+
+/* Which sidebar item the page shown is (1 Home .. 4 Downloads, 0 none). */
+static int side_item(void)
+{
+    if (str_eq(path, HOME) || (cur_bridge && !path[0])) return 1;
+    if (str_eq(path, "matrix:bookmarks")) return 2;
+    if (str_eq(path, "matrix:history")) return 3;
+    if (str_eq(path, "matrix:downloads")) return 4;
+    return 0;
+}
+
+static void draw_sidebar(void)
+{
+    int sw = side_w();
+    if (!sw)
+        return;
+
+    u32 bg = theme.light ? 0xE8EDF5 : 0x081128;
+    fill(0, BAR_H, sw, HEIGHT - BAR_H, bg, 255);
+    fill(sw - 1, BAR_H, 1, HEIGHT - BAR_H, theme.divider, 255);
+
+    static const char *const names[4] = { "Home", "Bookmarks", "History", "Downloads" };
+    static const int kinds[4] = { 2, 8, 5, 6 };
+    int on = side_item();
+
+    for (int i = 0; i < 4; i++)
+    {
+        int y = BAR_H + 14 + i * 46;
+        if (on == i + 1)
+        {
+            round_rect(10, y, sw - 20, 40, 12, theme.accent, 255);
+            round_rect(10, y, sw - 20, 20, 12, 0xFFFFFF, 25);
+        }
+        else if (hover(10, y, sw - 20, 40))
+            round_rect(10, y, sw - 20, 40, 12, theme.hover, 45);
+        u32 ink = on == i + 1 ? 0xFFFFFF : theme.text;
+        icon(kinds[i], 36, y + 20, ink, on == i + 1 ? theme.accent : bg);
+        text(62, y + 20 - font_height(FONT_UI) / 2, names[i], ink, FONT_UI);
+    }
+
+    int ty = BAR_H + 14 + 4 * 46 + 14;
+    fill(16, ty, sw - 32, 1, theme.divider, 255);
+    ty += 14;
+    text(22, ty, "Tabs", theme.text_dim, FONT_UI);
+    if (hover(sw - 40, ty - 4, 26, 26))
+        circle(sw - 27, ty + 9, 13, theme.hover, 60);
+    fill(sw - 33, ty + 8, 12, 2, theme.text_dim, 255);
+    fill(sw - 28, ty + 3, 2, 12, theme.text_dim, 255);
+    ty += 30;
+
+    for (int i = 0; i < tab_count && ty + 34 < HEIGHT; i++, ty += 38)
+    {
+        if (i == tab_current)
+            round_rect(10, ty, sw - 20, 34, 10, theme.accent, theme.light ? 40 : 55);
+        else if (hover(10, ty, sw - 20, 34))
+            round_rect(10, ty, sw - 20, 34, 10, theme.hover, 40);
+        draw_m(22, ty + 12, 18, i == tab_current ? theme.text : theme.text_dim);
+        char label[96];
+        fit(label, tab_title(i), sw - 96, FONT_SMALL);
+        text(50, ty + 17 - font_height(FONT_SMALL) / 2, label, theme.text, FONT_SMALL);
+        int xx = sw - 30, xy = ty + 17;
+        line(xx - 4, xy - 4, xx + 4, xy + 4, 2, theme.text_dim, 255);
+        line(xx + 4, xy - 4, xx - 4, xy + 4, 2, theme.text_dim, 255);
+    }
+}
+
+static void draw_chrome(void)
+{
+    u32 bar = chrome_bg(), strip = strip_bg();
+
+    draw_sidebar();
+
+    /* Tab strip, with "M Web" at the start. */
+    fill(0, 0, WIDTH, TAB_H, strip, 255);
+    draw_m(16, 15, 26, theme.text);
+    text(50, (TAB_H - font_height(FONT_TITLE)) / 2, "Web", theme.text, FONT_TITLE);
+    fill(TABS_X - 12, 12, 1, TAB_H - 24, theme.divider, 255);
 
     int tw = tab_width();
     for (int i = 0; i < tab_count; i++)
     {
-        int tx = 8 + i * tw, on = i == tab_current;
-        int th = TAB_H - 6;
+        int tx = TABS_X + i * tw, on = i == tab_current;
 
         if (on)
         {
-            round_rect(tx, 6, tw - 4, th + 10, 10, bar_bg, 255);
+            round_rect(tx, 6, tw - 6, TAB_H, 12, bar, 255);
+            round_rect(tx, 6, tw - 6, 2, 1, theme.accent, 200);
         }
-        else if (hover(tx, 6, tw - 4, th))
-            round_rect(tx, 6, tw - 4, th - 2, 10, theme.hover, 40);
+        else if (hover(tx, 6, tw - 6, TAB_H - 10))
+            round_rect(tx, 6, tw - 6, TAB_H - 10, 12, theme.hover, 40);
 
-        /* Its title (the page shown uses the live one). */
-        char label[64];
-        const char *name = on ? (loading ? "Loading..." : title[0] ? title : path) :
-                           (tabs[i].title[0] ? tabs[i].title : tabs[i].path);
-        str_copy(label, name, sizeof(label));
-        while (str_len(label) > 3 && text_width(label, FONT_SMALL) > tw - 44)
-        {
-            int n = str_len(label);
-            label[n - 4] = '.'; label[n - 3] = '.'; label[n - 2] = '.'; label[n - 1] = 0;
-        }
-        text(tx + 12, 6 + (th - font_height(FONT_SMALL)) / 2, label, on ? theme.text : theme.text_dim, FONT_SMALL);
+        draw_m(tx + 12, 20, 18, on ? theme.accent : theme.text_dim);
+        char label[96];
+        fit(label, tab_title(i), tw - 70, FONT_UI);
+        text(tx + 38, 6 + (TAB_H - 10 - font_height(FONT_UI)) / 2 + 2, label, on ? theme.text : theme.text_dim, FONT_UI);
 
-        /* Close (x). */
-        int xx = tx + tw - 20, xy = 6 + th / 2;
-        if (on || hover(tx, 6, tw - 4, th))
-        {
-            if (hover(xx - 8, xy - 8, 16, 16))
-                circle(xx, xy, 8, theme.hover, 90);
-            line(xx - 3, xy - 3, xx + 3, xy + 3, 2, theme.text_dim, 255);
-            line(xx + 3, xy - 3, xx - 3, xy + 3, 2, theme.text_dim, 255);
-        }
+        int xx = tx + tw - 24, xy = 6 + (TAB_H - 10) / 2 + 2;
+        if (hover(xx - 9, xy - 9, 18, 18))
+            circle(xx, xy, 9, theme.hover, 90);
+        line(xx - 4, xy - 4, xx + 4, xy + 4, 2, theme.text_dim, 255);
+        line(xx + 4, xy - 4, xx - 4, xy + 4, 2, theme.text_dim, 255);
     }
 
-    /* New tab (+). */
-    int px2 = 8 + tab_count * tw + 6, py2 = 6 + (TAB_H - 6) / 2;
     if (tab_count < MAX_TABS)
     {
-        if (hover(px2 - 2, py2 - 12, 24, 24))
-            circle(px2 + 10, py2, 12, theme.hover, 60);
-        fill(px2 + 4, py2 - 1, 13, 2, theme.text_dim, 255);
-        fill(px2 + 10, py2 - 7, 2, 13, theme.text_dim, 255);
+        int px = TABS_X + tab_count * tw + 8, py = 6 + (TAB_H - 10) / 2 + 2;
+        if (hover(px, py - 13, 26, 26))
+            circle(px + 13, py, 13, theme.hover, 60);
+        fill(px + 6, py - 1, 14, 2, theme.text_dim, 255);
+        fill(px + 12, py - 7, 2, 14, theme.text_dim, 255);
     }
 
-    toolbar_button(10, 0, history_pos > 0);
-    toolbar_button(44, 1, history_pos < history_len - 1);
-    toolbar_button(78, 3, 1);
-    toolbar_button(112, 2, 1);
+    /* Toolbar. */
+    fill(0, TAB_H, WIDTH, TOOL_H, bar, 255);
+    fill(0, BAR_H - 1, WIDTH, 1, theme.divider, 255);
 
-    int ax = 156, aw = WIDTH - ax - 20 - 3 * 38, ay = TAB_H + 11, ah = TOOL_H - 22;
+    int can_back = cur_bridge ? 1 : history_pos > 0;
+    int can_fwd = cur_bridge ? 1 : history_pos < history_len - 1;
 
-    toolbar_button(ax + aw + 8, 4, 1);
-    toolbar_button(ax + aw + 46, 5, 1);
-    toolbar_button(ax + aw + 84, 6, 1);
+    round_rect(12, TOOL_CY - 19, 80, 38, 19, theme.light ? 0xFFFFFF : 0x101C3A, 255);
+    toolbar_button(16, 0, can_back);
+    toolbar_button(54, 1, can_fwd);
+    toolbar_button(100, 3, 1);
 
-    round_rect(ax, ay, aw, ah, ah / 2, theme.field, 255);
-    if (editing)
+    int right = WIDTH - 3 * 40 - 12;
+    toolbar_button(right + 6, 8, 1);
+    toolbar_button(right + 46, 6, 1);
+    toolbar_button(right + 86, 7, 1);
+
+    int ax = 146, aw = right - ax - 8, ay = TOOL_CY - 20, ah = 40;
+    round_rect(ax, ay, aw, ah, ah / 2, theme.light ? 0xFFFFFF : 0x0E1A38, 255);
+    round_rect(ax, ay, aw, ah, ah / 2, theme.accent, editing ? 110 : 35);
+    round_rect(ax + 1, ay + 1, aw - 2, ah - 2, ah / 2 - 1, theme.light ? 0xFFFFFF : 0x0E1A38, 255);
+
+    int ty = ay + (ah - font_height(FONT_UI)) / 2;
+    int tx = ax + 18;
+
+    /* Lock (https). */
+    if (!editing && starts_with(path, "https://"))
     {
-        round_rect(ax - 2, ay - 2, aw + 4, ah + 4, ah / 2 + 2, theme.accent, 120);
-        round_rect(ax, ay, aw, ah, ah / 2, theme.field, 255);
+        int lx = ax + 22, ly = TOOL_CY;
+        u32 lc = cur_bridge || page_secure != 0 ? theme.text_dim : 0xE5484D;
+        circle(lx, ly - 3, 5, lc, 255);
+        circle(lx, ly - 3, 3, theme.light ? 0xFFFFFF : 0x0E1A38, 255);
+        round_rect(lx - 7, ly - 2, 14, 10, 2, lc, 255);
+        tx = ax + 38;
     }
 
-    /* The star: keep this page in the bookmarks. */
-    if (!editing && !starts_with(path, "matrix:"))
+    /* Star, and which engine shows the page. */
+    int end = ax + aw - 12;
+    if (!editing && !starts_with(path, "matrix:") && path[0])
     {
-        int sx = ax + aw - 22, sy = ay + ah / 2;
+        int sx = end - 12, sy = TOOL_CY;
         if (hover(sx - 13, sy - 13, 26, 26))
             circle(sx, sy, 13, theme.hover, 60);
         star(sx, sy + 1, 8, bookmarked ? 0xFFC23D : theme.text_dim, bookmarked);
-        aw -= 30;
+        end -= 34;
     }
-
-    int ty = ay + (ah - font_height(FONT_UI)) / 2;
+    if (!editing && cur_bridge && bridge_ok == 1)
+    {
+        int bw = text_width("Chrome", FONT_SMALL) + 18;
+        round_rect(end - bw, ay + 9, bw, ah - 18, (ah - 18) / 2, 0x2FB463, 50);
+        text(end - bw + 9, ay + (ah - font_height(FONT_SMALL)) / 2, "Chrome", 0x4FD688, FONT_SMALL);
+        end -= bw + 8;
+    }
 
     if (editing)
     {
-        int end = text(ax + 18, ty, address, theme.text, FONT_UI);
-
+        int e2 = text(tx, ty, address, theme.text, FONT_UI);
         if (!address[0])
-            text(ax + 22, ty, "Search, or type an address", theme.text_faint, FONT_UI);
-        fill(end + 1, ty, 2, font_height(FONT_UI), theme.accent, 255);
+            text(tx + 4, ty, "Search or enter a website...", theme.text_faint, FONT_UI);
+        fill(e2 + 1, ty, 2, font_height(FONT_UI), theme.accent, 255);
     }
     else if (loading)
     {
-        char line[URL_MAX + 40], num[12];
+        char line2[URL_MAX + 40], num[12];
         struct app_fetch_info info;
 
         net_result(loading_id, &info, 0, 0);
-        str_copy(line, "Loading ", sizeof(line));
-        str_append(line, loading_url, sizeof(line));
-
+        str_copy(line2, "Loading ", sizeof(line2));
+        str_append(line2, loading_url, sizeof(line2));
         if (info.length > 0)
         {
-            str_append(line, "   ", sizeof(line));
+            str_append(line2, "   ", sizeof(line2));
             str_number(num, (info.length + 1023) / 1024);
-            str_append(line, num, sizeof(line));
-            str_append(line, " KB", sizeof(line));
+            str_append(line2, num, sizeof(line2));
+            str_append(line2, " KB", sizeof(line2));
         }
-
-        text(ax + 18, ty, line, theme.text_dim, FONT_UI);
-
-        /* A moving bar under the toolbar. */
-        int t = (int)(ticks() / 2 % 100);
-        fill(t * WIDTH / 100 - 120, BAR_H - 3, 240, 3, theme.accent, 255);
-        (void)bar_bg;
+        char shown[96];
+        fit(shown, line2, end - tx, FONT_UI);
+        text(tx, ty, shown, theme.text_dim, FONT_UI);
     }
+    else if (!path[0] || str_eq(path, HOME))
+        text(tx + 4, ty, "Search or enter a website...", theme.text_faint, FONT_UI);
     else
     {
-        /* Page title, then the path in grey. */
-        int x = ax + 18;
-
-        /* https pages: whether the site was confirmed. */
-        int label_w = 0;
-
-        if (starts_with(path, "https://") && page_secure != -1)
-        {
-            const char *label = page_secure == 1 ? "Secure" : "Not secure";
-            u32 color = page_secure == 1 ? 0x2FB463 : 0xE5484D;
-            label_w = text_width(label, FONT_SMALL) + 20;
-            int lx = ax + aw - label_w - 10;
-            round_rect(lx, ay + 7, label_w, ah - 14, (ah - 14) / 2, color, theme.light ? 50 : 60);
-            text(lx + 10, ay + (ah - font_height(FONT_SMALL)) / 2, label, color, FONT_SMALL);
-        }
-
-        if (title[0])
-        {
-            x = text(x, ty, title, theme.text, FONT_UI_BOLD) + 12;
-        }
-
-        /* Keep a long address inside the bar. */
-        const char *shown_path = path;
-        while (shown_path[1] && x + text_width(shown_path, FONT_UI) > ax + aw - label_w - 24)
-            shown_path++;
-        if (x < ax + aw - label_w - 60)
-            text(x, ty, shown_path, theme.text_dim, FONT_UI);
+        char shown[96];
+        const char *p2 = path;
+        if (starts_with(p2, "https://")) p2 += 8;
+        else if (starts_with(p2, "http://")) p2 += 7;
+        fit(shown, p2, end - tx, FONT_UI);
+        text(tx, ty, shown, theme.text, FONT_UI);
     }
 
-    present();
+    /* A moving bar while a page loads. */
+    if (loading || (cur_bridge && bridge_loading))
+    {
+        int t = (int)(ticks() / 2 % 100);
+        fill(t * WIDTH / 100 - 120, BAR_H - 3, 240, 3, theme.accent, 255);
+    }
 }
-
 
 /* ---------- events ---------- */
 
 static void go_back(int delta)
 {
+    if (cur_bridge)
+    {
+        bridge_cmd(delta < 0 ? "back" : "forward");
+        bridge_loading = 1;
+        bridge_send();
+        return;
+    }
+
     int to = history_pos + delta;
 
     if (to < 0 || to >= history_len)
@@ -4104,18 +5828,18 @@ static void scroll_by(int dy)
 
 static void click(int x, int y)
 {
-    int cy = TOOL_CY;
+    int cy = TOOL_CY, sw = side_w();
 
     if (y < TAB_H)
     {
         int tw = tab_width();
-        int i = (x - 8) / tw;
+        int i = (x - TABS_X) / tw;
 
         editing = 0;
-        if (x >= 8 && i < tab_count)
+        if (x >= TABS_X && i < tab_count)
         {
-            int xx = 8 + i * tw + tw - 20;
-            if (inside(x, y, xx - 9, 6 + (TAB_H - 6) / 2 - 9, 18, 18))
+            int xx = TABS_X + i * tw + tw - 24, xy = 6 + (TAB_H - 10) / 2 + 2;
+            if (inside(x, y, xx - 11, xy - 11, 22, 22))
                 close_tab(i);
             else if (i != tab_current)
             {
@@ -4123,32 +5847,43 @@ static void click(int x, int y)
                 show_tab(i);
             }
         }
-        else if (x >= 8 + tab_count * tw && x < 8 + tab_count * tw + 36)
-        {
+        else if (tab_count < MAX_TABS && x >= TABS_X + tab_count * tw + 4 &&
+                 x < TABS_X + tab_count * tw + 40)
             new_tab(HOME);
-        }
         return;
     }
 
     if (y < BAR_H)
     {
-        int ax = 156, aw = WIDTH - ax - 20 - 3 * 38;
+        int right = WIDTH - 3 * 40 - 12;
+        int ax = 146, aw = right - ax - 8;
 
-        if (inside(x, y, 10, cy - 17, 34, 34))
+        if (inside(x, y, 16, cy - 17, 34, 34))
             go_back(-1);
-        else if (inside(x, y, 44, cy - 17, 34, 34))
+        else if (inside(x, y, 54, cy - 17, 34, 34))
             go_back(1);
-        else if (inside(x, y, 78, cy - 17, 34, 34))
-            load(path, 0);                          /* reload */
-        else if (inside(x, y, 112, cy - 17, 34, 34))
-            load(HOME, 1);
-        else if (inside(x, y, ax + aw + 8, cy - 17, 34, 34))
+        else if (inside(x, y, 100, cy - 17, 34, 34))
+        {
+            if (cur_bridge)
+            {
+                bridge_cmd("reload");
+                bridge_loading = 1;
+            }
+            else
+                load(path, 0);
+        }
+        else if (inside(x, y, right + 6, cy - 17, 34, 34))
             load("matrix:bookmarks", 1);
-        else if (inside(x, y, ax + aw + 46, cy - 17, 34, 34))
-            load("matrix:history", 1);
-        else if (inside(x, y, ax + aw + 84, cy - 17, 34, 34))
+        else if (inside(x, y, right + 46, cy - 17, 34, 34))
             load("matrix:downloads", 1);
-        else if (!editing && !starts_with(path, "matrix:") && inside(x, y, ax + aw - 36, cy - 14, 30, 28))
+        else if (inside(x, y, right + 86, cy - 17, 34, 34))
+        {
+            sidebar_open = !sidebar_open;
+            if (!cur_bridge)
+                relayout();
+        }
+        else if (!editing && !starts_with(path, "matrix:") && path[0] &&
+                 inside(x, y, ax + aw - 24 - 14, cy - 14, 28, 28))
             toggle_bookmark();
         else if (x >= ax && x < ax + aw)
         {
@@ -4159,6 +5894,79 @@ static void click(int x, int y)
         }
         editing = 0;
         return;
+    }
+
+    editing = 0;
+
+    /* The sidebar. */
+    if (x < sw)
+    {
+        for (int i = 0; i < 4; i++)
+        {
+            int iy = BAR_H + 14 + i * 46;
+            if (inside(x, y, 10, iy, sw - 20, 40))
+            {
+                static const char *const where[4] = { HOME, "matrix:bookmarks", "matrix:history", "matrix:downloads" };
+                load(where[i], 1);
+                return;
+            }
+        }
+
+        int ty = BAR_H + 14 + 4 * 46 + 14 + 14;
+        if (inside(x, y, sw - 40, ty - 4, 26, 26))
+        {
+            new_tab(HOME);
+            return;
+        }
+        ty += 30;
+        for (int i = 0; i < tab_count && ty + 34 < HEIGHT; i++, ty += 38)
+        {
+            if (!inside(x, y, 10, ty, sw - 20, 34))
+                continue;
+            if (inside(x, y, sw - 42, ty + 5, 24, 24))
+                close_tab(i);
+            else if (i != tab_current)
+            {
+                save_tab();
+                show_tab(i);
+            }
+            return;
+        }
+        return;
+    }
+
+    /* A page shown by Chrome: the click goes there. */
+    if (cur_bridge)
+    {
+        bridge_cmd2("click", x - sw, y - BAR_H);
+        bridge_send();
+        return;
+    }
+
+    /* Pages with scripts: the element clicked hears about it first. */
+    if (dom_active() && !scripts_waiting)
+    {
+        int node = -1;
+        for (int pass = 0; pass < 2 && node < 0; pass++)
+            for (int i = box_count - 1; i >= 0; i--)
+            {
+                struct box *b = &boxes[i];
+                if (b->node >= 0 && (pass == 1 || b->type != BOX_BACK) &&
+                    inside(x, y, b->x - 2, b->y - scroll - 2, b->w + 4, b->h + 4))
+                {
+                    node = b->node;
+                    break;
+                }
+            }
+        if (node >= 0)
+        {
+            int gen = page_generation;
+            int stopped = dom_click(node);
+            dom_sync();
+            next_picture();
+            if (stopped || gen != page_generation)
+                return;
+        }
     }
 
     editing = 0;
@@ -4206,6 +6014,19 @@ static void click(int x, int y)
             if (pool[links[b->link]] == '#')
                 return;                     /* a jump within the page */
 
+            if (starts_with(pool + links[b->link], "matrix:play:"))
+            {
+                const char *url = pool + links[b->link] + 12;
+                if (is_web(url))
+                {
+                    play_after_download = 1;
+                    load(url, 1);                   /* downloaded, then opened in Videos */
+                }
+                else if (open_file(url) != 0)
+                    system_sound("error");
+                return;
+            }
+
             if (str_eq(pool + links[b->link], "matrix:continue") && warned_url[0])
             {
                 char host[96];
@@ -4240,7 +6061,10 @@ static void field_key(int k)
     int n = str_len(f->value);
 
     if (k == '\n' && f->type != FIELD_TEXTAREA)
-        submit(f->form, -1);
+    {
+        if (f->form >= 0)
+            submit(f->form, -1);       /* a box outside any form: Enter does nothing */
+    }
     else if (k == 27)
         focus = -1;
     else if (k == '\t')
@@ -4322,10 +6146,68 @@ static void key(int k)
         return;
     }
 
+    if (cur_bridge && !editing)
+    {
+        static const struct { int k; const char *name; } keys[] = {
+            { '\n', "enter" }, { '\b', "backspace" }, { '\t', "tab" }, { 27, "escape" },
+            { KEY_UP, "up" }, { KEY_DOWN, "down" }, { KEY_LEFT, "left" }, { KEY_RIGHT, "right" },
+            { KEY_DELETE, "delete" }, { KEY_HOME, "home" }, { KEY_END, "end" },
+            { KEY_PAGE_UP, "pageup" }, { KEY_PAGE_DOWN, "pagedown" }, { KEY_SELECT_ALL, "selectall" },
+            { KEY_COPY, "copy" }, { KEY_CUT, "cut" }, { ' ', "space" },
+        };
+        for (unsigned i = 0; i < sizeof(keys) / sizeof(keys[0]); i++)
+            if (keys[i].k == k)
+            {
+                char line[24] = "key ";
+                str_append(line, keys[i].name, sizeof(line));
+                bridge_cmd(line);
+                bridge_send();
+                return;
+            }
+        if (k == KEY_PASTE)
+        {
+            char clip[256];
+            int len = clipboard_get(clip, sizeof(clip));
+            for (int i = 0; i < len; i++)
+                bridge_text((unsigned char)clip[i]);
+        }
+        else if (k > ' ' && k <= '~')
+            bridge_text(k);
+        bridge_send();
+        return;
+    }
+
     if (focus >= 0 && focus < field_count && !editing)
     {
+        int node = fields[focus].node, gen = page_generation;
+
+        if (dom_active() && node >= 0)
+        {
+            int stopped = dom_key(node, k);
+            dom_sync();
+            if (stopped || gen != page_generation || focus < 0 || focus >= field_count)
+                return;
+        }
+        char before[VALUE_MAX];
+        str_copy(before, fields[focus].value, sizeof(before));
         field_key(k);
+        if (dom_active() && gen == page_generation && focus >= 0 && focus < field_count &&
+            fields[focus].node == node && node >= 0 && !str_eq(before, fields[focus].value))
+        {
+            dom_input(node);
+            dom_sync();
+            next_picture();
+        }
         return;
+    }
+
+    if (dom_active() && !editing)
+    {
+        int gen = page_generation;
+        int stopped = dom_key(-1, k);
+        dom_sync();
+        if (stopped || gen != page_generation)
+            return;
     }
 
     if (editing)
@@ -4401,11 +6283,23 @@ int main(void)
     /* Room to keep each tab's page. */
     for (int i = 0; i < MAX_TABS; i++)
         tabs[i].html = mem_alloc(MAX_PAGE + 1);
+    script_buf = mem_alloc(SCRIPT_MAX + 1);
+    tabs[0].uid = cur_uid;
+
+    /* JavaScript's memory. */
+    u32 heap = 11u << 20;
+    if (mem_free() < heap + (6u << 20))
+        heap = mem_free() > (8u << 20) ? mem_free() - (6u << 20) : mem_free() / 2;
+    heap_init(mem_alloc(heap), heap);
     page_memory = mem_mark();
 
     /* Opened with a page (double-clicked in Files)? Show that. */
-    char start[URL_MAX];
-    load(get_arg(start, sizeof(start)) > 0 ? start : HOME, 1);
+    static char start[URL_MAX];
+    if (get_arg(start, sizeof(start)) <= 0)
+        str_copy(start, HOME, sizeof(start));
+
+    bridge_ok = 0;
+    load(start, 1);
     draw();
 
     for (;;)
@@ -4433,6 +6327,12 @@ int main(void)
         case EVENT_APP_MOUSE_MOVE:
             mouse_x = e.x;
             mouse_y = e.y;
+            if (cur_bridge && e.x >= side_w() && e.y >= BAR_H)
+            {
+                move_x = e.x - side_w();
+                move_y = e.y - BAR_H;
+                move_pending = 1;
+            }
             draw();
             break;
 
@@ -4442,7 +6342,13 @@ int main(void)
             break;
 
         case EVENT_APP_WHEEL:
-            scroll_by(e.wheel * 48);
+            if (cur_bridge)
+            {
+                wheel_pending += e.wheel * 100;
+                bridge_send();
+            }
+            else
+                scroll_by(e.wheel * 48);
             draw();
             break;
 
@@ -4452,7 +6358,26 @@ int main(void)
             break;
 
         case EVENT_APP_NET:
-            if (loading && e.key == loading_id)
+            if (bridge_hello >= 0 && e.key == bridge_hello)
+            {
+                struct app_fetch_info info;
+                char reply[32];
+                int n = net_result(bridge_hello, &info, reply, sizeof(reply) - 1);
+                if (info.state == FETCH_LOADING)
+                    break;
+                bridge_hello = -1;
+                reply[n > 0 ? n : 0] = 0;
+                bridge_ok = info.state == FETCH_DONE && starts_with(reply, "MATRIXBRIDGE") ? 1 : 0;
+                cur_bridge = 0;
+                load(start, 1);
+                if (bridge_ok != 1)
+                    set_timer(0);
+            }
+            else if (script_fetch_id >= 0 && e.key == script_fetch_id)
+                script_arrived();
+            else if (js_request_id >= 0 && e.key == js_request_id)
+                js_request_arrived();
+            else if (loading && e.key == loading_id)
                 finish_load();
             else if (sheet_fetch_id >= 0 && e.key == sheet_fetch_id)
                 sheet_arrived();
@@ -4462,8 +6387,14 @@ int main(void)
             break;
 
         case EVENT_APP_TIMER:
-            if (loading)
-                draw();                     /* progress */
+            if (dom_wants_timer())
+            {
+                dom_tick();
+                dom_sync();
+                next_picture();
+                start_js_request();
+            }
+            draw();
             break;
         }
     }

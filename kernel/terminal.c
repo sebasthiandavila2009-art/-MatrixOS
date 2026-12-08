@@ -1719,7 +1719,7 @@ void terminal_event(struct window *w, struct event *e)
         if (scroll_back > line_count)
             scroll_back = line_count;
 
-        desktop_request_redraw();
+        desktop_window_changed(APP_TERMINAL);
         return;
     }
 
@@ -1798,5 +1798,5 @@ void terminal_event(struct window *w, struct event *e)
     }
 
     scroll_back = 0;
-    desktop_request_redraw();
+    desktop_window_changed(APP_TERMINAL);
 }

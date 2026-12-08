@@ -69,6 +69,26 @@ void draw_app_icon(int kind, int x, int y, int size)
     case ICON_WEB:    draw_centered(&art_web, x, y, size); break;
     case ICON_NOTES:  draw_centered(&art_notes, x, y, size); break;
 
+    case ICON_VIDEOS:
+    {
+        /* A film frame with a play button. */
+        int u = size / 10;
+        gfx_round_rect(x + 2 * u, y + 3 * u, size - 4 * u, size - 6 * u, u, 0x7B4DFF, 255);
+        gfx_round_rect(x + 2 * u, y + 3 * u, size - 4 * u, (size - 6 * u) / 2, u, 0x9B74FF, 120);
+        for (int k = 0; k < 4; k++)
+        {
+            gfx_blend(x + 3 * u + k * 2 * u, y + 3 * u + u / 3, u, u / 2 + 1, 0x2A1470, 200);
+            gfx_blend(x + 3 * u + k * 2 * u, y + size - 3 * u - u, u, u / 2 + 1, 0x2A1470, 200);
+        }
+        int cx = x + size / 2, cy = y + size / 2;
+        for (int c = 0; c < 2 * u; c++)
+        {
+            int half = 2 * u * (2 * u - c) / (4 * u);
+            gfx_fill(cx - u + c, cy - half, 1, half * 2 + 1, 0xFFFFFF);
+        }
+        break;
+    }
+
     case ICON_SNAKE:
     {
         /* A green snake curling around a red apple. */
@@ -118,6 +138,7 @@ int icon_for_app(int app_index)
     case APP_ICON_WEB:        return ICON_WEB;
     case APP_ICON_NOTES:      return ICON_NOTES;
     case APP_ICON_SNAKE:      return ICON_SNAKE;
+    case APP_ICON_VIDEOS:     return ICON_VIDEOS;
     default:                  return ICON_GENERIC;
     }
 }
@@ -138,6 +159,14 @@ const struct image *app_small_art(int id)
 /* The little picture in a window's title bar. */
 void draw_app_small(int id, int x, int y)
 {
+    if (id == APP_ICON_VIDEOS)
+    {
+        gfx_round_rect(x + 2, y + 4, 18, 14, 3, 0x7B4DFF, 255);
+        for (int c = 0; c < 6; c++)
+            gfx_fill(x + 9 + c, y + 11 - (6 - c) / 2, 1, (6 - c) + 1, 0xFFFFFF);
+        return;
+    }
+
     if (id == APP_ICON_SNAKE)
     {
         gfx_line(x + 3, y + 15, x + 10, y + 15, 4, 0x2FBF63, 255);

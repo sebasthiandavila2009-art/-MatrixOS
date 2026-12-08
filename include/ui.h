@@ -131,6 +131,7 @@ int hub_height(void);                       /* the Matrix Hub window's height fo
 
 void desktop_run(void);         /* returns when the user logs out */
 void desktop_request_redraw(void);
+void desktop_window_changed(int app);       /* a built-in window drew something new */
 void desktop_logout(void);
 
 /* ---------- windows and apps ---------- */
@@ -166,6 +167,7 @@ int window_is_focused(int app);
 void files_open_folder(int folder);
 void files_draw(struct window *w);
 void files_event(struct window *w, struct event *e);
+int files_hover_key(struct window *w);
 void files_reset(void);
 
 void terminal_draw(struct window *w);

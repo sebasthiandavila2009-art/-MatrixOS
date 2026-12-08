@@ -15,7 +15,7 @@ CFLAGS = -target i386-unknown-none -m32 -std=gnu11 \
          -ffreestanding -fno-builtin -nostdlib \
          -fno-stack-protector -fno-pic -fno-pie \
          -mno-sse -mno-sse2 -mno-mmx -mno-80387 \
-         -O2 -fno-strict-aliasing -Wall -Wextra -Wno-unused-function
+         -O2 -fno-strict-aliasing -Wall -Wextra -Wno-unused-function $(EXTRA)
 
 BUILD = build
 IMAGE = $(BUILD)/matrixos.img
@@ -43,7 +43,7 @@ STAGE2_SECTORS = 4
 # ---------- apps ----------
 # Each app is a separate program, linked to run at 0x40000000 and written
 # to its own 128KB slot on the disk (sector 13312 + slot * 256).
-APPS = calculator clock photos music web notes snake
+APPS = calculator clock photos music web notes snake videos
 APP_SLOT_SECTOR = 13312
 APP_BINS = $(patsubst %,$(BUILD)/apps/%.app,$(APPS))
 
@@ -51,15 +51,14 @@ $(BUILD)/apps/start.o: apps/start.asm
 	@mkdir -p $(dir $@)
 	$(ASM) -f elf32 $< -o $@
 
-# Web is the biggest app: built for size, so it fits its 128KB slot.
-$(BUILD)/apps/web.o: CFLAGS := $(filter-out -O2,$(CFLAGS)) -Os
+$(BUILD)/kernel/files.o: CFLAGS := $(filter-out -O2,$(CFLAGS)) -Os
 
 $(BUILD)/apps/%.o: apps/%.c apps/matrix.h include/matrix_abi.h
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 # The app library: every app links it, and only takes the parts it uses.
-LIB_SOURCES = matrix textedit image mp3 mem
+LIB_SOURCES = matrix textedit image mp3 mem malloc video
 LIB_OBJECTS = $(patsubst %,$(BUILD)/lib/%.o,$(LIB_SOURCES))
 
 # The MP3 decoder (minimp3) uses floating point: built with the x87 maths
@@ -70,9 +69,53 @@ $(BUILD)/lib/mp3.o: apps/lib/mp3.c apps/lib/mp3.h apps/lib/minimp3/minimp3.h
 	@mkdir -p $(dir $@)
 	$(CC) $(APP_FPU_CFLAGS) -Iapps/lib/minimp3 -c $< -o $@
 
+# Video (pl_mpeg): floating point too.
+$(BUILD)/lib/video.o: apps/lib/video.c apps/lib/video.h apps/lib/pl_mpeg/pl_mpeg.h
+	@mkdir -p $(dir $@)
+	$(CC) $(APP_FPU_CFLAGS) -Iapps/lib/minimp3 -c $< -o $@
+
 $(BUILD)/lib/%.o: apps/lib/%.c apps/matrix.h include/matrix_abi.h
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
+
+# JavaScript (QuickJS, MIT licence) and the C library it needs. Floating
+# point on; apps that use them link build/lib/libjs.a before libmatrix.a.
+JS_SOURCES = quickjs libregexp libunicode cutils dtoa
+LIBC_SOURCES = libc math
+JS_CFLAGS = $(filter-out -mno-80387 -Wall -Wextra,$(CFLAGS)) -w -nostdinc \
+            -isystem $(shell $(CC) -print-resource-dir)/include -Iapps/lib/libc/include -Iapps/lib/quickjs \
+            -DCONFIG_VERSION=\"$(shell cat apps/lib/quickjs/VERSION)\"
+JS_OBJECTS = $(patsubst %,$(BUILD)/js/%.o,$(JS_SOURCES)) $(patsubst %,$(BUILD)/libc/%.o,$(LIBC_SOURCES))
+
+$(BUILD)/js/%.o: apps/lib/quickjs/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(JS_CFLAGS) -c $< -o $@
+
+$(BUILD)/libc/%.o: apps/lib/libc/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(JS_CFLAGS) -c $< -o $@
+
+$(BUILD)/lib/libjs.a: $(JS_OBJECTS)
+	@rm -f $@
+	llvm-ar rcs $@ $^
+
+# Apps built with the C library and JavaScript.
+JS_APPS = web
+
+# Web: its document code and the browser objects scripts see (made from webdom_prelude.js).
+$(BUILD)/apps/webdom_prelude.h: apps/webdom_prelude.js tools/js2c.py
+	@mkdir -p $(dir $@)
+	python3 tools/js2c.py $< $@ webdom_prelude
+
+$(BUILD)/apps/webdom.o: apps/webdom.c apps/webdom.h $(BUILD)/apps/webdom_prelude.h
+	@mkdir -p $(dir $@)
+	$(CC) $(JS_CFLAGS) -O2 -I$(BUILD)/apps -c $< -o $@
+
+$(BUILD)/apps/web.app: $(BUILD)/apps/webdom.o
+$(BUILD)/apps/web.app: APP_LIBS = $(BUILD)/apps/webdom.o $(BUILD)/lib/libjs.a
+$(BUILD)/apps/web.o: apps/webdom.h
+$(patsubst %,$(BUILD)/apps/%.o,$(JS_APPS)): CFLAGS := $(JS_CFLAGS) -Os
+$(patsubst %,$(BUILD)/apps/%.app,$(JS_APPS)): $(BUILD)/lib/libjs.a
 
 $(BUILD)/lib/libmatrix.a: $(LIB_OBJECTS)
 	@rm -f $@
@@ -80,9 +123,9 @@ $(BUILD)/lib/libmatrix.a: $(LIB_OBJECTS)
 
 $(BUILD)/apps/%.app: $(BUILD)/apps/start.o $(BUILD)/apps/%.o $(BUILD)/lib/libmatrix.a apps/app.ld
 	$(LD) -flavor gnu -m elf_i386 -T apps/app.ld -nostdlib -o $(BUILD)/apps/$*.elf \
-		$(BUILD)/apps/start.o $(BUILD)/apps/$*.o $(BUILD)/lib/libmatrix.a
+		$(BUILD)/apps/start.o $(BUILD)/apps/$*.o $(APP_LIBS) $(BUILD)/lib/libmatrix.a
 	$(LD) -flavor gnu -m elf_i386 -T apps/app.ld -nostdlib --oformat binary -o $@ \
-		$(BUILD)/apps/start.o $(BUILD)/apps/$*.o $(BUILD)/lib/libmatrix.a
+		$(BUILD)/apps/start.o $(BUILD)/apps/$*.o $(APP_LIBS) $(BUILD)/lib/libmatrix.a
 
 .PHONY: all run clean reset-disk
 
@@ -142,7 +185,7 @@ $(BUILD)/boot.bin: boot/boot.asm $(BUILD)/kernel.bin
 # the files and account you saved in MatrixOS survive a rebuild. An older,
 # smaller disk is made bigger without losing anything.
 # "make reset-disk" wipes everything.
-DISK_SECTORS = 131072
+DISK_SECTORS = 278528
 
 $(IMAGE): $(BUILD)/boot.bin $(BUILD)/stage2.bin $(BUILD)/kernel.bin assets/wallpapers.bin assets/roots.bin assets/sounds.bin $(APP_BINS)
 	@if [ ! -f $(IMAGE) ]; then \
