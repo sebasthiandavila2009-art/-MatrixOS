@@ -112,17 +112,19 @@ void mouse_take_byte(unsigned char value)
 
 static void mouse_irq(void)
 {
-    if (!(inb(MOUSE_STATUS_PORT) & 1))
+    unsigned char status = inb(MOUSE_STATUS_PORT);
+    if (!(status & 1))
         return;
 
+    /* A keyboard byte (bit 5 clear) waiting here belongs to the keyboard. */
     unsigned char value = inb(MOUSE_DATA_PORT);
-    unsigned int next = (buffer_head + 1) % BUFFER_SIZE;
-
-    if (next != buffer_tail)
+    if (!(status & 0x20))
     {
-        buffer[buffer_head] = value;
-        buffer_head = next;
+        keyboard_take_byte(value);
+        return;
     }
+
+    mouse_take_byte(value);
 }
 
 /*

@@ -2,6 +2,7 @@
 // Version 0.8 - Interrupt driven, Shift / Caps Lock / Ctrl, arrows and editing keys
 
 #include "../include/matrixos.h"
+#include "../include/ui.h"
 
 #define KEYBOARD_DATA 0x60
 
@@ -22,6 +23,11 @@ static int alt_down = 0;
 static int caps_lock = 0;
 static int extended = 0;
 static volatile int heard_keyboard = 0;     /* any byte from the keyboard since boot */
+static volatile unsigned int dbg_irq, dbg_irq_bytes, dbg_poll_bytes, dbg_wakes, dbg_last;
+static volatile int dbg_config = -2, dbg_ack = -2;
+static unsigned int dbg_chars;
+static unsigned char dbg_hist[8];
+static unsigned int dbg_hist_n;
 
 /* Scancode set 1 -> character, without and with Shift. */
 static const char normal_map[0x3A] = {
@@ -40,22 +46,41 @@ static const char shift_map[0x3A] = {
     '*', 0, ' '
 };
 
-static void keyboard_irq(void)
+/* A keyboard byte (from the interrupt, or found waiting by the mouse driver). */
+void keyboard_take_byte(unsigned char scancode)
 {
-    /* Already taken (by keyboard_get_char)? Then there's nothing to read. */
-    if (!(inb(0x64) & 1))
-        return;
-
-    unsigned char scancode = inb(KEYBOARD_DATA);
     unsigned int next = (buffer_head + 1) % BUFFER_SIZE;
 
     heard_keyboard = 1;
+    dbg_irq_bytes++;
+    dbg_last = scancode;
 
     if (next != buffer_tail)        /* drop keys if the buffer is full */
     {
         buffer[buffer_head] = scancode;
         buffer_head = next;
     }
+}
+
+static void keyboard_irq(void)
+{
+    dbg_irq++;
+
+    /* Already taken (by keyboard_get_char)? Then there's nothing to read. */
+    unsigned char status = inb(0x64);
+    if (!(status & 1))
+        return;
+
+    /*
+     * The keyboard and the mouse share one data port. If what's waiting
+     * is a mouse byte (bit 5), it goes to the mouse: read as a key it
+     * could look like Ctrl or Alt being held, and typing would stop.
+     */
+    unsigned char value = inb(KEYBOARD_DATA);
+    if (status & 0x20)
+        mouse_take_byte(value);
+    else
+        keyboard_take_byte(value);
 }
 
 void keyboard_init(void)
@@ -104,6 +129,8 @@ void keyboard_wake(void)
     kbc_wait_write();
     outb(0x64, 0x20);
     int config = kbc_read_reply();
+    dbg_config = config;
+    dbg_wakes++;
     if (config >= 0)
     {
         config |= 0x43;
@@ -119,7 +146,7 @@ void keyboard_wake(void)
 
     kbc_wait_write();
     outb(KEYBOARD_DATA, 0xF4);                  /* the keyboard: send keys */
-    (void)kbc_read_reply();                     /* its ACK (0xFA) */
+    dbg_ack = kbc_read_reply();                 /* its ACK (0xFA) */
 
     /* The interrupt controller: keyboard (IRQ 1) and the cascade (IRQ 2) unmasked. */
     outb(0x21, inb(0x21) & (unsigned char)~0x06);
@@ -157,7 +184,17 @@ void keyboard_watch(void)
  * Handles Shift and Caps Lock; ignores key releases and keys that
  * don't produce a character.
  */
+static char get_char(void);
+
 char keyboard_get_char(void)
+{
+    char c = get_char();
+    if (c)
+        dbg_chars++;
+    return c;
+}
+
+static char get_char(void)
 {
     /*
      * A byte waiting in the controller with no interrupt for it (a lost
@@ -177,6 +214,8 @@ char keyboard_get_char(void)
             else
             {
                 heard_keyboard = 1;
+                dbg_poll_bytes++;
+                dbg_last = value;
                 buffer[buffer_head] = value;
                 buffer_head = (buffer_head + 1) % BUFFER_SIZE;
             }
@@ -189,6 +228,7 @@ char keyboard_get_char(void)
     {
         unsigned char scancode = buffer[buffer_tail];
         buffer_tail = (buffer_tail + 1) % BUFFER_SIZE;
+        dbg_hist[dbg_hist_n++ & 7] = scancode;
 
         if (scancode == 0xE0)
         {
@@ -314,4 +354,62 @@ char keyboard_get_char(void)
     }
 
     return 0;
+}
+
+/* Numbers for finding keyboard trouble (shown on the login screen in debug builds). */
+void keyboard_debug(char *out, int max)
+{
+    static const char hex[] = "0123456789ABCDEF";
+    char n[12];
+    const unsigned int v[6] = { dbg_irq, dbg_irq_bytes, dbg_poll_bytes, dbg_wakes, dbg_last, inb(0x21) };
+    const char *names[6] = { "irq1 ", " bytes ", " polled ", " wakes ", " last ", " pic " };
+
+    out[0] = 0;
+    for (int i = 0; i < 6; i++)
+    {
+        str_append(out, names[i], max);
+        if (i >= 4)
+        {
+            n[0] = hex[(v[i] >> 4) & 15]; n[1] = hex[v[i] & 15]; n[2] = 0;
+        }
+        else
+            str_number(n, v[i]);
+        str_append(out, n, max);
+    }
+    str_append(out, " cfg ", max);
+    if (dbg_config < 0) str_append(out, "none", max);
+    else { n[0] = hex[(dbg_config >> 4) & 15]; n[1] = hex[dbg_config & 15]; n[2] = 0; str_append(out, n, max); }
+    str_append(out, " ack ", max);
+    if (dbg_ack < 0) str_append(out, "none", max);
+    else { n[0] = hex[(dbg_ack >> 4) & 15]; n[1] = hex[dbg_ack & 15]; n[2] = 0; str_append(out, n, max); }
+    str_append(out, " chars ", max);
+    str_number(n, dbg_chars);
+    str_append(out, n, max);
+    str_append(out, " mods ", max);
+    n[0] = '0' + shift_down; n[1] = '0' + ctrl_down; n[2] = '0' + alt_down; n[3] = '0' + caps_lock; n[4] = '0' + extended; n[5] = 0;
+    str_append(out, n, max);
+    str_append(out, " q ", max);
+    str_number(n, (buffer_head - buffer_tail) % BUFFER_SIZE);
+    str_append(out, n, max);
+    str_append(out, " h", max);
+    for (unsigned int i = 0; i < 8; i++)
+    {
+        unsigned char b = dbg_hist[(dbg_hist_n + i) & 7];
+        n[0] = ' '; n[1] = hex[b >> 4]; n[2] = hex[b & 15]; n[3] = 0;
+        str_append(out, n, max);
+    }
+    str_append(out, " map ", max);
+    {
+        unsigned int sum = 0;
+        for (unsigned int i = 0; i < sizeof(normal_map); i++)
+            sum = sum * 31 + (unsigned char)normal_map[i] + (unsigned char)shift_map[i];
+        str_number(n, sum % 100000);
+        str_append(out, n, max);
+        n[0] = ' '; n[1] = normal_map[0x1F] ? normal_map[0x1F] : '?'; n[2] = normal_map[0x1E] ? normal_map[0x1E] : '?'; n[3] = 0;
+        str_append(out, n, max);
+    }
+    str_append(out, " status ", max);
+    unsigned int st = inb(0x64);
+    n[0] = hex[(st >> 4) & 15]; n[1] = hex[st & 15]; n[2] = 0;
+    str_append(out, n, max);
 }
