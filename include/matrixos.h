@@ -427,6 +427,7 @@ void format_clock(char *out, int hour, int minute, int second);
 
 void keyboard_init(void);
 char keyboard_get_char(void);
+void keyboard_watch(void);                      /* wake a silent keyboard again */
 void keyboard_wake(void);                       /* end of boot: keyboard, send keys */
 void mouse_take_byte(unsigned char value);      /* a mouse byte found by the keyboard driver */
 

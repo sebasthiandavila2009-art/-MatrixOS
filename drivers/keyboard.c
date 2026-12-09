@@ -21,6 +21,7 @@ static int ctrl_down = 0;
 static int alt_down = 0;
 static int caps_lock = 0;
 static int extended = 0;
+static volatile int heard_keyboard = 0;     /* any byte from the keyboard since boot */
 
 /* Scancode set 1 -> character, without and with Shift. */
 static const char normal_map[0x3A] = {
@@ -48,6 +49,8 @@ static void keyboard_irq(void)
     unsigned char scancode = inb(KEYBOARD_DATA);
     unsigned int next = (buffer_head + 1) % BUFFER_SIZE;
 
+    heard_keyboard = 1;
+
     if (next != buffer_tail)        /* drop keys if the buffer is full */
     {
         buffer[buffer_head] = scancode;
@@ -66,28 +69,87 @@ void keyboard_init(void)
  * the controller is set up for the mouse, so the login screen could not
  * be typed into even though the mouse worked.
  */
-void keyboard_wake(void)
+static void kbc_wait_write(void)
 {
-    for (int i = 0; i < 64 && (inb(0x64) & 1); i++)
-        (void)inb(KEYBOARD_DATA);
-
-    outb(0x64, 0xAE);                           /* keyboard port on */
-
     for (int i = 0; i < 100000 && (inb(0x64) & 2); i++)
         ;
-    outb(KEYBOARD_DATA, 0xF4);                  /* enable scanning */
+}
 
-    /* Wait for its ACK (0xFA) and drop it. */
+/* Read a reply from the controller itself (not a mouse byte); -1 if none came. */
+static int kbc_read_reply(void)
+{
     for (int i = 0; i < 200000; i++)
     {
         unsigned char status = inb(0x64);
         if (status & 1)
         {
-            (void)inb(KEYBOARD_DATA);
+            unsigned char value = inb(KEYBOARD_DATA);
             if (!(status & 0x20))
-                break;
+                return value;
         }
     }
+    return -1;
+}
+
+void keyboard_wake(void)
+{
+    unsigned int flags;
+    __asm__ volatile ("pushfl; popl %0; cli" : "=r"(flags) : : "memory");
+
+    for (int i = 0; i < 64 && (inb(0x64) & 1); i++)
+        (void)inb(KEYBOARD_DATA);
+
+    /* The controller: keyboard + mouse interrupts on, both ports on,
+       scancodes translated to set 1. */
+    kbc_wait_write();
+    outb(0x64, 0x20);
+    int config = kbc_read_reply();
+    if (config >= 0)
+    {
+        config |= 0x43;
+        config &= ~0x30;
+        kbc_wait_write();
+        outb(0x64, 0x60);
+        kbc_wait_write();
+        outb(KEYBOARD_DATA, (unsigned char)config);
+    }
+
+    kbc_wait_write();
+    outb(0x64, 0xAE);                           /* keyboard port on */
+
+    kbc_wait_write();
+    outb(KEYBOARD_DATA, 0xF4);                  /* the keyboard: send keys */
+    (void)kbc_read_reply();                     /* its ACK (0xFA) */
+
+    /* The interrupt controller: keyboard (IRQ 1) and the cascade (IRQ 2) unmasked. */
+    outb(0x21, inb(0x21) & (unsigned char)~0x06);
+
+    if (flags & 0x200)
+        __asm__ volatile ("sti" : : : "memory");
+}
+
+/*
+ * Called often from the login screen and the desktop. Until the keyboard
+ * has sent anything at all, wake it again every couple of seconds (a few
+ * times): on some QEMU setups it stays silent after boot.
+ */
+void keyboard_watch(void)
+{
+    static unsigned int next_try = 0;
+    static int tries = 0;
+
+    if (heard_keyboard || tries >= 6)
+        return;
+
+    unsigned int now = timer_ticks();
+    if (!next_try)
+        next_try = now + TIMER_HZ * 2;
+    if (now < next_try)
+        return;
+
+    next_try = now + TIMER_HZ * 2;
+    tries++;
+    keyboard_wake();
 }
 
 /*
@@ -114,6 +176,7 @@ char keyboard_get_char(void)
                 mouse_take_byte(value);
             else
             {
+                heard_keyboard = 1;
                 buffer[buffer_head] = value;
                 buffer_head = (buffer_head + 1) % BUFFER_SIZE;
             }
