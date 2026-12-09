@@ -1,10 +1,16 @@
-"""Build assets/wallpapers.bin, the wallpaper pack written to the disk image.
+"""Build the wallpaper packs.
 
-Source images live in assets/wallpapers/*.png. Each one is stored twice:
-a full 800x450 picture (scaled up to the screen when loaded) and a
-160x90 thumbnail for the Settings app, both as raw RGB.
+Source pictures live in assets/wallpapers/*.jpg (the MATRIXBOOK set).
+Each one is stored twice in a pack: a full picture (scaled to the
+screen when loaded) and a 160x90 thumbnail for Settings, both raw RGB.
 
-Pack layout (all offsets in 512-byte sectors from the start of the pack):
+Two packs are made:
+    assets/wallpapers.bin       small (576x324), written to the disk at
+                                sector 2048 - used when the big one is missing
+    build/Wallpapers.pack       sharp (1280x720), saved in MatrixFS as
+                                /System/Wallpapers.pack
+
+Pack layout (offsets in 512-byte sectors from the start of the pack):
     sector 0: header
         char magic[4] = "MXWP"; u32 version = 1; u32 count;
         u32 full_w, full_h, thumb_w, thumb_h;
@@ -12,24 +18,26 @@ Pack layout (all offsets in 512-byte sectors from the start of the pack):
     then the image data, each image starting on a sector boundary.
 
 Run from the repo root (needs Pillow):
-    python3 tools/make_wallpapers.py            # rebuild the pack
-    python3 tools/make_wallpapers.py --import   # re-crop the reference images
-The generated pack is committed, so normal builds don't need Python.
+    python3 tools/make_wallpapers.py
+    python3 tools/make_wallpapers.py --hd-only     # just the big pack
 """
 import struct
 import sys
 from PIL import Image
 
 WALLPAPERS = [            # order = Settings order; first is the default
-    ('Blue', 'assets/wallpapers/blue.png'),
-    ('Silver', 'assets/wallpapers/silver.png'),
-    ('Pink', 'assets/wallpapers/pink.png'),
-    ('Red', 'assets/wallpapers/red.png'),
-    ('Spectrum', 'assets/wallpapers/spectrum.png'),
+    ('Iridescent Blue', 'assets/wallpapers/iridescent.jpg'),
+    ('Blue Purple', 'assets/wallpapers/blue-purple.jpg'),
+    ('Emerald Green', 'assets/wallpapers/emerald.jpg'),
+    ('Crimson Red', 'assets/wallpapers/crimson.jpg'),
+    ('Twilight', 'assets/wallpapers/twilight.jpg'),
+    ('Silver Dunes', 'assets/wallpapers/silver-dunes.jpg'),
+    ('Sunset Coast', 'assets/wallpapers/sunset.jpg'),
+    ('Ice White', 'assets/wallpapers/ice.jpg'),
 ]
-FULL = (800, 450)
+SMALL = (576, 324)
+HD = (1280, 720)
 THUMB = (160, 90)
-OUT = 'assets/wallpapers.bin'
 
 
 def crop_16_9(img):
@@ -43,31 +51,11 @@ def crop_16_9(img):
     return img.crop((0, y, w, y + nh))
 
 
-def import_references(grid_path, spectrum_path):
-    """Cut the 2x2 reference grid into four wallpapers (+ the spectrum one)."""
-    grid = Image.open(grid_path).convert('RGB')
-    inset = 3
-    quads = {
-        'silver': (0, 0, 790, 490),
-        'blue': (798, 0, 1586, 490),
-        'pink': (0, 497, 790, 992),
-        'red': (798, 497, 1586, 992),
-    }
-    for name, (x0, y0, x1, y1) in quads.items():
-        q = grid.crop((x0 + inset, y0 + inset, x1 - inset, y1 - inset))
-        crop_16_9(q).save('assets/wallpapers/%s.png' % name)
-    crop_16_9(Image.open(spectrum_path).convert('RGB')).save('assets/wallpapers/spectrum.png')
-
-
 def sectors(nbytes):
     return (nbytes + 511) // 512
 
 
-def main():
-    if '--import' in sys.argv:
-        args = [a for a in sys.argv[1:] if a != '--import']
-        import_references(args[0], args[1])
-
+def build(FULL, OUT):
     header = bytearray(b'MXWP' + struct.pack('<IIIIII', 1, len(WALLPAPERS),
                                              FULL[0], FULL[1], THUMB[0], THUMB[1]))
     body = bytearray()
@@ -98,4 +86,8 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    import os
+    os.makedirs('build', exist_ok=True)
+    if '--hd-only' not in sys.argv:
+        build(SMALL, 'assets/wallpapers.bin')
+    build(HD, 'build/Wallpapers.pack')

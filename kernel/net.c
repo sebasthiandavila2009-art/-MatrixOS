@@ -1617,6 +1617,15 @@ int net_fetch(const char *url, const char *post, int owner)
     return fetch.id;                    /* net_poll() tells the app when it's done */
 }
 
+/* An app's fetch is under way (or finished but not yet told): leave the line alone. */
+int net_fetch_busy(void)
+{
+    if (fetch.state == F_WAIT_NET || fetch.state == F_DNS || fetch.state == F_CONNECTING)
+        return 1;
+    return fetch.owner && (fetch.state == F_DONE || fetch.state == F_ERROR) &&
+           (!fetch.notified || now() - fetch.started < 300);
+}
+
 void net_fetch_cancel(int owner)
 {
     if (fetch.owner == owner && fetch.state != F_DONE && fetch.state != F_ERROR)

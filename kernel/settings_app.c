@@ -18,11 +18,7 @@
 enum { SEC_WALLPAPER, SEC_APPEARANCE, SEC_DISPLAY, SEC_SOUND, SEC_ACCOUNT, SEC_TIME,
        SEC_MOUSE, SEC_ABOUT, SEC_COUNT };
 
-static const char *const section_names[SEC_COUNT] = {
-    "Wallpaper", "Appearance", "Display", "Sound", "Account", "Date & Time", "Mouse", "About",
-};
-
-static int section = SEC_WALLPAPER;
+static int section = -1;               /* a section opened from a page, or -1 */
 static int applying = -1;
 
 /* Account section text fields. */
@@ -35,7 +31,7 @@ static int focus = -1;
 static const char *message = 0;
 static int message_ok = 0;
 
-#define NAV_W 184
+#define NAV_W 270
 #define THUMB_W WALLPAPER_THUMB_W
 #define THUMB_H WALLPAPER_THUMB_H
 
@@ -46,17 +42,12 @@ struct area { int x, y, w, h; };
 
 static void content_area(struct window *w, struct area *a)
 {
-    a->x = w->x + NAV_W + 28;
-    a->y = w->y + TITLE_BAR + 20;
-    a->w = w->w - NAV_W - 28 - 24;
-    a->h = w->h - TITLE_BAR - 40;
+    a->x = w->x + NAV_W + 30;
+    a->y = w->y + TITLE_BAR + 24;
+    a->w = w->w - NAV_W - 30 - 30;
+    a->h = w->h - TITLE_BAR - 44;
 }
 
-static void nav_item(struct window *w, int i, int *x, int *y)
-{
-    *x = w->x + 12;
-    *y = w->y + TITLE_BAR + 14 + i * 44;
-}
 
 static void section_title(struct area *a, const char *title)
 {
@@ -73,10 +64,11 @@ static void label(int x, int y, const char *text)
 
 static void thumb_pos(struct area *a, int i, int *x, int *y)
 {
-    int gap = (a->w - 3 * THUMB_W) / 2;
+    int cols = a->w >= 4 * THUMB_W + 3 * 16 ? 4 : 3;
+    int gap = (a->w - cols * THUMB_W) / (cols - 1);
 
-    *x = a->x + (i % 3) * (THUMB_W + gap);
-    *y = a->y + 48 + (i / 3) * (THUMB_H + 40);
+    *x = a->x + (i % cols) * (THUMB_W + gap);
+    *y = a->y + 48 + (i / cols) * (THUMB_H + 40);
 }
 
 static void draw_wallpaper(struct area *a)
@@ -607,7 +599,7 @@ static void draw_about(struct area *a)
 
     gfx_image(left, a->y, &logo_medium);
     gfx_text_spaced(&font_brand, left + logo_medium.w + 18, a->y + 6, "MATRIX OS", TEXT, 5);
-    gfx_text(&font_small, left + logo_medium.w + 18, a->y + 32, "Version 4.9 - MatrixBook", TEXT_DIM);
+    gfx_text(&font_small, left + logo_medium.w + 18, a->y + 32, "Version " MATRIX_VERSION " - Build " MATRIX_BUILD, TEXT_DIM);
 
     int y = a->y + 72;
 
@@ -694,45 +686,752 @@ static void draw_about(struct area *a)
 }
 
 
-/* ---------- window ---------- */
+static void draw_storage(struct area *a);
+static void draw_power(struct area *a);
+static void draw_multitask(struct area *a);
+
+/* ---------- the new layout: a sidebar of pages, some with rows that open a section ---------- */
+
+enum { PAGE_SYSTEM, PAGE_WIFI, PAGE_BLUETOOTH, PAGE_NETWORK, PAGE_MCLOUD,
+       PAGE_PERSONAL, PAGE_NOTIFY, PAGE_FOCUS, PAGE_SCREEN_TIME,
+       PAGE_PRIVACY, PAGE_UPDATE, PAGE_ABOUT, PAGE_COUNT };
+
+enum { G_MONITOR, G_WIFI, G_BLUETOOTH, G_GLOBE, G_CLOUD, G_BRUSH, G_BELL, G_MOON,
+       G_HOURGLASS, G_LOCK, G_REFRESH, G_INFO, G_SPEAKER, G_BATTERY, G_DRIVE, G_WINDOWS,
+       G_PICTURE, G_PALETTE, G_CLOCK, G_MOUSE, G_PERSON };
+
+static const struct { const char *name; int glyph; const char *subtitle; } pages[PAGE_COUNT] = {
+    { "System",            G_MONITOR,   "Manage your MATRIX OS experience." },
+    { "Wi-Fi",             G_WIFI,      "How this computer connects to the internet." },
+    { "Bluetooth",         G_BLUETOOTH, "Wireless keyboards, mice and headphones." },
+    { "Network",           G_GLOBE,     "Your connection and its addresses." },
+    { "Mcloud",            G_CLOUD,     "Your files on all your devices." },
+    { "Personalization",   G_BRUSH,     "Wallpaper, colours, the clock and the mouse." },
+    { "Notifications",     G_BELL,      "Sounds and messages from MATRIX OS." },
+    { "Focus",             G_MOON,      "Fewer interruptions when you need to concentrate." },
+    { "Screen Time",       G_HOURGLASS, "How long MATRIX OS has been on today." },
+    { "Privacy & Security", G_LOCK,     "Your password and locking the screen." },
+    { "Software Update",   G_REFRESH,   "Keep MATRIX OS up to date." },
+    { "About MATRIX OS",   G_INFO,      "This computer and its software." },
+};
+
+/* Sections opened from a page's rows (beyond the SEC_* ones above). */
+enum { SEC_STORAGE = SEC_COUNT, SEC_POWER, SEC_MULTITASK, SEC_ALL };
+#define SEC_NONE (-1)
+
+static int page = PAGE_SYSTEM;
+static int page_message;                /* Software Update: "checked" */
+
+struct row { const char *title, *subtitle; int glyph, section; };
+
+static const struct row system_rows[] = {
+    { "Display",      "Brightness, resolution, and display settings", G_MONITOR, SEC_DISPLAY },
+    { "Sound",        "Output, input, and sound effects",             G_SPEAKER, SEC_SOUND },
+    { "Power",        "Battery, sleep, and performance",              G_BATTERY, SEC_POWER },
+    { "Storage",      "Manage your storage and files",                G_DRIVE,   SEC_STORAGE },
+    { "Multitasking", "Window behavior, Spaces, and productivity",    G_WINDOWS, SEC_MULTITASK },
+};
+static const struct row personal_rows[] = {
+    { "Wallpaper",   "Pick the picture behind your desktop",        G_PICTURE, SEC_WALLPAPER },
+    { "Appearance",  "Blue, Dark or Light, and the accent colour",  G_PALETTE, SEC_APPEARANCE },
+    { "Date & Time", "12 or 24 hours, seconds, the date",           G_CLOCK,   SEC_TIME },
+    { "Mouse",       "Pointer and scrolling speed",                 G_MOUSE,   SEC_MOUSE },
+};
+#define ROWS(r) (int)(sizeof(r) / sizeof(r[0]))
+
+static struct text_field find_field = { 0, "Search Settings...", "", 30, 0, 0, 0, 0, 0, 0, 0 };
+static int find_focused;
+
+/* ---------- line-drawn signs ---------- */
+
+static void ring(int cx, int cy, int r, int thick, color_t c, int alpha, int half)   /* half: 0 all, 1 top, 2 right */
+{
+    int r0 = (r - thick) * (r - thick), r1 = r * r;
+
+    for (int y = cy - r; y <= (half == 1 ? cy : cy + r); y++)
+        for (int x = (half == 2 ? cx + 1 : cx - r); x <= cx + r; x++)
+        {
+            int d = (x - cx) * (x - cx) + (y - cy) * (y - cy);
+            if (d >= r0 && d <= r1)
+                gfx_blend(x, y, 1, 1, c, alpha);
+        }
+}
+
+static void draw_glyph(int g, int x, int y, int s, color_t c, color_t bg)
+{
+    int u = s / 10 > 0 ? s / 10 : 1;        /* stroke */
+    int cx = x + s / 2, cy = y + s / 2;
+    int t = u < 2 ? 2 : u;
+
+    switch (g)
+    {
+    case G_MONITOR:
+        gfx_round_outline(x, y + s / 10, s, s * 6 / 10, s / 8, c, 255);
+        gfx_round_outline(x + 1, y + s / 10 + 1, s - 2, s * 6 / 10 - 2, s / 8 - 1, c, 255);
+        gfx_fill(cx - t / 2, y + s * 7 / 10, t, s / 6, c);
+        gfx_round_rect(cx - s / 4, y + s * 85 / 100, s / 2, t, 1, c, 255);
+        break;
+
+    case G_WIFI:
+        for (int yy = 0; yy <= s * 8 / 10; yy++)
+            for (int xx = -s / 2; xx <= s / 2; xx++)
+            {
+                int dy = s * 8 / 10 - yy, d2 = xx * xx + dy * dy;
+                if (dy < (xx < 0 ? -xx : xx) * 8 / 10)
+                    continue;
+                int a = s * 15 / 100, b0 = s * 35 / 100, b1 = b0 + t, c0 = s * 62 / 100, c1 = c0 + t;
+                if (d2 <= a * a || (d2 >= b0 * b0 && d2 <= b1 * b1) || (d2 >= c0 * c0 && d2 <= c1 * c1))
+                    gfx_blend(cx + xx, y + s / 10 + yy, 1, 1, c, 255);
+            }
+        break;
+
+    case G_BLUETOOTH:
+        gfx_line(cx, y, cx, y + s, t, c, 255);
+        gfx_line(cx, y, cx + s / 4, y + s / 4, t, c, 255);
+        gfx_line(cx + s / 4, y + s / 4, cx - s / 4, y + s * 3 / 4, t, c, 255);
+        gfx_line(cx, y + s, cx + s / 4, y + s * 3 / 4, t, c, 255);
+        gfx_line(cx + s / 4, y + s * 3 / 4, cx - s / 4, y + s / 4, t, c, 255);
+        break;
+
+    case G_GLOBE:
+        ring(cx, cy, s / 2, t, c, 255, 0);
+        gfx_round_outline(cx - s / 5, y, s * 2 / 5, s, s / 5, c, 255);
+        gfx_fill(x + 1, cy - t / 2, s - 2, t, c);
+        gfx_fill(x + s / 8, y + s * 28 / 100, s * 3 / 4, 1, c);
+        gfx_fill(x + s / 8, y + s * 72 / 100, s * 3 / 4, 1, c);
+        break;
+
+    case G_CLOUD:
+    {
+        int h = s * 6 / 10, yy = y + s / 5;
+        gfx_circle(x + s * 30 / 100, yy + h * 62 / 100, h * 34 / 100, c, 255);
+        gfx_circle(x + s * 55 / 100, yy + h * 45 / 100, h * 45 / 100, c, 255);
+        gfx_circle(x + s * 76 / 100, yy + h * 66 / 100, h * 30 / 100, c, 255);
+        gfx_round_rect(x + s * 12 / 100, yy + h * 60 / 100, s * 76 / 100, h * 38 / 100, h * 18 / 100, c, 255);
+        gfx_circle(x + s * 30 / 100, yy + h * 62 / 100, h * 34 / 100 - t, bg, 255);
+        gfx_circle(x + s * 55 / 100, yy + h * 45 / 100, h * 45 / 100 - t, bg, 255);
+        gfx_circle(x + s * 76 / 100, yy + h * 66 / 100, h * 30 / 100 - t, bg, 255);
+        gfx_round_rect(x + s * 12 / 100 + t, yy + h * 60 / 100, s * 76 / 100 - 2 * t, h * 38 / 100 - t, h * 15 / 100, bg, 255);
+        break;
+    }
+
+    case G_BRUSH:
+        gfx_line(x + s * 85 / 100, y + s * 10 / 100, x + s * 40 / 100, y + s * 58 / 100, t + 1, c, 255);
+        gfx_circle(x + s * 28 / 100, y + s * 72 / 100, s / 6, c, 255);
+        gfx_line(x + s * 28 / 100, y + s * 72 / 100, x + s * 8 / 100, y + s * 92 / 100, t + 1, c, 255);
+        break;
+
+    case G_BELL:
+        gfx_circle(cx, y + s * 42 / 100, s * 30 / 100, c, 255);
+        gfx_round_rect(cx - s * 30 / 100, y + s * 40 / 100, s * 60 / 100, s * 32 / 100, 2, c, 255);
+        gfx_circle(cx, y + s * 42 / 100, s * 30 / 100 - t, bg, 255);
+        gfx_fill(cx - s * 30 / 100 + t, y + s * 40 / 100, s * 60 / 100 - 2 * t, s * 30 / 100, bg);
+        gfx_round_rect(x + s / 10, y + s * 72 / 100, s * 8 / 10, t, 1, c, 255);
+        gfx_circle(cx, y + s * 86 / 100, s / 10, c, 255);
+        gfx_fill(cx - t / 2, y + s * 4 / 100, t, s / 10, c);
+        break;
+
+    case G_MOON:
+        gfx_circle(cx, cy, s * 42 / 100, c, 255);
+        gfx_circle(cx + s * 22 / 100, cy - s * 16 / 100, s * 38 / 100, bg, 255);
+        break;
+
+    case G_HOURGLASS:
+        gfx_round_rect(x + s / 8, y, s * 3 / 4, t, 1, c, 255);
+        gfx_round_rect(x + s / 8, y + s - t, s * 3 / 4, t, 1, c, 255);
+        gfx_line(x + s / 4, y + t, cx, cy, t, c, 255);
+        gfx_line(x + s * 3 / 4, y + t, cx, cy, t, c, 255);
+        gfx_line(cx, cy, x + s / 4, y + s - t, t, c, 255);
+        gfx_line(cx, cy, x + s * 3 / 4, y + s - t, t, c, 255);
+        break;
+
+    case G_LOCK:
+        gfx_round_rect(x + s / 8, y + s * 45 / 100, s * 3 / 4, s * 55 / 100, s / 8, c, 255);
+        gfx_round_outline(x + s / 4, y + s / 20, s / 2, s * 70 / 100, s / 4, c, 255);
+        gfx_round_outline(x + s / 4 + 1, y + s / 20 + 1, s / 2 - 2, s * 70 / 100 - 2, s / 4 - 1, c, 255);
+        gfx_circle(cx, y + s * 70 / 100, s / 12, bg, 255);
+        break;
+
+    case G_REFRESH:
+        for (int yy = -s / 2; yy <= s / 2; yy++)
+            for (int xx = -s / 2; xx <= s / 2; xx++)
+            {
+                int d = xx * xx + yy * yy, r = s * 42 / 100;
+                if (d < (r - t) * (r - t) || d > r * r)
+                    continue;
+                if ((xx > 0 && yy < 0 && -yy > xx / 3) || (xx < 0 && yy > 0 && yy > -xx / 3))
+                    continue;
+                gfx_blend(cx + xx, cy + yy, 1, 1, c, 255);
+            }
+        gfx_line(cx + s * 12 / 100, y + s * 6 / 100, cx + s * 30 / 100, y + s * 10 / 100, t, c, 255);
+        gfx_line(cx + s * 12 / 100, y + s * 6 / 100, cx + s * 20 / 100, y + s * 26 / 100, t, c, 255);
+        gfx_line(cx - s * 12 / 100, y + s * 94 / 100, cx - s * 30 / 100, y + s * 90 / 100, t, c, 255);
+        gfx_line(cx - s * 12 / 100, y + s * 94 / 100, cx - s * 20 / 100, y + s * 74 / 100, t, c, 255);
+        break;
+
+    case G_INFO:
+        ring(cx, cy, s / 2, t, c, 255, 0);
+        gfx_fill(cx - t / 2, cy - s / 12, t, s * 28 / 100, c);
+        gfx_circle(cx, cy - s / 5, t * 6 / 10 + 1, c, 255);
+        break;
+
+    case G_SPEAKER:
+        gfx_round_rect(x, cy - s / 7, s / 5, s * 2 / 7 + 1, 1, c, 255);
+        for (int k = 0; k < s * 28 / 100; k++)
+            gfx_fill(x + s / 5 + k, cy - s / 7 - k * 9 / 10, 1, s * 2 / 7 + 1 + k * 18 / 10, c);
+        ring(x + s * 45 / 100, cy, s * 25 / 100, t, c, 255, 2);
+        ring(x + s * 45 / 100, cy, s * 45 / 100, t, c, 255, 2);
+        break;
+
+    case G_BATTERY:
+        gfx_round_outline(x, y + s / 4, s * 88 / 100, s / 2, s / 10, c, 255);
+        gfx_round_outline(x + 1, y + s / 4 + 1, s * 88 / 100 - 2, s / 2 - 2, s / 10 - 1, c, 255);
+        gfx_round_rect(x + s / 10, y + s * 35 / 100, s * 35 / 100, s * 30 / 100, 2, c, 255);
+        gfx_round_rect(x + s * 90 / 100, y + s * 40 / 100, s / 10, s / 5, 1, c, 255);
+        break;
+
+    case G_DRIVE:
+        gfx_round_outline(x, y + s / 5, s, s * 6 / 10, s / 8, c, 255);
+        gfx_round_outline(x + 1, y + s / 5 + 1, s - 2, s * 6 / 10 - 2, s / 8 - 1, c, 255);
+        gfx_fill(x + 2, cy + s / 20, s - 4, t, c);
+        gfx_round_rect(x + s * 15 / 100, cy + s * 18 / 100, s / 4, t, 1, c, 255);
+        break;
+
+    case G_WINDOWS:
+        gfx_round_outline(x + s * 25 / 100, y + s / 8, s * 75 / 100, s * 55 / 100, s / 10, c, 255);
+        gfx_round_rect(x, y + s * 35 / 100, s * 75 / 100, s * 55 / 100, s / 10, c, 255);
+        gfx_round_rect(x + t, y + s * 35 / 100 + t, s * 75 / 100 - 2 * t, s * 55 / 100 - 2 * t, s / 12, bg, 255);
+        break;
+
+    case G_PICTURE:
+        gfx_round_outline(x, y + s / 8, s, s * 3 / 4, s / 8, c, 255);
+        gfx_round_outline(x + 1, y + s / 8 + 1, s - 2, s * 3 / 4 - 2, s / 8 - 1, c, 255);
+        gfx_circle(x + s * 3 / 10, y + s * 35 / 100, s / 10, c, 255);
+        gfx_line(x + s / 8, y + s * 75 / 100, x + s * 45 / 100, y + s * 48 / 100, t, c, 255);
+        gfx_line(x + s * 45 / 100, y + s * 48 / 100, x + s * 85 / 100, y + s * 75 / 100, t, c, 255);
+        break;
+
+    case G_PALETTE:
+        ring(cx, cy, s / 2, t, c, 255, 0);
+        gfx_circle(x + s * 32 / 100, y + s * 40 / 100, s / 10, c, 255);
+        gfx_circle(x + s / 2, y + s * 25 / 100, s / 10, c, 255);
+        gfx_circle(x + s * 70 / 100, y + s * 40 / 100, s / 10, c, 255);
+        gfx_circle(x + s * 62 / 100, y + s * 70 / 100, s / 8, c, 255);
+        break;
+
+    case G_CLOCK:
+        ring(cx, cy, s / 2, t, c, 255, 0);
+        gfx_line(cx, cy, cx, y + s / 5, t, c, 255);
+        gfx_line(cx, cy, cx + s / 5, cy + s / 8, t, c, 255);
+        break;
+
+    case G_MOUSE:
+        gfx_round_outline(x + s / 5, y, s * 6 / 10, s, s * 3 / 10, c, 255);
+        gfx_round_outline(x + s / 5 + 1, y + 1, s * 6 / 10 - 2, s - 2, s * 3 / 10 - 1, c, 255);
+        gfx_fill(cx - t / 2, y + s / 6, t, s / 5, c);
+        break;
+
+    case G_PERSON:
+        gfx_circle(cx, y + s * 30 / 100, s * 22 / 100, c, 255);
+        gfx_round_rect(x + s * 12 / 100, y + s * 58 / 100, s * 76 / 100, s * 40 / 100, s * 20 / 100, c, 255);
+        break;
+    }
+}
+
+/* ---------- layout ---------- */
+
+#define PROFILE_H 64
+#define NAV_ROW   34
+
+static int nav_row_y(struct window *w, int i)
+{
+    int y = w->y + TITLE_BAR + 14 + PROFILE_H + 12 + i * NAV_ROW;
+    if (i > PAGE_MCLOUD) y += 13;
+    if (i > PAGE_SCREEN_TIME) y += 13;
+    return y;
+}
+
+static void find_layout(struct window *w)
+{
+    find_field.w = 260;
+    find_field.h = 32;
+    find_field.x = w->x + w->w - 100 - find_field.w;
+    find_field.y = w->y + (TITLE_BAR - find_field.h) / 2;
+}
+
+static void open_page(int p)
+{
+    page = p;
+    section = SEC_NONE;
+    focus = -1;
+    message = 0;
+    page_message = 0;
+}
+
+/* A page's own rows (System and Personalization). */
+static const struct row *page_rows(int p, int *n)
+{
+    if (p == PAGE_SYSTEM) { *n = ROWS(system_rows); return system_rows; }
+    if (p == PAGE_PERSONAL) { *n = ROWS(personal_rows); return personal_rows; }
+    *n = 0;
+    return 0;
+}
+
+#define ROW_H 54
+
+static int hero_h(void) { return page == PAGE_SYSTEM || page == PAGE_UPDATE ? 136 : 0; }
+
+static int row_y(struct area *a, int i)
+{
+    return a->y + 72 + (hero_h() ? hero_h() + 12 : 0) + i * (ROW_H + 6);
+}
+
+/* ---------- drawing ---------- */
+
+static void card(int x, int y, int w, int h)
+{
+    gfx_round_rect(x, y, w, h, 14, theme.light ? 0xFFFFFF : 0x0E1A36, theme.light ? 230 : 170);
+    gfx_round_outline(x, y, w, h, 14, theme.light ? 0xC8D0DE : 0x5A86D8, theme.light ? 255 : 90);
+}
+
+static void chevron(int x, int cy, color_t c)
+{
+    gfx_line(x, cy - 6, x + 6, cy, 2, c, 255);
+    gfx_line(x + 6, cy, x, cy + 6, 2, c, 255);
+}
+
+static void draw_profile(struct window *w)
+{
+    int x = w->x + 16, y = w->y + TITLE_BAR + 14, cw = NAV_W - 32;
+    int on = section == SEC_ACCOUNT;
+
+    card(x, y, cw, PROFILE_H);
+    if (on)
+        gfx_round_outline(x, y, cw, PROFILE_H, 14, ACCENT_GLOW, 220);
+    else if (mouse_in(x, y, cw, PROFILE_H))
+        ui_hover(x, y, cw, PROFILE_H, 14, 20);
+
+    gfx_circle(x + 36, y + PROFILE_H / 2, 21, theme.light ? 0xC9D2E3 : 0x9DA8BD, 255);
+    draw_glyph(G_PERSON, x + 24, y + PROFILE_H / 2 - 13, 24, 0xF4F7FC, 0);
+
+    gfx_text(&font_ui_bold, x + 68, y + 13, account_username(), TEXT);
+    gfx_text(&font_small, x + 68, y + 36, "Account, Mcloud, and more", TEXT_DIM);
+    chevron(x + cw - 22, y + PROFILE_H / 2, TEXT_DIM);
+}
+
+static void draw_nav(struct window *w)
+{
+    int sidebar_bg = theme.light ? 0xEEF2F8 : 0x0A1430;
+
+    gfx_blend(w->x + 1, w->y + TITLE_BAR + 1, NAV_W, w->h - TITLE_BAR - 2, sidebar_bg, 120);
+    gfx_fill(w->x + NAV_W, w->y + TITLE_BAR + 1, 1, w->h - TITLE_BAR - 2, theme.divider);
+
+    draw_profile(w);
+
+    for (int i = 0; i < PAGE_COUNT; i++)
+    {
+        int x = w->x + 14, y = nav_row_y(w, i), rw = NAV_W - 28;
+        int on = i == page && section != SEC_ACCOUNT;
+
+        if (i == PAGE_PERSONAL || i == PAGE_PRIVACY)
+            gfx_fill(x + 6, y - 8, rw - 12, 1, theme.divider);
+
+        if (on)
+        {
+            gfx_round_rect(x, y, rw, NAV_ROW - 4, 10, ACCENT, 255);
+            gfx_gradient_v(x + 10, y + 1, rw - 20, (NAV_ROW - 4) / 2, 0xFFFFFF, ACCENT, 40);
+            ui_glow_outline(x, y, rw, NAV_ROW - 4, 10, ACCENT_GLOW);
+        }
+        else if (mouse_in(x, y, rw, NAV_ROW - 4))
+            ui_hover(x, y, rw, NAV_ROW - 4, 10, 22);
+
+        draw_glyph(pages[i].glyph, x + 12, y + (NAV_ROW - 4 - 20) / 2, 20, on ? WHITE : TEXT,
+                   on ? ACCENT : (theme.light ? 0xF2F5FA : 0x0C1734));
+        gfx_text(&font_ui, x + 46, y + (NAV_ROW - 4 - font_ui.height) / 2, pages[i].name, on ? WHITE : TEXT);
+    }
+}
+
+static void draw_find(struct window *w)
+{
+    find_layout(w);
+    gfx_round_rect(find_field.x, find_field.y, find_field.w, find_field.h, 16, theme.field, theme.light ? 255 : 150);
+    gfx_round_outline(find_field.x, find_field.y, find_field.w, find_field.h, 16,
+                      find_focused ? ACCENT_GLOW : GLASS_EDGE, find_focused ? 230 : 70);
+    gfx_mask(find_field.x + 12, find_field.y + (find_field.h - glyph_search.h) / 2, &glyph_search, TEXT_DIM, 255);
+
+    int ty = find_field.y + (find_field.h - font_ui.height) / 2;
+    int end = gfx_text(&font_ui, find_field.x + 36, ty,
+                       find_field.text[0] ? find_field.text : find_field.placeholder,
+                       find_field.text[0] ? TEXT : TEXT_DIM);
+    if (find_focused)
+        gfx_fill((find_field.text[0] ? end : find_field.x + 36) + 1, find_field.y + 8, 2, find_field.h - 16, ACCENT_GLOW);
+}
+
+/* Search results: page and row names that start with (or contain) what was typed. */
+#define MAX_FOUND 6
+static int found_page[MAX_FOUND], found_section[MAX_FOUND];
+static const char *found_name[MAX_FOUND];
+
+static int contains_nocase(const char *text, const char *part)
+{
+    for (int i = 0; text[i]; i++)
+    {
+        int k = 0;
+        while (part[k] && text[i + k])
+        {
+            char a = text[i + k], b = part[k];
+            if (a >= 'A' && a <= 'Z') a += 32;
+            if (b >= 'A' && b <= 'Z') b += 32;
+            if (a != b)
+                break;
+            k++;
+        }
+        if (!part[k])
+            return 1;
+    }
+    return 0;
+}
+
+static int find_results(void)
+{
+    int n = 0;
+
+    if (!find_field.text[0])
+        return 0;
+
+    for (int p = 0; p < PAGE_COUNT && n < MAX_FOUND; p++)
+        if (contains_nocase(pages[p].name, find_field.text))
+        {
+            found_page[n] = p; found_section[n] = SEC_NONE; found_name[n] = pages[p].name; n++;
+        }
+
+    for (int p = 0; p < PAGE_COUNT; p++)
+    {
+        int rows;
+        const struct row *r = page_rows(p, &rows);
+
+        for (int i = 0; i < rows && n < MAX_FOUND; i++)
+            if (contains_nocase(r[i].title, find_field.text))
+            {
+                found_page[n] = p; found_section[n] = r[i].section; found_name[n] = r[i].title; n++;
+            }
+    }
+
+    static const struct { const char *name; int page, section; } extra[] = {
+        { "Account", PAGE_SYSTEM, SEC_ACCOUNT }, { "Password", PAGE_PRIVACY, SEC_ACCOUNT },
+        { "Username", PAGE_SYSTEM, SEC_ACCOUNT }, { "Resolution", PAGE_SYSTEM, SEC_DISPLAY },
+        { "Volume", PAGE_SYSTEM, SEC_SOUND }, { "Dark mode", PAGE_PERSONAL, SEC_APPEARANCE },
+        { "Accent colour", PAGE_PERSONAL, SEC_APPEARANCE }, { "Clock", PAGE_PERSONAL, SEC_TIME },
+        { "Internet", PAGE_NETWORK, SEC_NONE }, { "IP address", PAGE_NETWORK, SEC_NONE },
+        { "Memory", PAGE_ABOUT, SEC_NONE }, { "Version", PAGE_ABOUT, SEC_NONE },
+    };
+    for (unsigned i = 0; i < sizeof(extra) / sizeof(extra[0]) && n < MAX_FOUND; i++)
+        if (contains_nocase(extra[i].name, find_field.text))
+        {
+            found_page[n] = extra[i].page; found_section[n] = extra[i].section; found_name[n] = extra[i].name; n++;
+        }
+    return n;
+}
+
+static void draw_find_results(void)
+{
+    int n = find_focused ? find_results() : 0;
+
+    if (!find_focused || !find_field.text[0])
+        return;
+
+    int x = find_field.x, y = find_field.y + find_field.h + 6, w = find_field.w;
+    int h = (n ? n * 34 : 34) + 12;
+
+    ui_glass_strong(x, y, w, h, 12);
+    if (!n)
+        gfx_text(&font_ui, x + 16, y + 6 + (34 - font_ui.height) / 2, "No results", TEXT_DIM);
+    for (int i = 0; i < n; i++)
+    {
+        int ry = y + 6 + i * 34;
+        if (mouse_in(x + 6, ry, w - 12, 34))
+            gfx_round_rect(x + 6, ry, w - 12, 34, 8, ACCENT, 255);
+        gfx_text(&font_ui, x + 18, ry + (34 - font_ui.height) / 2, found_name[i],
+                 mouse_in(x + 6, ry, w - 12, 34) ? WHITE : TEXT);
+    }
+}
+
+static void page_header(struct area *a, int glyph, const char *title, const char *subtitle)
+{
+    gfx_round_gradient(a->x, a->y, 54, 54, 15, gfx_mix(ACCENT, 0xFFFFFF, 40), gfx_mix(ACCENT, 0x000000, 90), 255);
+    ui_glow_outline(a->x, a->y, 54, 54, 15, ACCENT_GLOW);
+    draw_glyph(glyph, a->x + 13, a->y + 13, 28, WHITE, gfx_mix(ACCENT, 0x000000, 40));
+    gfx_text(&font_title, a->x + 72, a->y + 3, title, TEXT);
+    gfx_text(&font_ui, a->x + 72, a->y + 31, subtitle, TEXT_DIM);
+}
+
+static void draw_hero(struct area *a, const char *status, const char *button)
+{
+    int x = a->x, y = a->y + 72, w = a->w, h = hero_h();
+    struct image laptop;
+    char text[48];
+
+    gfx_round_gradient(x, y, w, h, 18, theme.light ? 0xDCE8FF : 0x123A8C, theme.light ? 0xF4F8FF : 0x081634, 255);
+    ui_glow_outline(x, y, w, h, 18, ACCENT_GLOW);
+
+    int tx = x + 30;
+    if (pack_picture("laptop", &laptop) && w > 560)
+    {
+        gfx_image(x + 24, y + (h - laptop.h) / 2, &laptop);
+        tx = x + 24 + laptop.w + 24;
+    }
+    else
+        gfx_image(x + 30, y + 30, &logo_medium);
+
+    gfx_text_spaced(&font_brand, tx, y + 26, "MATRIX OS", TEXT, 6);
+    int bw = button ? gfx_text_width(&font_ui_bold, button) + 40 : 0;
+    str_copy(text, "Version " MATRIX_VERSION " (Build " MATRIX_BUILD ")", sizeof(text));
+    if (button && tx + gfx_text_width(&font_ui, text) + 20 > x + w - bw - 28)
+        str_copy(text, "Version " MATRIX_VERSION, sizeof(text));
+    gfx_text(&font_ui, tx, y + 60, text, TEXT);
+
+    gfx_circle(tx + 10, y + 99, 10, SUCCESS, 255);
+    gfx_mask(tx + 10 - glyph_check.w / 2, y + 99 - glyph_check.h / 2, &glyph_check, WHITE, 255);
+    gfx_text(&font_ui, tx + 30, y + 99 - font_ui.height / 2, status, TEXT);
+
+    if (button && w > 600)
+    {
+        int bx = x + w - bw - 28, by = y + (h - 42) / 2;
+        int hover = mouse_in(bx, by, bw, 42);
+        gfx_round_rect(bx, by, bw, 42, 21, hover ? gfx_mix(ACCENT, 0xFFFFFF, 40) : ACCENT, 255);
+        ui_glow_outline(bx, by, bw, 42, 21, ACCENT_GLOW);
+        gfx_text_centered(&font_ui_bold, bx + bw / 2, by + (42 - font_ui_bold.height) / 2, button, WHITE, 0);
+    }
+}
+
+static int hero_button_hit(struct area *a, const char *button)
+{
+    int w = a->w, bw = gfx_text_width(&font_ui_bold, button) + 40;
+    return w > 600 && mouse_in(a->x + w - bw - 28, a->y + 72 + (hero_h() - 42) / 2, bw, 42);
+}
+
+static void draw_rows(struct area *a, const struct row *rows, int n)
+{
+    for (int i = 0; i < n; i++)
+    {
+        int y = row_y(a, i), hover = mouse_in(a->x, y, a->w, ROW_H);
+        color_t bg = theme.light ? 0xFFFFFF : 0x0E1A36;
+
+        card(a->x, y, a->w, ROW_H);
+        if (hover)
+            ui_hover(a->x, y, a->w, ROW_H, 14, 22);
+        draw_glyph(rows[i].glyph, a->x + 24, y + (ROW_H - 30) / 2, 30, TEXT, bg);
+        gfx_text(&font_ui_bold, a->x + 76, y + 12, rows[i].title, TEXT);
+        gfx_text(&font_small, a->x + 76, y + 34, rows[i].subtitle, TEXT_DIM);
+        chevron(a->x + a->w - 30, y + ROW_H / 2, hover ? TEXT : TEXT_DIM);
+    }
+}
+
+/* A card of "name   value" lines. */
+static void info_card(int x, int y, int w, const char *const *names, const char *const *values, int n)
+{
+    card(x, y, w, 20 + n * 40);
+    for (int i = 0; i < n; i++)
+    {
+        int ry = y + 10 + i * 40;
+        if (i)
+            gfx_fill(x + 18, ry, w - 36, 1, theme.divider);
+        gfx_text(&font_ui, x + 20, ry + (40 - font_ui.height) / 2, names[i], TEXT);
+        gfx_text(&font_ui, x + w - 20 - gfx_text_width(&font_ui, values[i]), ry + (40 - font_ui.height) / 2,
+                 values[i], TEXT_DIM);
+    }
+}
+
+static void ip_text(char *out, int max, unsigned int ip)
+{
+    char num[4];
+    out[0] = 0;
+    for (int i = 3; i >= 0; i--)
+    {
+        str_number(num, (ip >> (i * 8)) & 255);
+        str_append(out, num, max);
+        if (i)
+            str_append(out, ".", max);
+    }
+}
+
+/* A toggle line in a card. */
+static void toggle_card(int x, int y, int w, const char *title, const char *detail, int on)
+{
+    card(x, y, w, 66);
+    gfx_text(&font_ui_bold, x + 20, y + 14, title, TEXT);
+    gfx_text(&font_small, x + 20, y + 38, detail, TEXT_DIM);
+    ui_toggle(x + w - 74, y + 20, on);
+}
+
+static void draw_page(struct area *a)
+{
+    struct app_net_info net;
+    char v1[40], v2[40], v3[40], v4[40];
+
+    page_header(a, pages[page].glyph, pages[page].name, pages[page].subtitle);
+    net_info(&net);
+
+    int y = a->y + 72, n;
+    const struct row *rows = page_rows(page, &n);
+
+    switch (page)
+    {
+    case PAGE_SYSTEM:
+        draw_hero(a, "Your system is up to date.", "Check for Updates");
+        draw_rows(a, rows, n);
+        break;
+
+    case PAGE_PERSONAL:
+        draw_rows(a, rows, n);
+        break;
+
+    case PAGE_UPDATE:
+        draw_hero(a, page_message ? "Checked just now: no updates." : "Your system is up to date.", "Check Now");
+        y += hero_h() + 18;
+        gfx_text(&font_small, a->x + 4, y, "MATRIX OS updates are installed from a new disk image while MATRIX OS is closed.", TEXT_DIM);
+        gfx_text(&font_small, a->x + 4, y + 20, "Your files and your account are kept.", TEXT_DIM);
+        break;
+
+    case PAGE_WIFI:
+        toggle_card(a->x, y, a->w, "Wi-Fi", "This computer has no Wi-Fi card: it connects with a network cable.", 0);
+        y += 82;
+        {
+            const char *names[2] = { "Wired network (Ethernet)", "Network card" };
+            const char *values[2] = { net.connected ? "Connected" : net.card ? "Connecting..." : "Not connected",
+                                      net.card ? "Intel PRO/1000" : "None found" };
+            info_card(a->x, y, a->w, names, values, 2);
+        }
+        break;
+
+    case PAGE_BLUETOOTH:
+        toggle_card(a->x, y, a->w, "Bluetooth", "No Bluetooth adapter was found on this computer.", 0);
+        break;
+
+    case PAGE_NETWORK:
+    {
+        ip_text(v1, sizeof(v1), net.ip);
+        ip_text(v2, sizeof(v2), net.gateway);
+        ip_text(v3, sizeof(v3), net.dns);
+        str_copy(v4, net.connected ? "Connected" : net.card ? "Connecting..." : "No network card", sizeof(v4));
+        const char *names[4] = { "Status", "IP address", "Router", "DNS server" };
+        const char *values[4] = { v4, net.connected ? v1 : "-", net.connected ? v2 : "-", net.connected ? v3 : "-" };
+        info_card(a->x, y, a->w, names, values, 4);
+        break;
+    }
+
+    case PAGE_MCLOUD:
+        card(a->x, y, a->w, 110);
+        draw_glyph(G_CLOUD, a->x + 26, y + 26, 56, ACCENT_GLOW, theme.light ? 0xFFFFFF : 0x0E1A36);
+        gfx_text(&font_ui_bold, a->x + 104, y + 30, "Mcloud is coming soon", TEXT);
+        gfx_text(&font_small, a->x + 104, y + 56, "Keep your Documents, Pictures and Notes on every device.", TEXT_DIM);
+        break;
+
+    case PAGE_NOTIFY:
+        toggle_card(a->x, y, a->w, "Sounds", "Startup, login, screenshot and message sounds", settings_get(SET_SOUNDS));
+        y += 82;
+        toggle_card(a->x, y, a->w, "Show the date in the menu bar", "Next to the clock, top right", settings_get(SET_SHOW_DATE));
+        break;
+
+    case PAGE_FOCUS:
+        toggle_card(a->x, y, a->w, "Do Not Disturb", "Silences system sounds until you turn it off", !settings_get(SET_SOUNDS));
+        break;
+
+    case PAGE_SCREEN_TIME:
+    {
+        unsigned int minutes = timer_ticks() / TIMER_HZ / 60;
+        str_number(v1, minutes / 60);
+        str_append(v1, " h ", sizeof(v1));
+        str_number(v2, minutes % 60);
+        str_append(v1, v2, sizeof(v1));
+        str_append(v1, " min", sizeof(v1));
+        card(a->x, y, a->w, 110);
+        gfx_text(&font_small, a->x + 24, y + 20, "ON SINCE MATRIX OS STARTED", TEXT_DIM);
+        gfx_text(&font_display, a->x + 22, y + 40, v1, TEXT);
+        break;
+    }
+
+    case PAGE_PRIVACY:
+    {
+        card(a->x, y, a->w, ROW_H);
+        draw_glyph(G_LOCK, a->x + 24, y + (ROW_H - 30) / 2, 30, TEXT, theme.light ? 0xFFFFFF : 0x0E1A36);
+        gfx_text(&font_ui_bold, a->x + 76, y + 12, "Password", TEXT);
+        gfx_text(&font_small, a->x + 76, y + 34, "Change the password you log in with", TEXT_DIM);
+        chevron(a->x + a->w - 30, y + ROW_H / 2, TEXT_DIM);
+        y += ROW_H + 8;
+        card(a->x, y, a->w, ROW_H);
+        draw_glyph(G_PERSON, a->x + 24, y + (ROW_H - 30) / 2, 30, TEXT, 0);
+        gfx_text(&font_ui_bold, a->x + 76, y + 12, "Lock Screen", TEXT);
+        gfx_text(&font_small, a->x + 76, y + 34, "Ask for your password before anyone can use MATRIX OS", TEXT_DIM);
+        chevron(a->x + a->w - 30, y + ROW_H / 2, TEXT_DIM);
+        y += ROW_H + 20;
+        gfx_text(&font_small, a->x + 4, y, "Passwords are stored as a salted SHA-256 hash, never as text.", TEXT_DIM);
+        break;
+    }
+
+    case PAGE_ABOUT:
+    {
+        struct area b = { a->x, a->y + 72, a->w, a->h - 72 };
+        draw_about(&b);
+        break;
+    }
+    }
+}
+
+/* The section opened from a row: a back button, then the section itself. */
+static void draw_section(struct area *a)
+{
+    int hover = mouse_in(a->x - 4, a->y - 4, 160, 30);
+    gfx_line(a->x + 7, a->y + 4, a->x + 1, a->y + 10, 2, hover ? TEXT : TEXT_DIM, 255);
+    gfx_line(a->x + 1, a->y + 10, a->x + 7, a->y + 16, 2, hover ? TEXT : TEXT_DIM, 255);
+    gfx_text(&font_ui, a->x + 18, a->y + 10 - font_ui.height / 2,
+             section == SEC_ACCOUNT && page != PAGE_PRIVACY ? "Back" : pages[page].name,
+             hover ? TEXT : TEXT_DIM);
+
+    struct area b = { a->x, a->y + 40, a->w, a->h - 40 };
+
+    switch (section)
+    {
+    case SEC_WALLPAPER:  draw_wallpaper(&b); break;
+    case SEC_APPEARANCE: draw_appearance(&b); break;
+    case SEC_ACCOUNT:    draw_account(&b); break;
+    case SEC_TIME:       draw_time(&b); break;
+    case SEC_MOUSE:      draw_mouse(&b); break;
+    case SEC_DISPLAY:    draw_display(&b); break;
+    case SEC_SOUND:      draw_sound(&b); break;
+    case SEC_STORAGE:    draw_storage(&b); break;
+    case SEC_POWER:      draw_power(&b); break;
+    case SEC_MULTITASK:  draw_multitask(&b); break;
+    }
+}
 
 void settings_draw(struct window *w)
 {
     struct area a;
 
-    /* Section list. */
-    gfx_fill(w->x + NAV_W + 8, w->y + TITLE_BAR + 1, 1, w->h - TITLE_BAR - 2, theme.divider);
-
-    for (int i = 0; i < SEC_COUNT; i++)
-    {
-        int x, y;
-        nav_item(w, i, &x, &y);
-
-        if (i == section)
-            gfx_round_rect(x, y, NAV_W - 12, 36, 10, ACCENT, 255);
-        else if (mouse_in(x, y, NAV_W - 12, 36))
-            ui_hover(x, y, NAV_W - 12, 36, 10, 22);
-
-        gfx_text(i == section ? &font_ui_bold : &font_ui, x + 14, y + (36 - font_ui.height) / 2,
-                 section_names[i], i == section ? WHITE : TEXT);
-    }
+    draw_nav(w);
 
     content_area(w, &a);
-    gfx_set_clip(a.x - 6, a.y - 6, a.w + 12, a.h + 12);
-
-    switch (section)
-    {
-    case SEC_WALLPAPER:  draw_wallpaper(&a); break;
-    case SEC_APPEARANCE: draw_appearance(&a); break;
-    case SEC_ACCOUNT:    draw_account(&a); break;
-    case SEC_TIME:       draw_time(&a); break;
-    case SEC_MOUSE:      draw_mouse(&a); break;
-    case SEC_ABOUT:      draw_about(&a); break;
-    case SEC_DISPLAY:    draw_display(&a); break;
-    case SEC_SOUND:      draw_sound(&a); break;
-    }
-
+    gfx_set_clip(a.x - 8, a.y - 8, a.w + 16, a.h + 16);
+    if (section != SEC_NONE)
+        draw_section(&a);
+    else
+        draw_page(&a);
     gfx_reset_clip();
+
+    /* The search box sits in the title bar. */
+    gfx_set_clip(w->x + 1, w->y + 1, w->w - 2, w->h - 2);
+    draw_find(w);
+    draw_find_results();
+    gfx_reset_clip();
+}
+
+/* The area that holds a section's own controls (below the back button). */
+static void section_area(struct window *w, struct area *b)
+{
+    content_area(w, b);
+    b->y += 40;
+    b->h -= 40;
 }
 
 static void open_section(int s)
@@ -750,11 +1449,190 @@ static void open_section(int s)
     }
 }
 
+/* The search box in the title bar takes clicks there. */
+int settings_title_hit(struct window *w)
+{
+    find_layout(w);
+    return mouse_in(find_field.x, find_field.y, find_field.w, find_field.h);
+}
+
+/* A click outside the sections' own controls: the sidebar, search, rows... -> 1 */
+static int nav_press(struct window *w, struct area *a)
+{
+    /* Search results. */
+    if (find_focused && find_field.text[0])
+    {
+        int n = find_results(), x = find_field.x, y = find_field.y + find_field.h + 6;
+
+        for (int i = 0; i < n; i++)
+            if (mouse_in(x + 6, y + 6 + i * 34, find_field.w - 12, 34))
+            {
+                open_page(found_page[i]);
+                if (found_section[i] != SEC_NONE)
+                    open_section(found_section[i]);
+                find_focused = 0;
+                field_clear(&find_field);
+                return 1;
+            }
+    }
+
+    find_layout(w);
+    if (mouse_in(find_field.x, find_field.y, find_field.w, find_field.h))
+    {
+        find_focused = 1;
+        focus = -1;
+        field_click(&find_field, mouse_x);
+        return 1;
+    }
+    find_focused = 0;
+
+    if (mouse_in(w->x + 16, w->y + TITLE_BAR + 14, NAV_W - 32, PROFILE_H))
+    {
+        open_page(PAGE_SYSTEM);
+        open_section(SEC_ACCOUNT);
+        return 1;
+    }
+
+    for (int i = 0; i < PAGE_COUNT; i++)
+        if (mouse_in(w->x + 14, nav_row_y(w, i), NAV_W - 28, NAV_ROW - 4))
+        {
+            open_page(i);
+            return 1;
+        }
+
+    if (section != SEC_NONE)
+    {
+        if (mouse_in(a->x - 4, a->y - 4, 160, 30))
+        {
+            section = SEC_NONE;
+            focus = -1;
+            return 1;
+        }
+        return 0;
+    }
+
+    int n;
+    const struct row *rows = page_rows(page, &n);
+
+    for (int i = 0; i < n; i++)
+        if (mouse_in(a->x, row_y(a, i), a->w, ROW_H))
+        {
+            open_section(rows[i].section);
+            return 1;
+        }
+
+    int y = a->y + 72;
+
+    switch (page)
+    {
+    case PAGE_SYSTEM:
+        if (hero_button_hit(a, "Check for Updates"))
+            open_page(PAGE_UPDATE), page_message = 1;
+        break;
+    case PAGE_UPDATE:
+        if (hero_button_hit(a, "Check Now"))
+            page_message = 1;
+        break;
+    case PAGE_NOTIFY:
+        if (mouse_in(a->x, y, a->w, 66))
+            settings_set(SET_SOUNDS, !settings_get(SET_SOUNDS));
+        else if (mouse_in(a->x, y + 82, a->w, 66))
+            settings_set(SET_SHOW_DATE, !settings_get(SET_SHOW_DATE));
+        break;
+    case PAGE_FOCUS:
+        if (mouse_in(a->x, y, a->w, 66))
+            settings_set(SET_SOUNDS, !settings_get(SET_SOUNDS));
+        break;
+    case PAGE_PRIVACY:
+        if (mouse_in(a->x, y, a->w, ROW_H))
+            open_section(SEC_ACCOUNT);
+        else if (mouse_in(a->x, y + ROW_H + 8, a->w, ROW_H))
+            desktop_lock_screen();
+        break;
+    }
+    return 1;
+}
+
+/* ---------- Storage, Power, Multitasking ---------- */
+
+static void draw_storage(struct area *a)
+{
+    char value[64], num[12];
+    int files, max_files;
+    unsigned int bytes, total;
+
+    section_title(a, "Storage");
+    matrixfs_stats(&files, &max_files, &bytes, &total);
+
+    str_number(value, bytes / (1024 * 1024));
+    str_append(value, ".", sizeof(value));
+    str_number(num, bytes % (1024 * 1024) * 10 / (1024 * 1024));
+    str_append(value, num, sizeof(value));
+    str_append(value, " MB of ", sizeof(value));
+    str_number(num, total / (1024 * 1024));
+    str_append(value, num, sizeof(value));
+    str_append(value, " MB used", sizeof(value));
+
+    card(a->x, a->y + 48, a->w, 110);
+    gfx_text(&font_ui_bold, a->x + 20, a->y + 66, "This PC", TEXT);
+    gfx_text(&font_ui, a->x + a->w - 20 - gfx_text_width(&font_ui, value), a->y + 66, value, TEXT_DIM);
+    usage_bar(a->x + 20, a->y + 100, a->w - 40, bytes / 1024, total / 1024);
+    str_number(value, (unsigned int)files);
+    str_append(value, files == 1 ? " item saved" : " items saved", sizeof(value));
+    gfx_text(&font_small, a->x + 20, a->y + 124, value, TEXT_DIM);
+
+    gfx_text(&font_small, a->x + 4, a->y + 180, "System files (apps, wallpapers and icons) are kept in the System folder.", TEXT_DIM);
+    gfx_text(&font_small, a->x + 4, a->y + 200, "Files you delete go to the Trash first.", TEXT_DIM);
+
+    int bx = a->x, by = a->y + 232;
+    ui_button(bx, by, 150, 38, "Open Files", 1);
+    ui_button(bx + 162, by, 150, 38, "Open Trash", 0);
+}
+
+static void draw_power(struct area *a)
+{
+    section_title(a, "Power");
+
+    card(a->x, a->y + 48, a->w, 80);
+    draw_glyph(G_BATTERY, a->x + 22, a->y + 73, 32, SUCCESS, 0);
+    gfx_text(&font_ui_bold, a->x + 72, a->y + 62, "Plugged in", TEXT);
+    gfx_text(&font_small, a->x + 72, a->y + 86, "This computer runs from the mains: the battery shows 100%.", TEXT_DIM);
+
+    ui_button(a->x, a->y + 150, 150, 38, "Lock Screen", 0);
+    ui_button(a->x + 162, a->y + 150, 150, 38, "Log Out", 0);
+    gfx_text(&font_small, a->x + 4, a->y + 206,
+             "To turn the computer off, log out and close the window (or press the power button).", TEXT_DIM);
+}
+
+static void draw_multitask(struct area *a)
+{
+    static const char *const tips[][2] = {
+        { "Snap windows", "Drag a window to the left or right edge to fill half the screen, or to the top to fill it." },
+        { "Switch windows", "Hold Alt and press Tab to pick another window." },
+        { "Minimize", "The yellow button tucks a window into the dock; click its icon to bring it back." },
+        { "Show Desktop", "Window > Show Desktop in the menu bar tucks every window away." },
+    };
+
+    section_title(a, "Multitasking");
+    for (int i = 0; i < 4; i++)
+    {
+        int y = a->y + 48 + i * 74;
+        card(a->x, y, a->w, 64);
+        gfx_text(&font_ui_bold, a->x + 20, y + 12, tips[i][0], TEXT);
+        gfx_text(&font_small, a->x + 20, y + 36, tips[i][1], TEXT_DIM);
+    }
+}
+
+/* ---------- window ---------- */
+
+
+
 void settings_event(struct window *w, struct event *e)
 {
-    struct area a;
+    struct area a, page_area;
 
-    content_area(w, &a);
+    content_area(w, &page_area);
+    section_area(w, &a);
 
     if (e->type == EVENT_MOVE || e->type == EVENT_RELEASE)
         return;
@@ -763,6 +1641,24 @@ void settings_event(struct window *w, struct event *e)
 
     if (e->type == EVENT_KEY)
     {
+        if (find_focused)
+        {
+            if (e->key == 27)
+            {
+                find_focused = 0;
+                field_clear(&find_field);
+            }
+            else if (field_key(&find_field, e->key) && find_results() > 0)
+            {
+                open_page(found_page[0]);
+                if (found_section[0] != SEC_NONE)
+                    open_section(found_section[0]);
+                find_focused = 0;
+                field_clear(&find_field);
+            }
+            return;
+        }
+
         if (section != SEC_ACCOUNT || focus < 0 || !account_exists())
             return;
 
@@ -793,16 +1689,12 @@ void settings_event(struct window *w, struct event *e)
     if (e->type != EVENT_PRESS)
         return;
 
-    for (int i = 0; i < SEC_COUNT; i++)
+    /* Sidebar, search, back, a page's rows and buttons. */
+    if (section == SEC_NONE || mouse_x < page_area.x - 10 || mouse_y < page_area.y + 36 ||
+        (find_focused && find_field.text[0]))
     {
-        int x, y;
-        nav_item(w, i, &x, &y);
-
-        if (mouse_in(x, y, NAV_W - 12, 36))
-        {
-            open_section(i);
-            return;
-        }
+        nav_press(w, &page_area);
+        return;
     }
 
     switch (section)
@@ -913,6 +1805,27 @@ void settings_event(struct window *w, struct event *e)
 
     case SEC_SOUND:
         sound_event(&a);
+        break;
+
+    case SEC_STORAGE:
+        if (mouse_in(a.x, a.y + 232, 150, 38))
+        {
+            files_open_folder(FS_ROOT);
+            window_open(APP_FILES);
+        }
+        else if (mouse_in(a.x + 162, a.y + 232, 150, 38))
+        {
+            int t = matrixfs_resolve(FS_ROOT, "/Trash");
+            files_open_folder(t >= 0 ? t : FS_ROOT);
+            window_open(APP_FILES);
+        }
+        break;
+
+    case SEC_POWER:
+        if (mouse_in(a.x, a.y + 150, 150, 38))
+            desktop_lock_screen();
+        else if (mouse_in(a.x + 162, a.y + 150, 150, 38))
+            desktop_logout();
         break;
 
     case SEC_MOUSE:
