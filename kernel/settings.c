@@ -36,7 +36,7 @@ static const int maximum[SET_COUNT] = {
     [SET_RESOLUTION] = 6,
     [SET_VOLUME] = 10,
     [SET_SOUNDS] = 1,
-    [SET_WIDGETS] = 31,
+    [SET_WIDGETS] = 63,
 };
 
 static void set_defaults(void)
@@ -57,7 +57,7 @@ static void set_defaults(void)
     record.values[SET_RESOLUTION] = 1;      /* 1280 x 720 */
     record.values[SET_VOLUME] = 7;
     record.values[SET_SOUNDS] = 1;
-    record.values[SET_WIDGETS] = 7;         /* welcome, calendar, wallpaper */
+    record.values[SET_WIDGETS] = 7;         /* date, weather, tasks */
 }
 
 static void save(void)

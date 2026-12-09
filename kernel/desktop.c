@@ -17,7 +17,7 @@
 struct window windows[WIN_COUNT] = {
     [APP_FILES]    = { 0, 0, 0, 1010, 600, "Files", 0, 0, 0, 0, 0, 0 },
     [APP_TERMINAL] = { 0, 0, 0, 680, 420, "Terminal", 0, 0, 0, 0, 0, 0 },
-    [APP_SETTINGS] = { 0, 0, 0, 780, 520, "Settings", 0, 0, 0, 0, 0, 0 },
+    [APP_SETTINGS] = { 0, 0, 0, 1000, 600, "Settings", 0, 0, 0, 0, 0, 0 },
     [APP_HUB]      = { 0, 0, 0, 440, 360, "Matrix Hub", 0, 0, 0, 0, 0, 0 },
 };
 
@@ -164,13 +164,14 @@ static int today_year, today_month, today_day;
 static int clock_minute_shown = -1;
 
 /* Layout, worked out from the screen size in layout(). */
-static int sidebar_x, sidebar_y, sidebar_w, sidebar_h;
 static int widgets_x, widgets_w;
 
 /* Home-screen widgets: each can be removed, and added back with "Edit widgets". */
-enum { WIDGET_WELCOME, WIDGET_CALENDAR, WIDGET_WALLPAPER, WIDGET_CLOCK, WIDGET_SYSTEM, WIDGET_COUNT };
-static const char *const widget_names[WIDGET_COUNT] = { "Welcome", "Calendar", "Wallpaper", "Clock", "System" };
-static const int widget_heights[WIDGET_COUNT] = { 118, 214, 74, 176, 150 };
+enum { WIDGET_DATE, WIDGET_WEATHER, WIDGET_TASKS, WIDGET_CALENDAR, WIDGET_CLOCK, WIDGET_SYSTEM, WIDGET_COUNT };
+static const char *const widget_names[WIDGET_COUNT] = { "Date", "Weather", "Tasks", "Calendar", "Clock", "System" };
+static int widget_heights[WIDGET_COUNT] = { 88, 146, 0, 214, 176, 150 };
+static int widgets_left;                    /* left edge of the leftmost widget column */
+#define WIDGETS_TOP (MENU_H + 22)
 static int widget_x[WIDGET_COUNT], widget_y[WIDGET_COUNT];      /* -1 = not shown */
 static int edit_x, edit_y;                  /* the "Edit widgets" button */
 static int picker_open = 0;                 /* the list of widgets to show */
@@ -180,36 +181,31 @@ static int picker_x, picker_y;              /* where it opened (it stays put) */
 #define PICKER_W   240
 #define PICKER_ROW 40
 static int dock_x, dock_y, dock_w, dock_h;
-static int hub_btn_x, search_x, search_w, apps_x;
-static int lock_x = -1000, lock_w = 0;      /* your name in the top bar: click to lock */
+static int apps_x;
+static int lock_x = -1000, lock_w = 0;      /* the clock in the menu bar */
 
 static void layout(void);
 static void render(void);
 static void snap_rect(int kind, int *x, int *y, int *w, int *h);
 static void window_place(int app, int x, int y, int w, int h);
 static void lock_screen(void);
+static void take_screenshot(void);
+static void draw_search_box(void);
+static int sin1000(int step);
+static int cos1000(int step);
+static void dock_build(void);
+static int tasks_height(void);
 
-#define SIDEBAR_ITEMS 5
-#define SIDEBAR_STEP  58
-#define DOCK_ICON     52
-#define DOCK_GAP      12
-#define DOCK_BUILTIN  3
-#define DOCK_MAX      (DOCK_BUILTIN + MAX_APPS)
+#define MENU_H        32
+#define DOCK_ICON     54
+#define DOCK_SLOT     70
+#define DOCK_MAX      20
 #define INSTALLED(i)  (100 + (i))        /* dock id for installed app i */
 
-static const int dock_builtin[DOCK_BUILTIN] = { APP_FILES, APP_TERMINAL, APP_SETTINGS };
-
-/* What's in the dock: built-in apps, then the apps installed on disk. */
-static int dock_count(void)
-{
-    int n = DOCK_BUILTIN + app_count();
-    return n > DOCK_MAX ? DOCK_MAX : n;
-}
-
-static int dock_item(int i)
-{
-    return i < DOCK_BUILTIN ? dock_builtin[i] : INSTALLED(i - DOCK_BUILTIN);
-}
+static int dock_items[DOCK_MAX], dock_n;  /* what's in the dock (worked out in dock_build) */
+static int dock_slot_x(int i);
+static int item_open(int item);
+static int item_minimized(int item);
 
 static int icon_kind(int item)
 {
@@ -256,7 +252,7 @@ static void show_banner(const char *text, const char *sound)
     str_copy(banner, text, sizeof(banner));
     banner_until = timer_ticks() + TIMER_HZ * 4;
     banner_error = sound && sound[0] == 'e';
-    damage(0, 0, screen_width, 80);
+    damage(0, MENU_H, screen_width, 70);
     if (sound)
         sound_effect(sound);
 }
@@ -365,7 +361,7 @@ void desktop_logout(void)
 
 /* The part of the screen windows can fill: under the top bar. */
 #define WORK_X 8
-#define WORK_Y 66
+#define WORK_Y (MENU_H + 8)
 static int work_w(void) { return screen_width - 2 * WORK_X; }
 static int work_h(void) { return screen_height - WORK_Y - 8; }
 
@@ -376,7 +372,7 @@ static int window_resizable(int app, int *min_w, int *min_h)
     {
     case APP_FILES:    *min_w = 560; *min_h = 380; return 1;
     case APP_TERMINAL: *min_w = 420; *min_h = 240; return 1;
-    case APP_SETTINGS: *min_w = 780; *min_h = 520; return 1;
+    case APP_SETTINGS: *min_w = 860; *min_h = 580; return 1;
     }
 
     if (app >= APP_COUNT)
@@ -490,16 +486,16 @@ static void dock_icon_spot(int app, int *x, int *y)
 {
     int item = app >= APP_COUNT ? INSTALLED(proc_app(app - APP_COUNT)) : app;
 
-    for (int i = 0; i < dock_count(); i++)
-        if (dock_item(i) == item)
+    for (int i = 0; i < dock_n; i++)
+        if (dock_items[i] == item)
         {
-            *x = apps_x + i * (DOCK_ICON + DOCK_GAP);
-            *y = dock_y + (dock_h - DOCK_ICON) / 2;
+            *x = dock_slot_x(i) + (DOCK_SLOT - DOCK_ICON) / 2;
+            *y = dock_y + 10;
             return;
         }
 
-    *x = hub_btn_x;
-    *y = dock_y + (dock_h - 56) / 2;
+    *x = screen_width / 2 - DOCK_ICON / 2;
+    *y = dock_y + 10;
 }
 
 static void draw_window(int app);
@@ -638,8 +634,8 @@ void window_open(int app)
         if (w->y < 10) w->y = 10;
 
         /* Below the top bar, if it fits there. */
-        if (w->y < 66 && w->h <= screen_height - 66 - 8)
-            w->y = 66;
+        if (w->y < WORK_Y + 6 && w->h <= screen_height - WORK_Y - 14)
+            w->y = WORK_Y + 6;
         if (w->x < 8) w->x = 8;
 
         w->open = 1;
@@ -878,41 +874,37 @@ static void app_event(int app, struct event *e)
 
 static void layout(void)
 {
-    sidebar_x = 22;
-    sidebar_y = 96;
-    sidebar_w = 58;
-    sidebar_h = 24 + SIDEBAR_ITEMS * SIDEBAR_STEP + 10;
+    widgets_w = 300;
+    widgets_x = screen_width - 24 - widgets_w;
 
-    widgets_x = sidebar_x + sidebar_w + 18;
-    widgets_w = 240;
-
-    dock_h = 76;
-    search_w = 250;
-    dock_w = 20 + 56 + 16 + search_w + 16 + 1 + 16
-           + dock_count() * DOCK_ICON + (dock_count() - 1) * DOCK_GAP + 22;
+    /* The dock: pinned apps with their names under them, then Trash. */
+    dock_build();
+    dock_h = DOCK_ICON + 44;
+    dock_w = 14 + dock_n * DOCK_SLOT + 17 + DOCK_SLOT + 14;
     dock_x = (screen_width - dock_w) / 2;
-    dock_y = screen_height - dock_h - 26;
-    hub_btn_x = dock_x + 20;
-    search_x = hub_btn_x + 56 + 16;
-    apps_x = search_x + search_w + 16 + 1 + 16;
+    dock_y = screen_height - dock_h - 10;
+    apps_x = dock_x + 14;
 
-    search.x = search_x;
-    search.y = dock_y + (dock_h - 44) / 2;
-    search.w = search_w;
-    search.h = 44;
+    /* The search box (opened from the magnifier in the menu bar). */
+    search.w = screen_width < 700 ? screen_width - 40 : 560;
+    search.h = 46;
+    search.x = (screen_width - search.w) / 2;
+    search.y = MENU_H + 18;
 
-    /* Widgets: down a column, then another column when there's no room. */
-    int shown = settings_get(SET_WIDGETS), x = widgets_x, y = 96, bottom = dock_y - 24;
+    /* Widgets: down the right side, then another column to the left of it. */
+    int shown = settings_get(SET_WIDGETS), x = widgets_x, y = WIDGETS_TOP, bottom = dock_y - 18;
+
+    widget_heights[WIDGET_TASKS] = tasks_height();
 
     for (int i = 0; i < WIDGET_COUNT; i++)
     {
         widget_x[i] = widget_y[i] = -1;
         if (!(shown >> i & 1))
             continue;
-        if (y + widget_heights[i] > bottom && y > 96)
+        if (y + widget_heights[i] > bottom && y > WIDGETS_TOP)
         {
-            x += widgets_w + 16;
-            y = 96;
+            x -= widgets_w + 16;
+            y = WIDGETS_TOP;
         }
         widget_x[i] = x;
         widget_y[i] = y;
@@ -921,11 +913,12 @@ static void layout(void)
 
     if (y + EDIT_H > bottom)
     {
-        x += widgets_w + 16;
-        y = 96;
+        x -= widgets_w + 16;
+        y = WIDGETS_TOP;
     }
-    edit_x = x;
+    edit_x = x + widgets_w - EDIT_W;
     edit_y = y;
+    widgets_left = x;
 }
 
 
@@ -933,143 +926,10 @@ static void layout(void)
    Desktop pieces
    ======================================== */
 
-static void draw_top_bar(void)
-{
-    int hour, minute, second;
-    char time_text[16], date_text[40], num[8];
 
-    gfx_image(30, 28, &logo_small);
-    gfx_text_spaced(&font_brand, 30 + logo_small.w + 14, 26, "MATRIX OS", WHITE, 5);
 
-    rtc_read(&hour, &minute, &second);
-    format_clock(time_text, hour, minute, second);
 
-    date_text[0] = 0;
 
-    if (settings_get(SET_SHOW_DATE))
-    {
-        str_copy(date_text, weekday_short[day_of_week(today_year, today_month, today_day)], 40);
-        str_append(date_text, ", ", 40);
-        str_append(date_text, month_short[today_month - 1], 40);
-        str_append(date_text, " ", 40);
-        str_number(num, (unsigned int)today_day);
-        str_append(date_text, num, 40);
-    }
-
-    const char *name = account_username();
-    int name_w = gfx_text_width(&font_ui, name);
-    int date_w = date_text[0] ? gfx_text_width(&font_ui, date_text) + 12 : 0;
-    int time_w = gfx_text_width(&font_ui, time_text);
-    int w = 16 + 22 + 8 + name_w + 18 + 1 + 18 + date_w + time_w + 18;
-    int x = screen_width - 24 - w;
-    int y = 20;
-    int ty = y + (36 - font_ui.height) / 2;
-
-    /* The name part of the pill locks the screen. */
-    lock_x = x;
-    lock_w = 16 + 22 + 8 + name_w + 14;
-
-    ui_glass(x, y, w, 36, 18);
-    if (mouse_in(lock_x, y, lock_w, 36))
-        ui_hover(x, y, lock_w, 36, 18, 30);
-
-    char initial[2];
-    str_initial(initial, name);
-    gfx_circle(x + 16 + 11, y + 18, 11, avatar_color(), 255);
-    gfx_text_centered(&font_small, x + 27, y + 18 - font_small.height / 2, initial, WHITE, 0);
-
-    int cx = gfx_text(&font_ui, x + 16 + 22 + 8, ty, name, TEXT) + 18;
-    gfx_fill(cx, y + 9, 1, 18, theme.divider);
-    cx += 18;
-
-    if (date_text[0])
-        cx = gfx_text(&font_ui, cx, ty, date_text, TEXT) + 12;
-
-    gfx_text(&font_ui, cx, ty, time_text, TEXT);
-}
-
-static int sidebar_selected(void)
-{
-    int top = top_window();
-
-    if (top == APP_FILES) return 1;
-    if (top == APP_TERMINAL) return 2;
-    if (top == APP_SETTINGS) return 3;
-    return 0;
-}
-
-static void draw_sidebar(void)
-{
-    static const struct mask *const glyphs[SIDEBAR_ITEMS] = {
-        &glyph_home, &glyph_folder, &glyph_terminal, &glyph_gear, &glyph_power,
-    };
-    int selected = sidebar_selected();
-
-    ui_glass(sidebar_x, sidebar_y, sidebar_w, sidebar_h, 28);
-
-    for (int i = 0; i < SIDEBAR_ITEMS; i++)
-    {
-        int bx = sidebar_x + 8;
-        int by = sidebar_y + 20 + i * SIDEBAR_STEP;
-        int size = 42;
-
-        if (i == SIDEBAR_ITEMS - 1)
-            by += 10;        /* log out sits a little apart */
-
-        if (i == selected)
-        {
-            gfx_round_rect(bx, by, size, size, 12, ACCENT, 255);
-            gfx_gradient_v(bx + 12, by + 1, size - 24, size / 2, 0xFFFFFF, ACCENT, 50);
-            ui_glow_outline(bx, by, size, size, 12, ACCENT_GLOW);
-        }
-        else if (mouse_in(bx, by, size, size))
-        {
-            ui_hover(bx, by, size, size, 12, 26);
-        }
-
-        const struct mask *g = glyphs[i];
-        gfx_mask(bx + (size - g->w) / 2, by + (size - g->h) / 2, g,
-                 i == selected ? WHITE : (i == SIDEBAR_ITEMS - 1 ? DANGER : TEXT), 235);
-    }
-}
-
-static int sidebar_hit(void)
-{
-    for (int i = 0; i < SIDEBAR_ITEMS; i++)
-    {
-        int by = sidebar_y + 20 + i * SIDEBAR_STEP + (i == SIDEBAR_ITEMS - 1 ? 10 : 0);
-
-        if (mouse_in(sidebar_x + 8, by, 42, 42))
-            return i;
-    }
-
-    return -1;
-}
-
-static void draw_welcome_card(void)
-{
-    int x = widget_x[WIDGET_WELCOME], y = widget_y[WIDGET_WELCOME], w = widgets_w, h = 118;
-    char line[48], num[12];
-
-    ui_glass(x, y, w, h, 20);
-
-    gfx_text(&font_small, x + 20, y + 18, "Welcome back", TEXT_DIM);
-    gfx_text(&font_title, x + 20, y + 36, account_username(), TEXT);
-
-    unsigned int minutes = timer_ticks() / TIMER_HZ / 60;
-    str_copy(line, "Up for ", sizeof(line));
-    str_number(num, minutes);
-    str_append(line, num, sizeof(line));
-    str_append(line, minutes == 1 ? " minute" : " minutes", sizeof(line));
-    gfx_text(&font_small, x + 20, y + 70, line, TEXT_DIM);
-
-    int saved = matrixfs_disk_status() == 1;
-    gfx_circle(x + 24, y + 96, 4, saved ? SUCCESS : WARNING, 255);
-    gfx_text(&font_small, x + 34, y + 89,
-             saved ? "Files are saved to disk" : "Files are in memory only", TEXT_DIM);
-
-    draw_app_icon(ICON_HUB, x + w - 52 - 16, y + 16, 52);
-}
 
 static void draw_calendar_card(void)
 {
@@ -1117,36 +977,6 @@ static void draw_calendar_card(void)
     }
 }
 
-static void draw_wallpaper_card(void)
-{
-    int x = widget_x[WIDGET_WALLPAPER], y = widget_y[WIDGET_WALLPAPER], w = widgets_w, h = 74;
-    int hover = mouse_in(x, y, w, h);
-
-    ui_glass(x, y, w, h, 20);
-    if (hover)
-        ui_hover(x, y, w, h, 20, 14);
-
-    const unsigned int *thumb = wallpaper_thumbnail(wallpaper_current());
-
-    if (thumb)
-    {
-        /* Show the 160x90 thumbnail at half size. */
-        for (int row = 0; row < 45; row++)
-            for (int col = 0; col < 80; col++)
-                gfx_fill(x + 14 + col, y + 14 + row, 1, 1,
-                         thumb[(row * 2) * WALLPAPER_THUMB_W + col * 2]);
-        gfx_round_outline(x + 14, y + 14, 80, 46, 6, 0xFFFFFF, 60);
-    }
-    else
-    {
-        gfx_round_rect(x + 14, y + 14, 80, 46, 6, theme.divider, 255);
-    }
-
-    gfx_text(&font_ui_bold, x + 108, y + 18, "Wallpaper", TEXT);
-    gfx_text(&font_small, x + 108, y + 40,
-             wallpaper_count() ? wallpaper_name(wallpaper_current()) : "Default", TEXT_DIM);
-    gfx_mask(x + w - 28, y + (h - glyph_right.h) / 2, &glyph_right, TEXT, hover ? 255 : 130);
-}
 
 /* sin(step * 6 degrees) * 1000, for clock hands (60 steps around). */
 static int sin1000(int step)
@@ -1269,6 +1099,1008 @@ static void draw_system_card(void)
              net.connected ? "Connected to the internet" : net.card ? "Connecting..." : "No network card", TEXT_DIM);
 }
 
+/* ========================================
+   The dock
+   ======================================== */
+
+/* Dock items: a built-in window (< 100), an installed app (100 + index),
+   or one of these. */
+#define ITEM_MAIL      200
+#define ITEM_CALENDAR  201
+#define ITEM_MCLOUD    202
+#define ITEM_TRASH     203
+
+static const struct { const char *label; int kind; int app_icon; int item; } pinned[] = {
+    { "Matrix Hub", ICON_HUB,      0,                 APP_HUB },
+    { "Files",      ICON_FILES,    0,                 APP_FILES },
+    { "Web",        ICON_WEB,      APP_ICON_WEB,      -1 },
+    { "Mail",       ICON_MAIL,     0,                 ITEM_MAIL },
+    { "Calendar",   ICON_CALENDAR, 0,                 ITEM_CALENDAR },
+    { "Notes",      ICON_NOTES,    APP_ICON_NOTES,    -1 },
+    { "Photos",     ICON_PHOTOS,   APP_ICON_PHOTOS,   -1 },
+    { "Media",      ICON_VIDEOS,   APP_ICON_VIDEOS,   -1 },
+    { "Music",      ICON_MUSIC,    APP_ICON_MUSIC,    -1 },
+    { "Settings",   ICON_SETTINGS, 0,                 APP_SETTINGS },
+    { "Mcloud",     ICON_MCLOUD,   0,                 ITEM_MCLOUD },
+};
+#define PINNED (int)(sizeof(pinned) / sizeof(pinned[0]))
+
+static int dock_kinds[DOCK_MAX];
+static const char *dock_labels[DOCK_MAX];
+
+static int installed_with_icon(int icon)
+{
+    for (int i = 0; i < app_count(); i++)
+        if ((int)app_icon(i) == icon)
+            return i;
+    return -1;
+}
+
+/* Pinned apps, then anything else that's open (Terminal, Calculator...). */
+static void dock_build(void)
+{
+    dock_n = 0;
+
+    for (int i = 0; i < PINNED && dock_n < DOCK_MAX; i++)
+    {
+        int item = pinned[i].item;
+
+        if (item < 0)
+        {
+            int k = installed_with_icon(pinned[i].app_icon);
+            if (k < 0)
+                continue;
+            item = INSTALLED(k);
+        }
+
+        dock_items[dock_n] = item;
+        dock_kinds[dock_n] = pinned[i].kind;
+        dock_labels[dock_n] = pinned[i].label;
+        dock_n++;
+    }
+
+    for (int item = 0; item < APP_COUNT + MAX_APPS && dock_n < DOCK_MAX; item++)
+    {
+        int id = item < APP_COUNT ? item : INSTALLED(item - APP_COUNT);
+        int in_dock = 0;
+
+        if (item >= APP_COUNT && item - APP_COUNT >= app_count())
+            break;
+
+        for (int i = 0; i < dock_n; i++)
+            if (dock_items[i] == id)
+                in_dock = 1;
+
+        if (in_dock || !item_open(id))
+            continue;
+
+        dock_items[dock_n] = id;
+        dock_kinds[dock_n] = id >= 100 ? icon_for_app(id - 100) : id == APP_TERMINAL ? ICON_TERMINAL : ICON_GENERIC;
+        dock_labels[dock_n] = id >= 100 ? app_name(id - 100) : id == APP_TERMINAL ? "Terminal" : "";
+        dock_n++;
+    }
+}
+
+/* Left edge of dock slot i (i == dock_n is Trash, after a divider). */
+static int dock_slot_x(int i)
+{
+    return apps_x + i * DOCK_SLOT + (i >= dock_n ? 17 : 0);
+}
+
+static void draw_dock(void)
+{
+    gfx_round_rect(dock_x, dock_y, dock_w, dock_h, 26, theme.dock, theme.dock_alpha);
+    gfx_gradient_v(dock_x + 30, dock_y + 1, dock_w - 60, dock_h / 2, ACCENT_GLOW, theme.dock, 22);
+    ui_glow_outline(dock_x, dock_y, dock_w, dock_h, 26, ACCENT_GLOW);
+
+    for (int i = 0; i <= dock_n; i++)
+    {
+        int trash = i == dock_n;
+        int sx = dock_slot_x(i);
+        int ix = sx + (DOCK_SLOT - DOCK_ICON) / 2;
+        int iy = dock_y + 10;
+        const char *label = trash ? "Trash" : dock_labels[i];
+
+        if (mouse_in(sx, dock_y + 4, DOCK_SLOT, dock_h - 8))
+            iy -= 3;
+
+        draw_app_icon(trash ? ICON_TRASH : dock_kinds[i], ix, iy, DOCK_ICON);
+
+        char text[16];
+        str_copy(text, label, sizeof(text));
+        while (text[0] && gfx_text_width(&font_small, text) > DOCK_SLOT - 4)
+            text[str_len(text) - 1] = 0;
+        gfx_text_centered(&font_small, sx + DOCK_SLOT / 2, dock_y + 10 + DOCK_ICON + 5, text, TEXT, 0);
+
+        if (!trash && item_open(dock_items[i]))
+            gfx_circle(sx + DOCK_SLOT / 2, dock_y + dock_h - 6, 2, ACCENT_GLOW,
+                       item_minimized(dock_items[i]) ? 110 : 255);
+    }
+
+    int div_x = dock_slot_x(dock_n) - 9;
+    gfx_fill(div_x, dock_y + 16, 1, dock_h - 32, theme.divider);
+}
+
+/* Dock slot under the mouse: 0..dock_n-1, dock_n = Trash, -1 = none. */
+static int dock_slot_hit(void)
+{
+    if (!mouse_in(dock_x, dock_y, dock_w, dock_h))
+        return -1;
+
+    for (int i = 0; i <= dock_n; i++)
+        if (mouse_in(dock_slot_x(i), dock_y + 4, DOCK_SLOT, dock_h - 8))
+            return i;
+
+    return -1;
+}
+
+static void open_folder_named(const char *path)
+{
+    int f = matrixfs_resolve(FS_ROOT, path);
+
+    if (f < 0 && path[0] == '/')
+        f = matrixfs_create_directory(FS_ROOT, path + 1);
+    files_open_folder(f >= 0 ? f : FS_ROOT);
+    window_open(APP_FILES);
+}
+
+static void dock_launch(int slot)
+{
+    if (slot == dock_n)
+    {
+        open_folder_named("/Trash");
+        return;
+    }
+
+    int item = dock_items[slot];
+
+    if (item == ITEM_MAIL || item == ITEM_MCLOUD || item == ITEM_CALENDAR)
+    {
+        show_banner(item == ITEM_MAIL ? "Mail is coming soon"
+                  : item == ITEM_CALENDAR ? "Calendar is coming soon"
+                  : "Mcloud is coming soon", "notification");
+        return;
+    }
+
+    launch_item(item);
+}
+
+
+/* ========================================
+   The menu bar
+   ======================================== */
+
+enum { MENU_MATRIX, MENU_FILE, MENU_EDIT, MENU_VIEW, MENU_GO, MENU_WINDOW, MENU_HELP, MENU_COUNT };
+static const char *const menu_titles[MENU_COUNT] = { "", "File", "Edit", "View", "Go", "Window", "Help" };
+static const char *const menu_rows[MENU_COUNT][8] = {
+    { "About MATRIX OS", "System Settings...", "-", "Lock Screen", "Log Out", 0 },
+    { "New Files Window", "New Terminal", "-", "Take Screenshot", "-", "Close Window", 0 },
+    { "Search", "Edit Widgets", "-", "Change Wallpaper", 0 },
+    { "Show Seconds", "Show Date", "-", "Next Wallpaper", 0 },
+    { "Home", "Documents", "Downloads", "Pictures", "Music", "Videos", "-", "Trash" },
+    { "Minimize", "Zoom", "-", "Show Desktop", "Close All", 0 },
+    { "Keyboard Shortcuts", "About MATRIX OS", 0 },
+};
+static int menu_x[MENU_COUNT], menu_w[MENU_COUNT];
+static int menu_open = -1;
+static int status_x[4];                 /* search, cloud, Wi-Fi, battery */
+#define MENU_ROW   30
+#define MENU_PANEL 230
+
+static int menu_row_count(int m)
+{
+    int n = 0;
+    while (n < 8 && menu_rows[m][n])
+        n++;
+    return n;
+}
+
+static int menu_row_y(int m, int row)
+{
+    int y = MENU_H + 6 + 6;
+    for (int i = 0; i < row; i++)
+        y += menu_rows[m][i][0] == '-' ? 9 : MENU_ROW;
+    return y;
+}
+
+static int menu_panel_h(int m)
+{
+    return menu_row_y(m, menu_row_count(m)) - (MENU_H + 6) + 6;
+}
+
+static int menu_panel_x(int m)
+{
+    int x = menu_x[m];
+    return x + MENU_PANEL > screen_width - 8 ? screen_width - 8 - MENU_PANEL : x;
+}
+
+static int menu_check(int m, int row)
+{
+    if (m == MENU_VIEW && row == 0) return settings_get(SET_SECONDS);
+    if (m == MENU_VIEW && row == 1) return settings_get(SET_SHOW_DATE);
+    return 0;
+}
+
+/* A Wi-Fi sign: quarter rings around (cx, cy). */
+static void draw_wifi(int cx, int cy, color_t c, int alpha)
+{
+    for (int y = cy - 13; y <= cy; y++)
+        for (int x = cx - 13; x <= cx + 13; x++)
+        {
+            int dx = x - cx, dy = cy - y, d2 = dx * dx + dy * dy;
+            if (dy < (dx < 0 ? -dx : dx) * 8 / 10)
+                continue;
+            int on = d2 <= 3 * 3 || (d2 >= 6 * 6 && d2 <= 8 * 8) || (d2 >= 11 * 11 && d2 <= 13 * 13);
+            if (on)
+                gfx_blend(x, y, 1, 1, c, alpha);
+        }
+}
+
+static void draw_cloud(int x, int y, int w, color_t c, int alpha)
+{
+    int h = w * 6 / 10;
+    gfx_circle(x + w * 30 / 100, y + h * 62 / 100, h * 34 / 100, c, alpha);
+    gfx_circle(x + w * 55 / 100, y + h * 45 / 100, h * 45 / 100, c, alpha);
+    gfx_circle(x + w * 76 / 100, y + h * 66 / 100, h * 30 / 100, c, alpha);
+    gfx_round_rect(x + w * 12 / 100, y + h * 60 / 100, w * 76 / 100, h * 38 / 100, h * 18 / 100, c, alpha);
+}
+
+static void draw_menu_bar(void)
+{
+    gfx_blend(0, 0, screen_width, MENU_H, theme.light ? 0xF4F6FA : 0x050A16, theme.light ? 200 : 150);
+    gfx_blend(0, MENU_H - 1, screen_width, 1, 0xFFFFFF, theme.light ? 60 : 22);
+
+    int ty = (MENU_H - font_ui.height) / 2;
+    int x = 12;
+
+    /* The M (Matrix menu) and the name. */
+    menu_x[MENU_MATRIX] = x - 4;
+    menu_w[MENU_MATRIX] = logo_tiny.w + 12;
+    if (menu_open == MENU_MATRIX || mouse_in(menu_x[0], 4, menu_w[0], MENU_H - 8))
+        gfx_round_rect(menu_x[0], 4, menu_w[0], MENU_H - 8, 6, 0xFFFFFF, menu_open == MENU_MATRIX ? 40 : 22);
+    gfx_image(x + 2, (MENU_H - logo_tiny.h) / 2, &logo_tiny);
+    x += logo_tiny.w + 18;
+    x = gfx_text_spaced(&font_ui_bold, x, ty, "MATRIX OS", TEXT, 2) + 22;
+
+    for (int m = 1; m < MENU_COUNT; m++)
+    {
+        int w = gfx_text_width(&font_ui, menu_titles[m]);
+        menu_x[m] = x - 9;
+        menu_w[m] = w + 18;
+        if (menu_open == m || (menu_open >= 0 && 0) || mouse_in(menu_x[m], 4, menu_w[m], MENU_H - 8))
+            gfx_round_rect(menu_x[m], 4, menu_w[m], MENU_H - 8, 6, 0xFFFFFF, menu_open == m ? 40 : 22);
+        gfx_text(&font_ui, x, ty, menu_titles[m], TEXT);
+        x += w + 22;
+    }
+
+    /* Right side: date and time, battery, Wi-Fi, cloud, search. */
+    int hour, minute, second;
+    char time_text[16], date_text[40], num[8];
+
+    rtc_read(&hour, &minute, &second);
+    format_clock(time_text, hour, minute, second);
+    date_text[0] = 0;
+    if (settings_get(SET_SHOW_DATE))
+    {
+        str_copy(date_text, weekday_short[day_of_week(today_year, today_month, today_day)], 40);
+        str_append(date_text, ", ", 40);
+        str_append(date_text, month_short[today_month - 1], 40);
+        str_append(date_text, " ", 40);
+        str_number(num, (unsigned int)today_day);
+        str_append(date_text, num, 40);
+    }
+
+    int rx = screen_width - 16 - gfx_text_width(&font_ui, time_text);
+    gfx_text(&font_ui, rx, ty, time_text, TEXT);
+    if (date_text[0])
+    {
+        rx -= 12 + gfx_text_width(&font_ui, date_text);
+        gfx_text(&font_ui, rx, ty, date_text, TEXT);
+    }
+    lock_x = rx - 6;
+    lock_w = screen_width - lock_x;
+
+    /* Battery: 100% (a desktop computer is always plugged in). */
+    rx -= 22 + gfx_text_width(&font_ui, "100%");
+    gfx_text(&font_ui, rx, ty, "100%", TEXT);
+    rx -= 34;
+    status_x[3] = rx - 4;
+    gfx_round_outline(rx, MENU_H / 2 - 6, 25, 12, 3, TEXT, 220);
+    gfx_round_rect(rx + 2, MENU_H / 2 - 4, 21, 8, 2, TEXT, 240);
+    gfx_round_rect(rx + 26, MENU_H / 2 - 2, 2, 5, 1, TEXT, 200);
+
+    struct app_net_info net;
+    net_info(&net);
+    rx -= 36;
+    status_x[2] = rx - 4;
+    draw_wifi(rx + 13, MENU_H / 2 + 6, TEXT, net.connected ? 235 : 90);
+
+    rx -= 38;
+    status_x[1] = rx - 4;
+    draw_cloud(rx, MENU_H / 2 - 9, 28, TEXT, 210);
+    draw_cloud(rx + 3, MENU_H / 2 - 9 + 2, 22, theme.light ? 0xF4F6FA : 0x0A1226, 255);
+
+    rx -= 34;
+    status_x[0] = rx - 4;
+    if (search_focused || mouse_in(status_x[0], 4, 28, MENU_H - 8))
+        gfx_round_rect(status_x[0], 4, 28, MENU_H - 8, 6, 0xFFFFFF, search_focused ? 40 : 22);
+    gfx_mask(rx + 10 - glyph_search.w / 2, (MENU_H - glyph_search.h) / 2, &glyph_search, TEXT, 255);
+}
+
+/* The open menu's list, drawn on top of everything else on the desktop. */
+static void draw_menu_panel(void)
+{
+    if (menu_open < 0)
+        return;
+
+    int m = menu_open, px = menu_panel_x(m), py = MENU_H + 6, ph = menu_panel_h(m);
+
+    ui_glass_strong(px, py, MENU_PANEL, ph, 12);
+
+    for (int r = 0; r < menu_row_count(m); r++)
+    {
+        int ry = menu_row_y(m, r);
+        const char *label = menu_rows[m][r];
+
+        if (label[0] == '-')
+        {
+            gfx_fill(px + 12, ry + 4, MENU_PANEL - 24, 1, theme.divider);
+            continue;
+        }
+
+        if (mouse_in(px + 6, ry, MENU_PANEL - 12, MENU_ROW))
+            gfx_round_rect(px + 6, ry, MENU_PANEL - 12, MENU_ROW, 7, ACCENT, 255);
+
+        int hot = mouse_in(px + 6, ry, MENU_PANEL - 12, MENU_ROW);
+        gfx_text(&font_ui, px + 30, ry + (MENU_ROW - font_ui.height) / 2, label, hot ? WHITE : TEXT);
+        if (menu_check(m, r))
+            gfx_mask(px + 10, ry + (MENU_ROW - glyph_check.h) / 2, &glyph_check, hot ? WHITE : TEXT, 255);
+    }
+}
+
+/* Which row of the open menu is under the mouse (-1 none, -2 outside). */
+static int menu_row_hit(void)
+{
+    if (menu_open < 0)
+        return -2;
+
+    int m = menu_open, px = menu_panel_x(m);
+
+    if (!mouse_in(px, MENU_H + 6, MENU_PANEL, menu_panel_h(m)))
+        return -2;
+
+    for (int r = 0; r < menu_row_count(m); r++)
+        if (menu_rows[m][r][0] != '-' && mouse_in(px + 6, menu_row_y(m, r), MENU_PANEL - 12, MENU_ROW))
+            return r;
+    return -1;
+}
+
+static int menu_title_hit(void)
+{
+    if (mouse_y >= MENU_H)
+        return -1;
+    for (int m = 0; m < MENU_COUNT; m++)
+        if (mouse_in(menu_x[m], 0, menu_w[m], MENU_H))
+            return m;
+    return -1;
+}
+
+static void damage_menu(void)
+{
+    damage(0, 0, screen_width, MENU_H);
+    if (menu_open >= 0)
+        damage(menu_panel_x(menu_open) - 4, MENU_H, MENU_PANEL + 8, menu_panel_h(menu_open) + 14);
+}
+
+static void set_menu(int m)
+{
+    damage_menu();
+    redraw_background(0, 0, screen_width, MENU_H);
+    menu_open = m;
+    damage_menu();
+}
+
+static void open_picker(void);
+
+static void menu_action(int m, int row)
+{
+    const char *label = menu_rows[m][row];
+    int top = top_window();
+
+    set_menu(-1);
+    sound_effect("button_click");
+
+    switch (m)
+    {
+    case MENU_MATRIX:
+        if (row == 0) window_open(APP_HUB);
+        else if (row == 1) window_open(APP_SETTINGS);
+        else if (row == 3) lock_screen();
+        else if (row == 4) logout_requested = 1;
+        break;
+
+    case MENU_FILE:
+        if (row == 0) { files_open_folder(FS_ROOT); window_open(APP_FILES); }
+        else if (row == 1) window_open(APP_TERMINAL);
+        else if (row == 3) take_screenshot();
+        else if (row == 5 && top >= 0) window_close(top);
+        break;
+
+    case MENU_EDIT:
+        if (row == 0) { search_focused = 1; redraw_all(); }
+        else if (row == 1) open_picker();
+        else if (row == 3) window_open(APP_SETTINGS);
+        break;
+
+    case MENU_VIEW:
+        if (row == 0) settings_set(SET_SECONDS, !settings_get(SET_SECONDS));
+        else if (row == 1) settings_set(SET_SHOW_DATE, !settings_get(SET_SHOW_DATE));
+        else if (row == 3 && wallpaper_count())
+            wallpaper_set((wallpaper_current() + 1) % wallpaper_count());
+        clock_minute_shown = -1;
+        redraw_all();
+        break;
+
+    case MENU_GO:
+        if (row == 0) { files_open_folder(FS_ROOT); window_open(APP_FILES); }
+        else
+        {
+            char path[24] = "/";
+            str_append(path, label, sizeof(path));
+            open_folder_named(path);
+        }
+        break;
+
+    case MENU_WINDOW:
+        if (row == 0 && top >= 0) window_minimize(top);
+        else if (row == 1 && top >= 0) window_toggle_max(top);
+        else if (row == 3)
+        {
+            for (int i = 0; i < WIN_COUNT; i++)
+                if (windows[i].open && !windows[i].minimized)
+                    window_minimize(i);
+        }
+        else if (row == 4) close_all();
+        break;
+
+    case MENU_HELP:
+        if (row == 0)
+            show_banner("Alt+Tab switches windows  -  Print Screen saves a screenshot  -  drag a window to an edge to snap it", "notification");
+        else
+            window_open(APP_HUB);
+        break;
+    }
+}
+
+
+/* ========================================
+   Widgets
+   ======================================== */
+
+/* The day and date. */
+static void draw_date_card(void)
+{
+    int x = widget_x[WIDGET_DATE], y = widget_y[WIDGET_DATE], w = widgets_w, h = widget_heights[WIDGET_DATE];
+    char text[40], num[8];
+
+    ui_glass(x, y, w, h, 20);
+
+    str_copy(text, weekday_short[day_of_week(today_year, today_month, today_day)], sizeof(text));
+    for (int i = 0; text[i]; i++)
+        if (text[i] >= 'a' && text[i] <= 'z')
+            text[i] -= 32;
+    gfx_text(&font_small, x + 22, y + 16, text, TEXT_DIM);
+
+    str_copy(text, month_short[today_month - 1], sizeof(text));
+    str_append(text, " ", sizeof(text));
+    str_number(num, (unsigned int)today_day);
+    str_append(text, num, sizeof(text));
+    str_append(text, ", ", sizeof(text));
+    str_number(num, (unsigned int)today_year);
+    str_append(text, num, sizeof(text));
+    gfx_text(&font_title, x + 22, y + 36, text, TEXT);
+
+    /* A little calendar sign. */
+    int cx = x + w - 62, cy = y + (h - 36) / 2;
+    gfx_round_outline(cx, cy, 40, 36, 7, TEXT, 230);
+    gfx_round_outline(cx + 1, cy + 1, 38, 34, 6, TEXT, 120);
+    gfx_fill(cx + 2, cy + 10, 36, 2, TEXT);
+    gfx_fill(cx + 11, cy - 3, 2, 7, TEXT);
+    gfx_fill(cx + 27, cy - 3, 2, 7, TEXT);
+    for (int r = 0; r < 2; r++)
+        for (int c = 0; c < 4; c++)
+            gfx_round_rect(cx + 7 + c * 7, cy + 16 + r * 7, 4, 4, 1, TEXT, 230);
+}
+
+/* ---------- the weather (from open-meteo.com, every half hour) ---------- */
+
+static struct
+{
+    char place[32];
+    char lat[12], lon[12];
+    int have;                   /* got a forecast */
+    int temp, high, low, code;
+    int fetch_id;
+    unsigned int next_try;      /* ticks */
+    int tries;                  /* odd tries use https */
+    int failed;
+} weather = { "Puerto Rico", "18.2208", "-66.5901", 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+
+static const char *weather_text(int code)
+{
+    if (code == 0) return "Clear";
+    if (code == 1) return "Mostly Sunny";
+    if (code == 2) return "Partly Cloudy";
+    if (code == 3) return "Cloudy";
+    if (code == 45 || code == 48) return "Fog";
+    if (code >= 51 && code <= 57) return "Drizzle";
+    if ((code >= 61 && code <= 67) || (code >= 80 && code <= 82)) return "Rain";
+    if ((code >= 71 && code <= 77) || code == 85 || code == 86) return "Snow";
+    if (code >= 95) return "Thunderstorms";
+    return "Cloudy";
+}
+
+static int str_starts(const char *s, const char *prefix)
+{
+    while (*prefix)
+        if (*s++ != *prefix++)
+            return 0;
+    return 1;
+}
+
+/* Text with a small degree ring after it. */
+static int text_degrees(const struct font *f, int x, int y, const char *text, color_t c)
+{
+    int end = gfx_text(f, x, y, text, c);
+    int r = f->height >= 40 ? 5 : 2;
+    int cy = y + f->height / 5 + r;
+    gfx_round_outline(end + 1, cy - r, 2 * r + 1, 2 * r + 1, r, c, 255);
+    if (r > 2)
+        gfx_round_outline(end + 2, cy - r + 1, 2 * r - 1, 2 * r - 1, r - 1, c, 200);
+    return end + 2 * r + 4;
+}
+
+/* The number after "key": in a JSON object (first one after `from`). */
+static int json_number(const char *json, const char *from, const char *key, int *out)
+{
+    const char *p = json;
+
+    if (from)
+    {
+        while (*p && !str_starts(p, from))
+            p++;
+        if (!*p)
+            return 0;
+    }
+
+    int kl = str_len(key);
+    for (; *p; p++)
+    {
+        if (*p == '"' && str_starts(p + 1, key) && p[1 + kl] == '"' && p[2 + kl] == ':')
+        {
+            p += 3 + kl;
+            while (*p == '[' || *p == ' ')
+                p++;
+            int neg = *p == '-', v = 0, frac = 0, any = 0;
+            if (neg) p++;
+            while (*p >= '0' && *p <= '9') { v = v * 10 + (*p++ - '0'); any = 1; }
+            if (*p == '.' && p[1] >= '0' && p[1] <= '9')
+                frac = p[1] - '0';
+            if (!any)
+                return 0;
+            if (frac >= 5) v++;
+            *out = neg ? -v : v;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void weather_load_place(void)
+{
+    const char *t = matrixfs_read(matrixfs_resolve(FS_ROOT, "/System/Weather.txt"));
+
+    /* "Place|latitude|longitude" */
+    if (!t || !t[0])
+        return;
+
+    char parts[3][32];
+    int k = 0, n = 0;
+    for (int i = 0; t[i] && t[i] != '\n' && k < 3; i++)
+    {
+        if (t[i] == '|') { parts[k][n] = 0; k++; n = 0; continue; }
+        if (n < 31) parts[k][n++] = t[i];
+    }
+    if (k == 2)
+    {
+        parts[2][n] = 0;
+        str_copy(weather.place, parts[0], sizeof(weather.place));
+        str_copy(weather.lat, parts[1], sizeof(weather.lat));
+        str_copy(weather.lon, parts[2], sizeof(weather.lon));
+    }
+}
+
+static void weather_poll(void)
+{
+    if (weather.fetch_id)
+    {
+        struct app_fetch_info info;
+        static char body[4096];
+        int n = net_fetch_result(weather.fetch_id, &info, body, sizeof(body) - 1);
+
+        if (n < 0 || info.state == FETCH_FAILED)
+        {
+            weather.fetch_id = 0;
+            weather.next_try = timer_ticks() + TIMER_HZ * (weather.tries & 1 ? 5 : 120);
+            if (!weather.failed && !(weather.tries & 1))
+            {
+                weather.failed = 1;
+                if (widget_x[WIDGET_WEATHER] >= 0)
+                    redraw_background(widget_x[WIDGET_WEATHER], widget_y[WIDGET_WEATHER],
+                                      widgets_w, widget_heights[WIDGET_WEATHER]);
+            }
+            return;
+        }
+        if (info.state != FETCH_DONE)
+            return;
+
+        body[n] = 0;
+        weather.fetch_id = 0;
+        weather.next_try = timer_ticks() + TIMER_HZ * 60 * 30;
+        if (info.status != 200)
+        {
+            weather.next_try = timer_ticks() + TIMER_HZ * 120;
+            return;
+        }
+
+        int t, c, hi, lo;
+        if (json_number(body, "\"current\":{", "temperature_2m", &t) &&
+            json_number(body, "\"current\":{", "weather_code", &c) &&
+            json_number(body, "\"daily\":{", "temperature_2m_max", &hi) &&
+            json_number(body, "\"daily\":{", "temperature_2m_min", &lo))
+        {
+            weather.temp = t; weather.code = c; weather.high = hi; weather.low = lo;
+            weather.have = 1;
+            weather.failed = 0;
+            if (widget_x[WIDGET_WEATHER] >= 0)
+                redraw_background(widget_x[WIDGET_WEATHER] - 12, widget_y[WIDGET_WEATHER] - 12,
+                                  widgets_w + 24, widget_heights[WIDGET_WEATHER] + 24);
+        }
+        return;
+    }
+
+    struct app_net_info net;
+    net_info(&net);
+    if (!net.connected || timer_ticks() < weather.next_try || net_fetch_busy() ||
+        widget_x[WIDGET_WEATHER] < 0)
+        return;
+
+    char url[256];
+    weather.tries++;
+    str_copy(url, weather.tries & 1 ? "http" : "https", sizeof(url));
+    str_append(url, "://api.open-meteo.com/v1/forecast?latitude=", sizeof(url));
+    str_append(url, weather.lat, sizeof(url));
+    str_append(url, "&longitude=", sizeof(url));
+    str_append(url, weather.lon, sizeof(url));
+    str_append(url, "&current=temperature_2m,weather_code&daily=temperature_2m_max,temperature_2m_min"
+                    "&temperature_unit=fahrenheit&timezone=auto&forecast_days=1", sizeof(url));
+    weather.fetch_id = net_fetch(url, 0, 0);
+    weather.next_try = timer_ticks() + TIMER_HZ * 60;
+}
+
+static void draw_sun(int cx, int cy, int r)
+{
+    for (int i = 0; i < 12; i++)
+    {
+        int s = sin1000(i * 5), c = cos1000(i * 5);
+        gfx_line(cx + s * (r + 5) / 1000, cy - c * (r + 5) / 1000,
+                 cx + s * (r + 11) / 1000, cy - c * (r + 11) / 1000, 3, 0xFFC93A, 255);
+    }
+    gfx_circle(cx, cy, r, 0xFFB627, 255);
+    gfx_circle(cx - r / 4, cy - r / 4, r * 2 / 3, 0xFFD966, 200);
+}
+
+static void draw_weather_art(int x, int y, int code)
+{
+    int sunny = code <= 2;
+    int cloudy = code >= 1;
+
+    if (sunny)
+        draw_sun(x + (code == 0 ? 46 : 60), y + 34, code == 0 ? 24 : 20);
+    if (cloudy)
+    {
+        draw_cloud(x + 4, y + 30, 82, 0xC9D6EA, 255);
+        draw_cloud(x + 6, y + 30, 78, 0xF4F8FF, 255);
+    }
+    if ((code >= 51 && code <= 67) || (code >= 80 && code <= 82) || code >= 95)
+        for (int i = 0; i < 4; i++)
+            gfx_line(x + 22 + i * 14, y + 82, x + 17 + i * 14, y + 94, 3, 0x6FB0FF, 255);
+    if (code >= 95)
+        gfx_line(x + 46, y + 78, x + 40, y + 92, 3, 0xFFD23A, 255);
+    if ((code >= 71 && code <= 77) || code == 85 || code == 86)
+        for (int i = 0; i < 4; i++)
+            gfx_circle(x + 22 + i * 14, y + 88, 3, 0xFFFFFF, 255);
+}
+
+static void draw_weather_card(void)
+{
+    int x = widget_x[WIDGET_WEATHER], y = widget_y[WIDGET_WEATHER], w = widgets_w, h = widget_heights[WIDGET_WEATHER];
+    char text[40], num[8];
+
+    ui_glass(x, y, w, h, 20);
+
+    int end = gfx_text(&font_ui_bold, x + 22, y + 16, weather.place, TEXT);
+    /* the location arrow */
+    gfx_line(end + 8, y + 31, end + 18, y + 21, 2, TEXT, 230);
+    gfx_line(end + 18, y + 21, end + 14, y + 33, 2, TEXT, 230);
+    gfx_line(end + 18, y + 21, end + 7, y + 25, 2, TEXT, 230);
+
+    if (weather.have)
+    {
+        str_number(num, (unsigned int)(weather.temp < 0 ? -weather.temp : weather.temp));
+        str_copy(text, weather.temp < 0 ? "-" : "", sizeof(text));
+        str_append(text, num, sizeof(text));
+        text_degrees(&font_display, x + 18, y + 34, text, TEXT);
+
+        gfx_text(&font_ui, x + 22, y + 94, weather_text(weather.code), TEXT);
+        str_copy(text, "H: ", sizeof(text));
+        str_number(num, (unsigned int)weather.high);
+        str_append(text, num, sizeof(text));
+        int hx = text_degrees(&font_small, x + 22, y + 116, text, TEXT_DIM);
+        str_copy(text, "L: ", sizeof(text));
+        str_number(num, (unsigned int)weather.low);
+        str_append(text, num, sizeof(text));
+        text_degrees(&font_small, hx + 8, y + 116, text, TEXT_DIM);
+        draw_weather_art(x + w - 116, y + 18, weather.code);
+    }
+    else
+    {
+        struct app_net_info net;
+        net_info(&net);
+        text_degrees(&font_display, x + 18, y + 34, "--", TEXT);
+        gfx_text(&font_small, x + 22, y + 94,
+                 !net.connected ? "Connect to the internet" : weather.failed ? "The forecast isn't" : "Getting the forecast...", TEXT_DIM);
+        if (!net.connected || weather.failed)
+            gfx_text(&font_small, x + 22, y + 112, net.connected ? "available right now" : "for the forecast", TEXT_DIM);
+        draw_weather_art(x + w - 116, y + 18, 2);
+    }
+}
+
+/* ---------- Tasks (saved in /System/Tasks.txt, "[ ] text" per line) ---------- */
+
+#define MAX_TASKS  8
+#define TASK_ROW   34
+static char task_text[MAX_TASKS][48];
+static int task_done[MAX_TASKS];
+static int task_count, tasks_loaded;
+static struct text_field task_field = { 0, "New task", "", 46, 0, 0, 0, 0, 0, 0, 0 };
+static int task_adding;
+
+static void tasks_load(void)
+{
+    if (tasks_loaded)
+        return;
+    tasks_loaded = 1;
+    task_count = 0;
+
+    const char *t = matrixfs_read(matrixfs_resolve(FS_ROOT, "/System/Tasks.txt"));
+    if (!t)
+        return;
+
+    while (*t && task_count < MAX_TASKS)
+    {
+        int done = 0, n = 0;
+        if (t[0] == '[' && t[2] == ']')
+        {
+            done = t[1] == 'x';
+            t += 3;
+            if (*t == ' ') t++;
+        }
+        while (*t && *t != '\n')
+        {
+            if (n < 47) task_text[task_count][n++] = *t;
+            t++;
+        }
+        if (*t == '\n') t++;
+        task_text[task_count][n] = 0;
+        if (n)
+            task_done[task_count++] = done;
+    }
+}
+
+static void tasks_save(void)
+{
+    static char out[MAX_TASKS * 56];
+    out[0] = 0;
+    for (int i = 0; i < task_count; i++)
+    {
+        str_append(out, task_done[i] ? "[x] " : "[ ] ", sizeof(out));
+        str_append(out, task_text[i], sizeof(out));
+        str_append(out, "\n", sizeof(out));
+    }
+
+    int f = matrixfs_resolve(FS_ROOT, "/System/Tasks.txt");
+    if (f < 0)
+    {
+        int dir = matrixfs_resolve(FS_ROOT, "/System");
+        if (dir < 0)
+            dir = matrixfs_create_directory(FS_ROOT, "System");
+        if (dir >= 0)
+            f = matrixfs_create_file(dir, "Tasks.txt", out);
+    }
+    else
+        matrixfs_write(f, out);
+}
+
+static int tasks_height(void)
+{
+    tasks_load();
+    int rows = task_count + (task_adding ? 1 : 0);
+    return 58 + (rows ? rows * TASK_ROW : 34) + 8;
+}
+
+static int task_row_y(int i)
+{
+    return widget_y[WIDGET_TASKS] + 58 + i * TASK_ROW;
+}
+
+static void draw_tasks_card(void)
+{
+    int x = widget_x[WIDGET_TASKS], y = widget_y[WIDGET_TASKS], w = widgets_w, h = widget_heights[WIDGET_TASKS];
+
+    ui_glass(x, y, w, h, 20);
+
+    /* The list sign and the title. */
+    gfx_round_outline(x + 22, y + 16, 26, 26, 6, TEXT, 220);
+    for (int i = 0; i < 3; i++)
+    {
+        gfx_fill(x + 28, y + 23 + i * 5, 3, 2, TEXT);
+        gfx_fill(x + 33, y + 23 + i * 5, 10, 2, TEXT);
+    }
+    gfx_text(&font_title, x + 58, y + 16, "Tasks", TEXT);
+
+    int px = x + w - 42, py = y + 16;
+    if (mouse_in(px, py, 26, 26))
+        gfx_round_rect(px, py, 26, 26, 8, 0xFFFFFF, 30);
+    gfx_fill(px + 6, py + 12, 14, 2, TEXT);
+    gfx_fill(px + 12, py + 6, 2, 14, TEXT);
+
+    gfx_fill(x + 22, y + 52, w - 44, 1, theme.divider);
+
+    if (!task_count && !task_adding)
+        gfx_text(&font_small, x + 22, y + 66, "Nothing to do. Add a task with +", TEXT_DIM);
+
+    for (int i = 0; i < task_count; i++)
+    {
+        int ry = task_row_y(i), cy = ry + (TASK_ROW - 18) / 2;
+        int hover = mouse_in(x + 10, ry, w - 20, TASK_ROW);
+
+        if (i)
+            gfx_fill(x + 64, ry, w - 86, 1, theme.divider);
+
+        if (task_done[i])
+        {
+            gfx_round_rect(x + 24, cy, 18, 18, 5, ACCENT, 255);
+            gfx_mask(x + 33 - glyph_check.w / 2, cy + 9 - glyph_check.h / 2, &glyph_check, WHITE, 255);
+        }
+        else
+            gfx_round_outline(x + 24, cy, 18, 18, 5, TEXT, mouse_in(x + 18, ry, 30, TASK_ROW) ? 255 : 190);
+
+        int ty = ry + (TASK_ROW - font_ui.height) / 2;
+        int end = gfx_text(&font_ui, x + 64, ty, task_text[i], task_done[i] ? TEXT_DIM : TEXT);
+        if (task_done[i])
+            gfx_fill(x + 64, ty + font_ui.height / 2 + 1, end - x - 64, 1, TEXT_DIM);
+
+        if (hover)
+        {
+            int over = mouse_in(x + w - 44, ry + 5, 24, 24);
+            gfx_circle(x + w - 32, ry + TASK_ROW / 2, 10, over ? DANGER : 0xFFFFFF, over ? 255 : 30);
+            gfx_line(x + w - 36, ry + TASK_ROW / 2 - 4, x + w - 28, ry + TASK_ROW / 2 + 4, 2, TEXT, 255);
+            gfx_line(x + w - 28, ry + TASK_ROW / 2 - 4, x + w - 36, ry + TASK_ROW / 2 + 4, 2, TEXT, 255);
+        }
+    }
+
+    if (task_adding)
+    {
+        int ry = task_row_y(task_count);
+        task_field.x = x + 56;
+        task_field.y = ry + 2;
+        task_field.w = w - 78;
+        task_field.h = TASK_ROW - 4;
+        gfx_round_outline(x + 24, ry + (TASK_ROW - 18) / 2, 18, 18, 5, TEXT, 120);
+        gfx_round_rect(task_field.x, task_field.y, task_field.w, task_field.h, 8, theme.field, 160);
+        gfx_round_outline(task_field.x, task_field.y, task_field.w, task_field.h, 8, ACCENT_GLOW, 220);
+        int ty = ry + (TASK_ROW - font_ui.height) / 2;
+        int end = gfx_text(&font_ui, task_field.x + 8, ty,
+                           task_field.text[0] ? task_field.text : task_field.placeholder,
+                           task_field.text[0] ? TEXT : TEXT_DIM);
+        if (!task_field.text[0])
+            end = task_field.x + 8;
+        gfx_fill(end + 1, task_field.y + 6, 2, task_field.h - 12, ACCENT_GLOW);
+    }
+}
+
+static void tasks_changed(void)
+{
+    int old_h = widget_heights[WIDGET_TASKS];
+    layout();
+    if (widget_heights[WIDGET_TASKS] != old_h)
+        redraw_all();
+    else
+        redraw_background(widget_x[WIDGET_TASKS] - 12, widget_y[WIDGET_TASKS] - 12,
+                          widgets_w + 24, widget_heights[WIDGET_TASKS] + 24);
+}
+
+/* A click in the Tasks card -> 1 if it did something. */
+static int tasks_press(void)
+{
+    int x = widget_x[WIDGET_TASKS], y = widget_y[WIDGET_TASKS], w = widgets_w;
+
+    if (x < 0 || !mouse_in(x, y, w, widget_heights[WIDGET_TASKS]))
+        return 0;
+
+    if (mouse_in(x + w - 42, y + 16, 26, 26))
+    {
+        if (task_count < MAX_TASKS)
+        {
+            task_adding = 1;
+            field_clear(&task_field);
+        }
+        else
+            show_banner("That's all the tasks there's room for: finish one first", "error");
+        sound_effect("button_click");
+        tasks_changed();
+        return 1;
+    }
+
+    for (int i = 0; i < task_count; i++)
+    {
+        int ry = task_row_y(i);
+
+        if (mouse_in(x + w - 44, ry + 5, 24, 24))
+        {
+            for (int k = i; k < task_count - 1; k++)
+            {
+                str_copy(task_text[k], task_text[k + 1], sizeof(task_text[k]));
+                task_done[k] = task_done[k + 1];
+            }
+            task_count--;
+            tasks_save();
+            sound_effect("button_click");
+            tasks_changed();
+            return 1;
+        }
+
+        if (mouse_in(x + 10, ry, w - 60, TASK_ROW))
+        {
+            task_done[i] = !task_done[i];
+            tasks_save();
+            sound_effect("button_click");
+            tasks_changed();
+            return 1;
+        }
+    }
+    return 1;
+}
+
+static void tasks_key(char c)
+{
+    if (c == 27)
+        task_adding = 0;
+    else if (field_key(&task_field, c))
+    {
+        if (task_field.text[0] && task_count < MAX_TASKS)
+        {
+            str_copy(task_text[task_count], task_field.text, sizeof(task_text[0]));
+            task_done[task_count++] = 0;
+            tasks_save();
+        }
+        task_adding = 0;
+    }
+    tasks_changed();
+}
+
+
 /* Hovering a widget shows a small round button on its corner to remove it. */
 static int widget_remove_hit(int i)
 {
@@ -1287,9 +2119,10 @@ static int widget_hovered(void)
 
 static void draw_widgets(void)
 {
-    if (widget_x[WIDGET_WELCOME] >= 0) draw_welcome_card();
+    if (widget_x[WIDGET_DATE] >= 0) draw_date_card();
+    if (widget_x[WIDGET_WEATHER] >= 0) draw_weather_card();
+    if (widget_x[WIDGET_TASKS] >= 0) draw_tasks_card();
     if (widget_x[WIDGET_CALENDAR] >= 0) draw_calendar_card();
-    if (widget_x[WIDGET_WALLPAPER] >= 0) draw_wallpaper_card();
     if (widget_x[WIDGET_CLOCK] >= 0) draw_clock_card();
     if (widget_x[WIDGET_SYSTEM] >= 0) draw_system_card();
 
@@ -1352,74 +2185,7 @@ static void set_widget(int i, int on)
     redraw_all();
 }
 
-static void draw_dock(void)
-{
-    gfx_round_rect(dock_x, dock_y, dock_w, dock_h, dock_h / 2, theme.dock, theme.dock_alpha);
-    gfx_gradient_v(dock_x + 38, dock_y + 1, dock_w - 76, dock_h / 2, ACCENT_GLOW, theme.dock, 22);
-    ui_glow_outline(dock_x, dock_y, dock_w, dock_h, dock_h / 2, ACCENT_GLOW);
 
-    /* Matrix Hub button. */
-    int hy = dock_y + (dock_h - 56) / 2;
-    int hub_hover = mouse_in(hub_btn_x, hy, 56, 56);
-
-    gfx_round_rect(hub_btn_x, hy, 56, 56, 16, gfx_mix(0x0A1224, ACCENT, hub_hover ? 110 : 70), 255);
-    ui_glow_outline(hub_btn_x, hy, 56, 56, 16, ACCENT);
-    gfx_image(hub_btn_x + (56 - logo_small.w) / 2, hy + (56 - logo_small.h) / 2, &logo_small);
-
-    /* Search box. */
-    gfx_round_rect(search.x, search.y, search.w, search.h, 22, theme.field, theme.light ? 230 : 120);
-    gfx_round_outline(search.x, search.y, search.w, search.h, 22,
-                      search_focused ? ACCENT_GLOW : theme.edge, search_focused ? 230 : theme.edge_alpha + 5);
-    gfx_mask(search.x + 16, search.y + (search.h - glyph_search.h) / 2, &glyph_search, TEXT_DIM, 255);
-
-    int ty = search.y + (search.h - font_ui.height) / 2;
-
-    if (search.text[0] || search_focused)
-    {
-        int end = gfx_text(&font_ui, search.x + 42, ty, search.text, TEXT);
-
-        if (search_focused)
-            gfx_fill(end + 1, search.y + 12, 2, search.h - 24, ACCENT_GLOW);
-    }
-    else
-    {
-        gfx_text(&font_ui, search.x + 42, ty, search.placeholder, TEXT_DIM);
-    }
-
-    /* Divider. */
-    int div_x = search_x + search_w + 16;
-    gfx_fill(div_x, dock_y + 18, 1, dock_h - 36, theme.divider);
-
-    /* App icons, with a dot under the ones that are open. */
-    for (int i = 0; i < dock_count(); i++)
-    {
-        int item = dock_item(i);
-        int ix = apps_x + i * (DOCK_ICON + DOCK_GAP);
-        int iy = dock_y + (dock_h - DOCK_ICON) / 2 - 2;
-
-        if (mouse_in(ix, iy, DOCK_ICON, DOCK_ICON))
-            iy -= 3;
-
-        draw_app_icon(icon_kind(item), ix, iy, DOCK_ICON);
-
-        if (item_open(item))
-            gfx_circle(ix + DOCK_ICON / 2, dock_y + dock_h - 7, 2, TEXT,
-                       item_minimized(item) ? 110 : 230);
-    }
-}
-
-static int dock_app_hit(void)
-{
-    for (int i = 0; i < dock_count(); i++)
-    {
-        int ix = apps_x + i * (DOCK_ICON + DOCK_GAP);
-
-        if (mouse_in(ix, dock_y + 8, DOCK_ICON, dock_h - 16))
-            return dock_item(i);
-    }
-
-    return -1;
-}
 
 /* The background layer: everything under the windows. */
 static void draw_background(void)
@@ -1443,8 +2209,7 @@ static void draw_background(void)
         gfx_set_base_clip(bg_dmg.x0[i], bg_dmg.y0[i], bg_dmg.x1[i] - bg_dmg.x0[i], bg_dmg.y1[i] - bg_dmg.y0[i]);
         gfx_restore(wallpaper_pixels());
 
-        draw_top_bar();
-        draw_sidebar();
+        draw_menu_bar();
         draw_widgets();
         draw_dock();
         gfx_clear_base_clip();
@@ -1584,6 +2349,7 @@ static void composite_window(int app)
 
 #ifdef RENDER_STATS
 static inline unsigned long long rdtsc_now(void) { unsigned int lo, hi; __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi)); return ((unsigned long long)hi << 32) | lo; }
+
 static void stat_out(const char *label, unsigned int v)
 {
     char b[16]; int n = 0;
@@ -1593,6 +2359,22 @@ static void stat_out(const char *label, unsigned int v)
     outb(0xE9, ' ');
 }
 #endif
+
+static void draw_search_box(void)
+{
+    ui_glass_strong(search.x, search.y, search.w, search.h, 14);
+    gfx_round_outline(search.x, search.y, search.w, search.h, 14, ACCENT_GLOW, 200);
+    gfx_mask(search.x + 16, search.y + (search.h - glyph_search.h) / 2, &glyph_search, TEXT_DIM, 255);
+
+    int ty = search.y + (search.h - font_ui.height) / 2;
+    int end = search.x + 44;
+
+    if (search.text[0])
+        end = gfx_text(&font_ui, search.x + 44, ty, search.text, TEXT);
+    else
+        gfx_text(&font_ui, search.x + 44, ty, "Search apps and folders, then press Enter", TEXT_DIM);
+    gfx_fill(end + 1, search.y + 13, 2, search.h - 26, ACCENT_GLOW);
+}
 
 static void render(void)
 {
@@ -1637,15 +2419,20 @@ static void render(void)
                 composite_window(z_order[i]);
         }
 
+        /* The open menu and the search box go over the windows. */
+        draw_menu_panel();
+        if (search_focused)
+            draw_search_box();
+
         /* Message banner (e.g. an app that crashed). */
         if (banner_until && timer_ticks() < banner_until)
         {
             int bw = gfx_text_width(&font_ui, banner) + 56;
-            int bx = (screen_width - bw) / 2;
+            int bx = (screen_width - bw) / 2, by = MENU_H + 12;
 
-            ui_glass_strong(bx, 18, bw, 40, 20);
-            gfx_circle(bx + 22, 38, 5, banner_error ? DANGER : ACCENT, 255);
-            gfx_text(&font_ui, bx + 36, 38 - font_ui.height / 2, banner, TEXT);
+            ui_glass_strong(bx, by, bw, 40, 20);
+            gfx_circle(bx + 22, by + 20, 5, banner_error ? DANGER : ACCENT, 255);
+            gfx_text(&font_ui, bx + 36, by + 20 - font_ui.height / 2, banner, TEXT);
         }
 
         /* Where a dragged window will snap to. */
@@ -1758,8 +2545,88 @@ static int window_at_mouse(void)
     return -1;
 }
 
+static void open_picker(void)
+{
+    picker_open = 1;
+    picker_x = edit_x + EDIT_W - PICKER_W;
+    picker_y = edit_y + EDIT_H + 10;
+    if (picker_y + WIDGET_COUNT * PICKER_ROW + 54 > dock_y - 10)
+        picker_y = edit_y - 10 - (WIDGET_COUNT * PICKER_ROW + 54);
+    if (picker_y < MENU_H + 10)
+        picker_y = MENU_H + 10;
+    if (picker_x < 10)
+        picker_x = 10;
+    redraw_all();
+}
+
+static void close_search(void)
+{
+    if (!search_focused)
+        return;
+    search_focused = 0;
+    damage(search.x - 10, search.y - 10, search.w + 20, search.h + 24);
+    redraw_background(0, 0, screen_width, MENU_H);
+}
+
 static void desktop_press(void)
 {
+    /* A menu is open: pick from it, switch to another, or click away. */
+    if (menu_open >= 0)
+    {
+        int row = menu_row_hit(), title = menu_title_hit();
+
+        if (row >= 0)
+        {
+            menu_action(menu_open, row);
+            return;
+        }
+        if (row == -1)
+            return;                             /* a divider */
+        set_menu(title >= 0 && title != menu_open ? title : -1);
+        return;
+    }
+
+    int title = menu_title_hit();
+
+    if (title >= 0)
+    {
+        close_search();
+        set_menu(title);
+        return;
+    }
+
+    /* The magnifier: the search box. */
+    if (mouse_in(status_x[0], 0, 28, MENU_H))
+    {
+        if (search_focused)
+            close_search();
+        else
+        {
+            search_focused = 1;
+            field_clear(&search);
+            damage(search.x - 10, search.y - 10, search.w + 20, search.h + 24);
+            redraw_background(0, 0, screen_width, MENU_H);
+        }
+        return;
+    }
+
+    if (search_focused && mouse_in(search.x, search.y, search.w, search.h))
+    {
+        field_click(&search, mouse_x);
+        damage(search.x, search.y, search.w, search.h);
+        return;
+    }
+    close_search();
+
+    if (mouse_in(status_x[2], 0, 32, MENU_H) || mouse_in(status_x[1], 0, 34, MENU_H))
+    {
+        window_open(APP_SETTINGS);
+        return;
+    }
+
+    if (mouse_y < MENU_H)
+        return;
+
     /* The widget list is open: tick widgets on and off, or click away to close it. */
     if (picker_open)
     {
@@ -1779,23 +2646,14 @@ static void desktop_press(void)
             return;
     }
 
-    if (mouse_in(lock_x, 20, lock_w, 36))
-    {
-        lock_screen();
-        return;
-    }
+    /* Typing a new task, and clicked somewhere else: keep what was typed. */
+    if (task_adding && !mouse_in(task_field.x, task_field.y, task_field.w, task_field.h))
+        tasks_key('\n');
 
     if (mouse_in(edit_x, edit_y, EDIT_W, EDIT_H))
     {
         sound_effect("button_click");
-        picker_open = 1;
-        picker_x = edit_x + EDIT_W + 10;
-        picker_y = edit_y + EDIT_H - (WIDGET_COUNT * PICKER_ROW + 54);
-        if (picker_y < 90)
-            picker_y = 90;
-        if (picker_x + PICKER_W > screen_width - 10)
-            picker_x = screen_width - 10 - PICKER_W;
-        redraw_all();
+        open_picker();
         return;
     }
 
@@ -1807,48 +2665,16 @@ static void desktop_press(void)
             return;
         }
 
-    int item = sidebar_hit();
+    int slot = dock_slot_hit();
 
-    if (item >= 0)
+    if (slot >= 0)
     {
-        if (item == 0)
-            sound_effect("button_click");
-        switch (item)
-        {
-        case 0:     /* home: close everything */
-            close_all();
-            break;
-        case 1: files_open_folder(FS_ROOT); window_open(APP_FILES); break;
-        case 2: window_open(APP_TERMINAL); break;
-        case 3: window_open(APP_SETTINGS); break;
-        case 4: logout_requested = 1; break;
-        }
+        dock_launch(slot);
         return;
     }
 
-    int hy = dock_y + (dock_h - 56) / 2;
-
-    if (mouse_in(hub_btn_x, hy, 56, 56))
-    {
-        window_open(APP_HUB);
+    if (tasks_press())
         return;
-    }
-
-    if (mouse_in(search.x, search.y, search.w, search.h))
-    {
-        search_focused = 1;
-        field_click(&search, mouse_x);
-        redraw_all();
-        return;
-    }
-
-    int dock_hit = dock_app_hit();
-
-    if (dock_hit >= 0)
-    {
-        launch_item(dock_hit);
-        return;
-    }
 
     /* Calendar arrows. */
     int cal_x = widget_x[WIDGET_CALENDAR], cal_y = widget_y[WIDGET_CALENDAR];
@@ -1869,22 +2695,10 @@ static void desktop_press(void)
         return;
     }
 
-    if (widget_x[WIDGET_WALLPAPER] >= 0 && mouse_in(widget_x[WIDGET_WALLPAPER], widget_y[WIDGET_WALLPAPER], widgets_w, 74))
-    {
-        window_open(APP_SETTINGS);
-        return;
-    }
-
     if (widget_x[WIDGET_SYSTEM] >= 0 && mouse_in(widget_x[WIDGET_SYSTEM], widget_y[WIDGET_SYSTEM], widgets_w, 150))
     {
         window_open(APP_HUB);
         return;
-    }
-
-    if (search_focused)
-    {
-        search_focused = 0;
-        redraw_all();
     }
 }
 
@@ -1934,6 +2748,8 @@ static void take_screenshot(void)
     show_banner(text, "screenshot");
 }
 
+void desktop_lock_screen(void);
+
 /* Lock: the password screen, with everything left as it is behind it. */
 static void lock_screen(void)
 {
@@ -1948,51 +2764,57 @@ static void lock_screen(void)
     redraw_all();
 }
 
-/* What the mouse is over on the desktop, so a redraw happens only when it changes. */
+void desktop_lock_screen(void)
+{
+    lock_screen();
+}
+
 /* Redraw just the part of the desktop that a hover key (desktop_hover_key) lights up. */
 static void hover_area(int key)
 {
     if (key < 0)
         return;
-    if (key >= 1 && key <= SIDEBAR_ITEMS)
+    if (key >= 200 && key < 300)
+        redraw_background(0, 0, screen_width, MENU_H);
+    else if (key >= 300 && key < 400)
+        damage(menu_panel_x(menu_open) - 4, MENU_H, MENU_PANEL + 8, menu_panel_h(menu_open) + 14);
+    else if (key >= 1000)
     {
-        int by = sidebar_y + 20 + (key - 1) * SIDEBAR_STEP + (key - 1 == SIDEBAR_ITEMS - 1 ? 10 : 0);
-        redraw_background(sidebar_x, by - 6, sidebar_w, 54);
+        int i = key - 1000;
+        redraw_background(dock_slot_x(i) - 2, dock_y, DOCK_SLOT + 4, dock_h);
     }
-    else if (key >= 20 && key < 20 + 64)
-    {
-        /* A dock icon (it lifts a little). */
-        for (int i = 0; i < dock_count(); i++)
-            if (dock_item(i) == key - 20)
-            {
-                int ix = apps_x + i * (DOCK_ICON + DOCK_GAP);
-                redraw_background(ix - 6, dock_y, DOCK_ICON + 12, dock_h);
-                return;
-            }
-        redraw_background(dock_x - 12, dock_y - 16, dock_w + 24, dock_h + 28);
-    }
-    else if (key == 10 || key == 11)
-        redraw_background(dock_x - 12, dock_y - 16, dock_w + 24, dock_h + 28);
-    else if (key >= 100)
+    else if (key >= 100 && key < 200)
         redraw_background(picker_x - 8, picker_y - 8, PICKER_W + 16, WIDGET_COUNT * PICKER_ROW + 80);
-    else
-        redraw_background(widgets_x - 12, 80, widgets_w + 24, screen_height - 80 - dock_h - 20);
+    else if (key >= 400 && key < 500 && widget_x[WIDGET_TASKS] >= 0)
+        redraw_background(widget_x[WIDGET_TASKS], widget_y[WIDGET_TASKS], widgets_w, widget_heights[WIDGET_TASKS]);
+    else if (key > 0)
+        redraw_background(widgets_left - 12, MENU_H, screen_width - widgets_left + 12, dock_y - MENU_H);
 }
 
 static int desktop_hover_key(void)
 {
     int row, k;
 
+    if (menu_open >= 0)
+    {
+        if ((k = menu_row_hit()) >= 0)
+            return 300 + k;
+        if ((k = menu_title_hit()) >= 0)
+            return 200 + k;
+        return 0;
+    }
+    if (mouse_y < MENU_H)
+    {
+        if ((k = menu_title_hit()) >= 0)
+            return 200 + k;
+        if (mouse_in(status_x[0], 0, 28, MENU_H))
+            return 250;
+        return 0;
+    }
     if (window_at_mouse() >= 0)
         return -1;
-    if ((k = sidebar_hit()) >= 0)
-        return 1 + k;
-    if (mouse_in(hub_btn_x, dock_y + (dock_h - 56) / 2, 56, 56))
-        return 10;
-    if (mouse_in(search.x, search.y, search.w, search.h))
-        return 11;
-    if ((k = dock_app_hit()) >= 0)
-        return 20 + k;
+    if ((k = dock_slot_hit()) >= 0)
+        return 1000 + k;
     if (picker_open && picker_hit(&row))
         return 100 + row;
     if (mouse_in(edit_x, edit_y, EDIT_W, EDIT_H))
@@ -2004,6 +2826,17 @@ static int desktop_hover_key(void)
             return 90;
         if (k == WIDGET_CALENDAR && mouse_in(cx + widgets_w - 38, cy + 12, 26, 26))
             return 91;
+        if (k == WIDGET_TASKS && !widget_remove_hit(k))
+        {
+            int tx = widget_x[k], w = widgets_w;
+            if (mouse_in(tx + w - 42, widget_y[k] + 16, 26, 26))
+                return 499;
+            for (int i = 0; i < task_count; i++)
+                if (mouse_in(tx + 10, task_row_y(i), w - 20, TASK_ROW))
+                    return 400 + i * 3 + (mouse_in(tx + w - 44, task_row_y(i) + 5, 24, 24) ? 1 :
+                                          mouse_in(tx + 18, task_row_y(i), 30, TASK_ROW) ? 2 : 0);
+            return 498;
+        }
         return (widget_remove_hit(k) ? 50 : 40) + k;
     }
     return 0;
@@ -2160,11 +2993,21 @@ static void handle_event(struct event *e)
 
         struct window *w = &windows[app];
 
-        if (search_focused || picker_open)
+        if (menu_open >= 0)
         {
-            search_focused = 0;
-            picker_open = 0;
-            redraw_all();
+            set_menu(-1);
+            break;
+        }
+        if (search_focused || picker_open || task_adding)
+        {
+            close_search();
+            if (task_adding)
+                tasks_key('\n');
+            if (picker_open)
+            {
+                picker_open = 0;
+                redraw_all();
+            }
         }
 
         int before = top_window();
@@ -2177,6 +3020,13 @@ static void handle_event(struct event *e)
 
         int min_w, min_h;
         int can_resize = window_resizable(app, &min_w, &min_h);
+
+        if (mouse_y < w->y + TITLE_BAR && app == APP_SETTINGS && settings_title_hit(w))
+        {
+            app_event(app, e);
+            damage_window(app);
+            break;
+        }
 
         if (mouse_y < w->y + TITLE_BAR)
         {
@@ -2310,14 +3160,22 @@ static void handle_event(struct event *e)
             break;
         }
 
-        if (search_focused)
+        if (menu_open >= 0 && e->key == 27)
+            set_menu(-1);
+        else if (search_focused)
         {
             if (e->key == 27)
-                search_focused = 0;
+                close_search();
             else if (field_key(&search, e->key))
+            {
                 run_search();
-            redraw_background(dock_x - 10, dock_y - 10, dock_w + 20, dock_h + 20);
+                close_search();
+            }
+            else
+                damage(search.x, search.y, search.w, search.h);
         }
+        else if (task_adding)
+            tasks_key(e->key);
         else if (top_window() >= 0)
         {
             int app = top_window();
@@ -2379,6 +3237,19 @@ static void run_apps(void)
 
     proc_run_ready();
     sync_app_windows();
+    weather_poll();
+
+    /* An app started or ended: the dock shows the open ones. */
+    static int last_dock_n = -1;
+    int before = dock_n;
+    dock_build();
+    if (dock_n != before || last_dock_n < 0)
+    {
+        layout();
+        if (last_dock_n >= 0)
+            redraw_background(0, dock_y - 20, screen_width, screen_height - dock_y + 20);
+    }
+    last_dock_n = dock_n;
 
     /* Apps that redrew: just their windows. */
     unsigned int redrew = proc_take_dirty_mask();
@@ -2418,6 +3289,10 @@ void desktop_run(void)
 {
     unsigned int last_frame = 0;
 
+    weather_load_place();
+    tasks_loaded = 0;
+    task_adding = 0;
+    menu_open = -1;
     layout();
     refresh_date();
     calendar_year = today_year;
@@ -2471,8 +3346,9 @@ void desktop_run(void)
             clock_minute_shown = stamp;
             refresh_date();
             /* The clock in the top bar and the widgets: not the windows. */
-            redraw_background(0, 0, screen_width, 80);
-            redraw_background(widgets_x - 12, 80, widgets_w + 24, screen_height - 80);
+            redraw_background(0, 0, screen_width, MENU_H);
+            if (widget_x[WIDGET_DATE] >= 0 || widget_x[WIDGET_CLOCK] >= 0 || widget_x[WIDGET_CALENDAR] >= 0)
+                redraw_background(widgets_left - 12, MENU_H, screen_width - widgets_left + 12, dock_y - MENU_H);
         }
 
         /* At most ~50 frames a second while the mouse is moving. */

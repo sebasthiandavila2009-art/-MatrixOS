@@ -132,6 +132,7 @@ int hub_height(void);                       /* the Matrix Hub window's height fo
 void desktop_run(void);         /* returns when the user logs out */
 void desktop_request_redraw(void);
 void desktop_window_changed(int app);       /* a built-in window drew something new */
+void desktop_lock_screen(void);
 void desktop_logout(void);
 
 /* ---------- windows and apps ---------- */
@@ -176,6 +177,7 @@ void terminal_reset(void);
 
 void settings_draw(struct window *w);
 void settings_event(struct window *w, struct event *e);
+int settings_title_hit(struct window *w);      /* its search box, in the title bar */
 
 void hub_draw(struct window *w);
 void hub_event(struct window *w, struct event *e);

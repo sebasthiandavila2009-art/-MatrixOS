@@ -51,7 +51,9 @@ $(BUILD)/apps/start.o: apps/start.asm
 	@mkdir -p $(dir $@)
 	$(ASM) -f elf32 $< -o $@
 
-$(BUILD)/kernel/files.o: CFLAGS := $(filter-out -O2,$(CFLAGS)) -Os
+# Kernel parts that aren't speed-critical: built for size (the kernel image is limited).
+SIZE_SOURCES = files desktop terminal settings_app pki login editor webpages matrixfs account settings theme appicons net
+$(patsubst %,$(BUILD)/kernel/%.o,$(SIZE_SOURCES)): CFLAGS := $(filter-out -O2,$(CFLAGS)) -Os
 
 $(BUILD)/apps/%.o: apps/%.c apps/matrix.h include/matrix_abi.h
 	@mkdir -p $(dir $@)
@@ -187,7 +189,7 @@ $(BUILD)/boot.bin: boot/boot.asm $(BUILD)/kernel.bin
 # "make reset-disk" wipes everything.
 DISK_SECTORS = 278528
 
-$(IMAGE): $(BUILD)/boot.bin $(BUILD)/stage2.bin $(BUILD)/kernel.bin assets/wallpapers.bin assets/roots.bin assets/sounds.bin $(APP_BINS)
+$(IMAGE): $(BUILD)/boot.bin $(BUILD)/stage2.bin $(BUILD)/kernel.bin assets/wallpapers.bin $(BUILD)/Wallpapers.pack $(BUILD)/Icons.pack assets/roots.bin assets/sounds.bin $(APP_BINS)
 	@if [ ! -f $(IMAGE) ]; then \
 		dd if=/dev/zero of=$(IMAGE) bs=512 count=$(DISK_SECTORS) status=none; \
 	elif [ $$(wc -c < $(IMAGE)) -lt $$(( $(DISK_SECTORS) * 512 )) ]; then \
@@ -202,12 +204,28 @@ $(IMAGE): $(BUILD)/boot.bin $(BUILD)/stage2.bin $(BUILD)/kernel.bin assets/wallp
 	dd if=assets/roots.bin of=$(IMAGE) bs=512 seek=15360 conv=notrunc status=none
 	dd if=/dev/zero of=$(IMAGE) bs=512 seek=15616 count=768 conv=notrunc status=none
 	dd if=assets/sounds.bin of=$(IMAGE) bs=512 seek=15616 conv=notrunc status=none
-	@slot=0; for app in $(APP_BINS); do \
+	@python3 tools/mfs.py mkdir $(IMAGE) /System >/dev/null 2>&1; \
+	python3 tools/mfs.py mkdir $(IMAGE) /System/Apps >/dev/null 2>&1; \
+	slot=0; for app in $(APP_BINS); do \
 		dd if=/dev/zero of=$(IMAGE) bs=512 seek=$$(( $(APP_SLOT_SECTOR) + slot * 256 )) count=256 conv=notrunc status=none; \
-		dd if=$$app of=$(IMAGE) bs=512 seek=$$(( $(APP_SLOT_SECTOR) + slot * 256 )) conv=notrunc status=none; \
+		if [ $$(wc -c < $$app) -le 131072 ]; then \
+			dd if=$$app of=$(IMAGE) bs=512 seek=$$(( $(APP_SLOT_SECTOR) + slot * 256 )) conv=notrunc status=none; \
+		else \
+			name=$$(basename $$app .app); \
+			python3 tools/mfs.py put $(IMAGE) $$app /System/Apps/$$(echo $$name | cut -c1 | tr a-z A-Z)$$(echo $$name | cut -c2-).app >/dev/null; \
+		fi; \
 		slot=$$((slot + 1)); \
 	done
+	@python3 tools/mfs.py put $(IMAGE) $(BUILD)/Wallpapers.pack /System/Wallpapers.pack >/dev/null 2>&1 || echo "(start MatrixOS once, then make again to add /System/Wallpapers.pack)"
+	@python3 tools/mfs.py put $(IMAGE) $(BUILD)/Icons.pack /System/Icons.pack >/dev/null 2>&1 || echo "(start MatrixOS once, then make again to add /System/Icons.pack)"
 	@echo "Built $(IMAGE)"
+
+# The sharp wallpapers and the app icons live in MatrixFS (/System).
+$(BUILD)/Wallpapers.pack: tools/make_wallpapers.py $(wildcard assets/wallpapers/*.jpg)
+	python3 tools/make_wallpapers.py --hd-only
+
+$(BUILD)/Icons.pack: tools/make_icon_pack.py $(wildcard assets/icons/*.png)
+	python3 tools/make_icon_pack.py
 
 # Sound: a Sound Blaster 16 card. AUDIO picks QEMU's audio backend:
 # dsound (Windows), coreaudio (macOS), pa or alsa (Linux).

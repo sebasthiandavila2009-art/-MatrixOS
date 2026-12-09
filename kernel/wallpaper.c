@@ -1,10 +1,11 @@
 /*
  * MatrixOS wallpapers
  *
- * The wallpaper pack (assets/wallpapers.bin, made by
- * tools/make_wallpapers.py) is written to the disk image at sector
- * WALLPAPER_SECTOR. Each wallpaper is stored at 800x450 and scaled
- * smoothly (bilinear) to the screen size when it's loaded.
+ * Wallpaper packs are made by tools/make_wallpapers.py. The sharp one
+ * (1280x720) is the file /System/Wallpapers.pack; a small copy
+ * (576x324) is written to the disk image at sector WALLPAPER_SECTOR and
+ * used when the file is missing. Pictures are scaled smoothly
+ * (bilinear) to the screen size when they're loaded.
  *
  * Without a disk, MatrixOS draws a plain night-blue gradient instead.
  */
@@ -32,6 +33,7 @@ static unsigned char header_sector[1024];       /* header may span 2 sectors */
 static struct pack_header *pack = (struct pack_header *)header_sector;
 static int pack_ok = 0;
 static int current = -1;
+static int pack_file = -1;          /* MatrixFS file of the sharp pack, or -1 */
 static unsigned int *screen_pixels = 0;
 static unsigned int *thumbs[MAX_WALLPAPERS];
 
@@ -39,11 +41,14 @@ static unsigned int *thumbs[MAX_WALLPAPERS];
 void wallpaper_accent(color_t *accent, color_t *glow)
 {
     static const struct { const char *name; color_t accent, glow; } themes[] = {
-        { "Blue",     0x2F7BFF, 0x5AA2FF },
-        { "Silver",   0x6E7F9E, 0xC9D3E6 },
-        { "Pink",     0xD6339A, 0xFF6CC8 },
-        { "Red",      0xD8283C, 0xFF5A6A },
-        { "Spectrum", 0x4F5DFF, 0x9A7BFF },
+        { "Iridescent Blue", 0x2F7BFF, 0x6FB0FF },
+        { "Blue Purple",     0x4C5BFF, 0x8E7BFF },
+        { "Emerald Green",   0x1FA855, 0x4BE07E },
+        { "Crimson Red",     0xD8283C, 0xFF5A4A },
+        { "Twilight",        0x6A56D8, 0xB08CFF },
+        { "Silver Dunes",    0x6E7F9E, 0xC9D3E6 },
+        { "Sunset Coast",    0xE0603A, 0xFF9A6A },
+        { "Ice White",       0x3E8EF0, 0x9CCBFF },
     };
     const char *name = current >= 0 ? wallpaper_name(current) : "";
 
@@ -92,6 +97,24 @@ const unsigned int *wallpaper_pixels(void)
 static unsigned int sectors_for(unsigned int bytes)
 {
     return (bytes + 511) / 512;
+}
+
+/* Read `count` sectors of the pack, starting `sector` sectors in. */
+static int pack_read(unsigned int sector, unsigned int count, void *buf)
+{
+    if (pack_file >= 0)
+        return matrixfs_read_at(pack_file, sector * 512, buf, count * 512) > 0;
+
+    return ata_read(WALLPAPER_SECTOR + sector, count, buf);
+}
+
+static int header_ok(void)
+{
+    return pack->magic[0] == 'M' && pack->magic[1] == 'X' &&
+           pack->magic[2] == 'W' && pack->magic[3] == 'P' &&
+           pack->version == 1 && pack->count > 0 && pack->count <= MAX_WALLPAPERS &&
+           pack->full_w <= 2048 && pack->full_h <= 2048 &&
+           pack->thumb_w == WALLPAPER_THUMB_W && pack->thumb_h == WALLPAPER_THUMB_H;
 }
 
 /* Night-blue gradient used when there's no wallpaper pack. */
@@ -183,8 +206,7 @@ static int load(int index)
     if (!raw)
         return 0;
 
-    if (!ata_read(WALLPAPER_SECTOR + pack->entries[index].full_sector,
-                  sectors_for(bytes), raw))
+    if (!pack_read(pack->entries[index].full_sector, sectors_for(bytes), raw))
     {
         kfree(raw);
         return 0;
@@ -204,16 +226,15 @@ void wallpaper_init(void)
         kernel_panic("NOT ENOUGH MEMORY FOR THE WALLPAPER", 0);
 
     pack_ok = 0;
+    pack_file = matrixfs_resolve(0, "/System/Wallpapers.pack");
 
-    if (ata_present() && ata_read(WALLPAPER_SECTOR, 2, header_sector) &&
-        pack->magic[0] == 'M' && pack->magic[1] == 'X' &&
-        pack->magic[2] == 'W' && pack->magic[3] == 'P' &&
-        pack->version == 1 && pack->count > 0 && pack->count <= MAX_WALLPAPERS &&
-        pack->full_w <= 2048 && pack->full_h <= 2048 &&
-        pack->thumb_w == WALLPAPER_THUMB_W && pack->thumb_h == WALLPAPER_THUMB_H)
-    {
+    if (pack_file >= 0 && !(matrixfs_read_at(pack_file, 0, header_sector, 1024) == 1024 && header_ok()))
+        pack_file = -1;
+
+    if (pack_file >= 0)
         pack_ok = 1;
-    }
+    else if (ata_present() && ata_read(WALLPAPER_SECTOR, 2, header_sector) && header_ok())
+        pack_ok = 1;
 
     int wanted = settings_get(SET_WALLPAPER);
 
@@ -257,8 +278,7 @@ const unsigned int *wallpaper_thumbnail(int index)
     unsigned int *px = kmalloc(WALLPAPER_THUMB_W * WALLPAPER_THUMB_H * 4);
 
     if (!raw || !px ||
-        !ata_read(WALLPAPER_SECTOR + pack->entries[index].thumb_sector,
-                  sectors_for(bytes), raw))
+        !pack_read(pack->entries[index].thumb_sector, sectors_for(bytes), raw))
     {
         kfree(raw);
         kfree(px);
@@ -312,7 +332,7 @@ static const unsigned int *full_picture(int index)
         full_cache = kmalloc(n * 4);
 
     if (!raw || !full_cache ||
-        !ata_read(WALLPAPER_SECTOR + pack->entries[index].full_sector, sectors_for(n * 3), raw))
+        !pack_read(pack->entries[index].full_sector, sectors_for(n * 3), raw))
     {
         kfree(raw);
         full_cache_index = -1;
