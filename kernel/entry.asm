@@ -1,5 +1,5 @@
 ; MatrixOS Kernel Entry
-; Version 0.7 - Zero BSS, then run on a stack above 1MB
+; Version 0.8 - Loaded at 1MB; a header tells stage 2 the kernel's size
 
 BITS 32
 
@@ -9,8 +9,17 @@ global _start
 extern kernel_main
 extern __bss_start
 extern __bss_end
+extern __image_size
 
 _start:
+    jmp short start32
+    nop
+    nop
+    ; The header stage 2 reads (bytes 4..11 of the kernel).
+    db 'MXKN'
+    dd __image_size
+
+start32:
     mov esp, 0x7C00             ; a temporary stack below the boot sector
     cld
 
@@ -30,8 +39,7 @@ _start:
     xor eax, eax
     rep stosd
 
-    ; The real kernel stack lives with the variables above 1MB, so the
-    ; kernel's code can use the memory up to 0x9E000.
+    ; The real kernel stack lives with the variables, after the kernel.
     mov esp, kernel_stack_top
     call kernel_main
 

@@ -164,13 +164,14 @@ $(BUILD)/stage2.bin: boot/stage2.asm
 
 # The boot sector is told how many sectors to load (stage 2 + kernel)
 # from the real size of kernel.bin, so it can never fall out of sync.
-# The boot sector always loads the most it can (1140 sectors), so a kernel
-# that grows never gets cut short by an old boot sector.
+# The boot sector loads stage 2; stage 2 reads the kernel's size from
+# its header and loads it to 1MB. The kernel sits on the disk from sector 5
+# up to the wallpapers at sector 2048.
 $(BUILD)/boot.bin: boot/boot.asm $(BUILD)/kernel.bin
 	@mkdir -p $(dir $@)
-	@test $$(( $(STAGE2_SECTORS) + ( $$(wc -c < $(BUILD)/kernel.bin) + 511 ) / 512 )) -le 1140 || \
-		{ echo "Kernel too large for the bootloader (max 1140 sectors with stage 2)"; exit 1; }
-	$(ASM) -f bin -DLOAD_SECTORS=1140 boot/boot.asm -o $@
+	@test $$(( 1 + $(STAGE2_SECTORS) + ( $$(wc -c < $(BUILD)/kernel.bin) + 511 ) / 512 )) -le 2048 || \
+		{ echo "Kernel too large for its place on the disk (sectors 5-2047)"; exit 1; }
+	$(ASM) -f bin -DLOAD_SECTORS=$(STAGE2_SECTORS) boot/boot.asm -o $@
 
 # The image is a 16MB hard disk:
 #   sector 0          boot sector

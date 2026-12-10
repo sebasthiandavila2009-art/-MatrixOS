@@ -1,16 +1,16 @@
 /*
  * MatrixOS kernel linker script
  *
- * The boot sector loads stage 2 (2KB) and the kernel together to
- * physical 0x10000. Stage 2 jumps to the kernel's first byte at
- * 0x10800, so entry.asm's .text.entry section must come first.
+ * Stage 2 loads the kernel to physical 1MB (0x100000) and jumps to its
+ * first byte, so entry.asm's .text.entry section must come first. Its
+ * header tells stage 2 how big the kernel is (__image_size).
  */
 
 ENTRY(_start)
 
 SECTIONS
 {
-    . = 0x10800;
+    . = 0x100000;
 
     .text : {
         *(.text.entry)
@@ -26,15 +26,15 @@ SECTIONS
     }
 
     __image_end = .;
+    __image_size = __image_end - 0x100000;
 
     /*
-     * .bss is NOT stored in kernel.bin. It lives at 1MB (above the BIOS
-     * area), so it doesn't take room from the kernel's code below 0x90000.
-     * entry.asm turns on A20 and zeroes [__bss_start, __bss_end) before
-     * calling kernel_main, so C globals really start at 0. The heap
-     * (memory.c) starts after it.
+     * .bss is NOT stored in kernel.bin: it follows the kernel in memory.
+     * entry.asm zeroes [__bss_start, __bss_end) before calling
+     * kernel_main, so C globals really start at 0. The heap (memory.c)
+     * starts after it.
      */
-    .bss 0x100000 (NOLOAD) : {
+    .bss ALIGN(4096) (NOLOAD) : {
         __bss_start = .;
         *(.bss .bss.*)
         *(COMMON)
@@ -49,7 +49,7 @@ SECTIONS
     }
 }
 
-/* The kernel image must stay below 0x9E800 (the boot sector loads at
-   most 1140 sectors from 0x10000; the BIOS data area starts at 0x9FC00). */
-ASSERT(__image_end < 0x9E800, "MatrixOS kernel is too large")
-ASSERT(__bss_end < 0x180000, "MatrixOS kernel variables (bss) are too large")
+/* Stage 2 copies the kernel up in pieces; keep it (and its variables)
+   well clear of the heap and the app window. */
+ASSERT(__image_size < 0x800000, "MatrixOS kernel is too large (8MB)")
+ASSERT(__bss_end < 0x1000000, "MatrixOS kernel variables (bss) are too large")

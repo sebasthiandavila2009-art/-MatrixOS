@@ -1,14 +1,15 @@
 ; MatrixOS Boot Sector
-; Version 7.0 - Loads stage 2 + kernel
+; Version 8.0 - Loads stage 2 (which loads the kernel to 1MB)
 ;
 ; The BIOS loads this 512-byte sector to 0x7C00. It:
 ;   1. Sets up segments and a stack.
 ;   2. Asks the BIOS for the boot drive's geometry (works for floppies,
 ;      hard disks and USB sticks).
-;   3. Loads stage 2 and the kernel (LOAD_SECTORS sectors, starting at
-;      sector 1) to physical 0x10000, one sector at a time.
+;   3. Loads stage 2 (LOAD_SECTORS sectors, starting at sector 1) to
+;      physical 0x10000, one sector at a time.
 ;   4. Jumps to stage 2 (boot/stage2.asm), still in 16-bit real mode.
-;      Stage 2 does the rest: A20, memory map, graphics mode, 32-bit mode.
+;      Stage 2 does the rest: A20, memory map, loading the kernel to 1MB,
+;      graphics mode, 32-bit mode.
 
 BITS 16
 ORG 0x7C00
@@ -19,10 +20,8 @@ LOAD_SEGMENT    equ 0x1000              ; 0x1000:0000 = physical 0x10000
     %error "LOAD_SECTORS not defined - build with the Makefile"
 %endif
 
-; Stage 2 + kernel must fit between 0x10000 and 0x9E800 (just below the
-; BIOS's extended data area at 0x9FC00).
-%if LOAD_SECTORS > 1140
-    %error "Kernel too large for the bootloader (max 1140 sectors)"
+%if LOAD_SECTORS > 64
+    %error "Stage 2 is too large"
 %endif
 
 ; ----------------------------------------
