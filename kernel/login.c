@@ -146,6 +146,11 @@ struct form
  * Run a form until it's submitted (Enter on the last field, or the
  * button). Returns 1 on submit.
  */
+#ifdef KBD_DEBUG
+static unsigned int login_keys_seen;
+static unsigned char login_last_keys[4];
+#endif
+
 static int form_run(struct form *f)
 {
     int redraw = 1;
@@ -191,6 +196,10 @@ static int form_run(struct form *f)
             else if (e.type == EVENT_KEY)
             {
                 redraw = 1;
+#ifdef KBD_DEBUG
+                login_keys_seen++;
+                login_last_keys[login_keys_seen % 4] = (unsigned char)e.key;
+#endif
 
                 if (e.key == '\t')
                     f->focus = (f->focus + 1) % f->count;
@@ -215,9 +224,44 @@ static int form_run(struct form *f)
             redraw = 1;
         }
 
+#ifdef KBD_DEBUG
+        {
+            static unsigned int next_dbg;
+            if (timer_ticks() >= next_dbg)
+            {
+                next_dbg = timer_ticks() + TIMER_HZ / 2;
+                redraw = 1;
+            }
+        }
+#endif
         if (redraw)
         {
             f->draw(f);
+#ifdef KBD_DEBUG
+            {
+                char dbg[300], n[12];
+                keyboard_debug(dbg, sizeof(dbg));
+                str_append(dbg, " seen ", sizeof(dbg));
+                str_number(n, login_keys_seen);
+                str_append(dbg, n, sizeof(dbg));
+                str_append(dbg, " keys", sizeof(dbg));
+                for (int k = 1; k <= 4; k++)
+                {
+                    unsigned char c = login_last_keys[(login_keys_seen + k) % 4];
+                    str_append(dbg, " ", sizeof(dbg));
+                    str_number(n, c);
+                    str_append(dbg, n, sizeof(dbg));
+                }
+                str_append(dbg, " len ", sizeof(dbg));
+                str_number(n, (unsigned int)str_len(f->fields[f->focus].text));
+                str_append(dbg, n, sizeof(dbg));
+                str_append(dbg, " focus ", sizeof(dbg));
+                str_number(n, (unsigned int)f->focus);
+                str_append(dbg, n, sizeof(dbg));
+                gfx_fill(0, screen_height - 30, screen_width, 30, 0);
+                gfx_text(&font_ui, 10, screen_height - 26, dbg, 0xFFFF66);
+            }
+#endif
             graphics_present();
             redraw = 0;
         }

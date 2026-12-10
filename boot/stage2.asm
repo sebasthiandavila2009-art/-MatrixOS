@@ -1,5 +1,5 @@
 ; MatrixOS Stage 2
-; Version 1.0
+; Version 2.0
 ;
 ; Loaded by the boot sector to physical 0x10000 and started in 16-bit
 ; real mode (CS = 0x1000). With room to spare it does everything that
@@ -7,18 +7,23 @@
 ;
 ;   1. Turns on the A20 line (memory above 1MB).
 ;   2. Asks the BIOS for the memory map (E820)      -> BOOT_INFO
-;   3. Finds and sets a VESA graphics mode, best first:
+;   3. Loads the kernel (from sector 5) to 1MB: 32KB at a time into low
+;      memory, each piece copied up by the BIOS (INT 15h AH=87). The
+;      kernel's first sector says how big it is ('MXKN' + size).
+;   4. Finds and sets a VESA graphics mode, best first:
 ;        1280x720, 1024x768, 800x600, each in 32-bit colour before 24-bit
 ;      and records the framebuffer details           -> VIDEO_INFO
-;   4. Enters 32-bit protected mode and jumps to the kernel, which
-;      starts right after this stage at KERNEL_ADDRESS.
+;   5. Enters 32-bit protected mode and jumps to the kernel at 1MB.
 
 BITS 16
 ORG 0
 
 STAGE2_BASE     equ 0x10000
-STAGE2_SIZE     equ 2048                  ; 4 sectors; kernel follows
-KERNEL_ADDRESS  equ STAGE2_BASE + STAGE2_SIZE
+STAGE2_SIZE     equ 2048                  ; 4 sectors; kernel follows on disk
+KERNEL_SECTOR   equ 5                     ; boot sector + stage 2 come first
+KERNEL_ADDRESS  equ 0x100000              ; 1MB
+BUFFER_SEGMENT  equ 0x2000                ; 0x20000: where pieces are read
+CHUNK           equ 64                    ; sectors per piece (32KB)
 STACK_TOP       equ 0x7C00                ; the kernel moves to its own stack
 
 BOOT_INFO       equ 0x8000                ; E820 map (see kernel/memory.c)
@@ -90,7 +95,13 @@ start:
 .e820_done:
 
     ; ========================================
-    ; 3. VESA graphics
+    ; 3. The kernel, to 1MB
+    ; ========================================
+
+    call load_kernel
+
+    ; ========================================
+    ; 4. VESA graphics
     ; ========================================
 
     xor ax, ax
@@ -198,7 +209,7 @@ no_vesa:
     jmp .hang
 
     ; ========================================
-    ; 4. 32-bit protected mode
+    ; 5. 32-bit protected mode
     ; ========================================
 
 enter_protected_mode:
@@ -227,6 +238,172 @@ protected_mode:
     jmp eax
 
 BITS 16
+
+;
+; ----------------------------------------
+; Loading the kernel
+; ----------------------------------------
+
+load_kernel:
+    ; The drive's shape, for BIOSes without LBA reads (CHS fallback).
+    mov ah, 0x08
+    mov dl, [boot_drive]
+    push es
+    xor di, di
+    mov es, di
+    int 0x13
+    pop es
+    jc .shape_known
+    and cx, 0x3F
+    jz .shape_known
+    mov [sectors_per_track], cx
+    movzx ax, dh
+    inc ax
+    mov [head_count], ax
+.shape_known:
+
+    ; The kernel's first sector: 'MXKN' and its size at bytes 4..11.
+    mov dword [lba], KERNEL_SECTOR
+    mov word [count], 1
+    call read_piece
+    jc disk_error
+
+    push es
+    mov ax, BUFFER_SEGMENT
+    mov es, ax
+    cmp dword [es:4], 'MXKN'
+    jne .bad
+    mov eax, [es:8]
+    pop es
+
+    add eax, 511
+    shr eax, 9
+    mov [sectors_left], eax
+    mov dword [destination], KERNEL_ADDRESS
+
+.next:
+    mov eax, [sectors_left]
+    test eax, eax
+    jz .done
+    cmp eax, CHUNK
+    jbe .size_ok
+    mov eax, CHUNK
+.size_ok:
+    mov [count], ax
+    call read_piece
+    jc disk_error
+
+    ; Copy it up: INT 15h AH=87 moves CX words, using the table at ES:SI.
+    mov eax, [destination]
+    mov [move_table + 0x18 + 2], ax
+    shr eax, 16
+    mov [move_table + 0x18 + 4], al
+    mov [move_table + 0x18 + 7], ah
+    mov cx, [count]
+    shl cx, 8                             ; sectors -> 16-bit words
+    push es
+    push ds
+    pop es
+    mov si, move_table
+    mov ah, 0x87
+    int 0x15
+    pop es
+    jc copy_error
+
+    movzx eax, word [count]
+    add [lba], eax
+    sub [sectors_left], eax
+    shl eax, 9
+    add [destination], eax
+    jmp .next
+
+.bad:
+    pop es
+    mov si, msg_no_kernel
+    jmp print_and_hang
+.done:
+    ret
+
+; Read [count] sectors from sector [lba] to BUFFER_SEGMENT:0. CF on error.
+read_piece:
+    pushad
+    mov ax, [count]
+    mov [dap + 2], ax
+    mov eax, [lba]
+    mov [dap + 8], eax
+    mov si, dap
+    mov ah, 0x42
+    mov dl, [boot_drive]
+    int 0x13
+    jnc .ok
+
+    ; No LBA reads: one sector at a time with cylinder/head/sector.
+    push es
+    mov ax, BUFFER_SEGMENT
+    mov es, ax
+    xor bx, bx
+    mov eax, [lba]
+    mov di, [count]
+.sector:
+    push eax
+    xor edx, edx
+    movzx ecx, word [sectors_per_track]
+    div ecx                               ; eax = track, edx = sector - 1
+    mov cl, dl
+    inc cl
+    xor edx, edx
+    movzx esi, word [head_count]
+    div esi                               ; eax = cylinder, edx = head
+    mov dh, dl
+    mov ch, al
+    shl ah, 6
+    or cl, ah
+    mov dl, [boot_drive]
+    mov bp, 3                             ; tries
+.retry:
+    mov ax, 0x0201
+    int 0x13
+    jnc .sector_ok
+    xor ah, ah
+    int 0x13                              ; reset the drive, try again
+    dec bp
+    jnz .retry
+    pop eax
+    pop es
+    popad
+    stc
+    ret
+.sector_ok:
+    pop eax
+    inc eax
+    add bx, 512
+    dec di
+    jnz .sector
+    pop es
+.ok:
+    popad
+    clc
+    ret
+
+disk_error:
+    mov si, msg_disk_error
+    jmp print_and_hang
+copy_error:
+    mov si, msg_copy_error
+    jmp print_and_hang
+
+print_and_hang:
+    lodsb
+    test al, al
+    jz .hang
+    mov ah, 0x0E
+    xor bh, bh
+    int 0x10
+    jmp print_and_hang
+.hang:
+    cli
+    hlt
+    jmp .hang
 
 ; ========================================
 ; GDT - flat 4GB code and data segments
@@ -269,6 +446,32 @@ want_bpp        dw 0
 mode_number     dw 0
 list_pointer    dw 0
 boot_drive      db 0
+sectors_per_track dw 63
+head_count      dw 255
+count           dw 0
+lba             dd 0
+sectors_left    dd 0
+destination     dd 0
+
+align 4
+dap:                                      ; INT 13h AH=42 disk address packet
+    db 16, 0
+    dw 0                                  ; sectors
+    dw 0, BUFFER_SEGMENT                  ; offset, segment
+    dq 0                                  ; first sector
+
+align 8
+move_table:                               ; INT 15h AH=87: 6 descriptors
+    times 16 db 0                         ; (dummy, table: the BIOS fills)
+    dw 0xFFFF, 0x0000                     ; from: 0x20000
+    db 0x02, 0x93, 0x00, 0x00
+    dw 0xFFFF, 0x0000                     ; to: filled in for each piece
+    db 0x00, 0x93, 0x00, 0x00
+    times 16 db 0                         ; (BIOS code and stack)
+
+msg_no_kernel   db 'MatrixOS: the kernel is missing from the disk.', 13, 10, 0
+msg_disk_error  db 'MatrixOS: could not read the kernel from the disk.', 13, 10, 0
+msg_copy_error  db 'MatrixOS: could not copy the kernel to 1MB.', 13, 10, 0
 
 msg_no_vesa     db 'MatrixOS needs a VESA 2.0 graphics card.', 13, 10, 0
 

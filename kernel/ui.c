@@ -62,6 +62,7 @@ int ui_next_event(struct event *e)
     }
 
     pending_count = pending_next = 0;
+    keyboard_watch();
 
     if (mouse_get_packet(&dx, &dy, &dz, &buttons))
     {
