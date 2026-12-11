@@ -22,6 +22,10 @@
 #include "matrix.h"
 #include "webdom.h"
 
+/* For webdom.c (document.cookie), which doesn't see the system calls. */
+int web_cookie_get(const char *url, char *out, int size) { return cookie_get(url, out, size); }
+void web_cookie_set(const char *url, const char *line) { cookie_set(url, line); }
+
 APP_WITH_MEMORY("Web", APP_ICON_WEB, 32);
 void heap_init(void *memory, unsigned int bytes);
 

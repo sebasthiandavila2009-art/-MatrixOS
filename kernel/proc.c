@@ -1206,6 +1206,29 @@ void syscall_dispatch(struct interrupt_frame *f)
         sound_stream_stop(current + 1);
         break;
 
+    case SYS_COOKIE_GET:
+    {
+        static char url[512], out[4096];
+        result = 0;
+        if (!user_string(a, url, sizeof(url)) || c <= 0 || !user_range(b, c))
+            break;
+        result = cookies_for_url(url, out, (int)c < (int)sizeof(out) ? (int)c : (int)sizeof(out));
+        for (int k = 0; k <= result && k < (int)c; k++)
+            ((char *)b)[k] = out[k];
+        break;
+    }
+
+    case SYS_COOKIE_SET:
+    {
+        static char url[512], line[1024];
+        result = -1;
+        if (!user_string(a, url, sizeof(url)) || !user_string(b, line, sizeof(line)))
+            break;
+        cookies_set_for_url(url, line);
+        result = 0;
+        break;
+    }
+
     case SYS_NET_SECURITY:
     {
         char why[96];

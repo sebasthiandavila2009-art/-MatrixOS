@@ -133,6 +133,15 @@ void power_restart(void);
 void serial_init(void);                         /* COM1 log (drivers/serial.c) */
 void serial_write(const char *text);
 
+/* Website cookies (kernel/cookies.c) */
+void cookies_set(const char *host, const char *path, int secure, const char *line, int from_script);
+int cookies_header(const char *host, const char *path, int secure, int for_script, char *out, int max);
+void cookies_tick(void);
+void cookies_clear(void);
+int cookies_count(void);
+int cookies_for_url(const char *url, char *out, int max);     /* document.cookie */
+void cookies_set_for_url(const char *url, const char *line);
+
 int nic_init(void);
 int nic_present(void);
 const char *nic_name(void);

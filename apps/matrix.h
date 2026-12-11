@@ -140,6 +140,10 @@ static inline void picture(const u32 *pixels, int sw, int sh, int x, int y, int 
 
 /* https: 1 = the site is who it says (reason: the authority that vouched for it),
    0 = couldn't be confirmed (reason: why), -1 = not https */
+static inline int cookie_get(const char *url, char *out, int size)
+{ return syscall5(SYS_COOKIE_GET, (u32)url, (u32)out, size, 0, 0); }
+static inline int cookie_set(const char *url, const char *line)
+{ return syscall5(SYS_COOKIE_SET, (u32)url, (u32)line, 0, 0, 0); }
 static inline int net_security(int id, char *reason, int size)
 { return syscall5(SYS_NET_SECURITY, id, (u32)reason, size, 0, 0); }
 

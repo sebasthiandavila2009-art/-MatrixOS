@@ -1364,6 +1364,19 @@ static void draw_page(struct area *a)
         gfx_text(&font_ui_bold, a->x + 76, y + 12, "Lock Screen", TEXT);
         gfx_text(&font_small, a->x + 76, y + 34, "Ask for your password before anyone can use MATRIX OS", TEXT_DIM);
         chevron(a->x + a->w - 30, y + ROW_H / 2, TEXT_DIM);
+        y += ROW_H + 8;
+        {
+            char text[64], num[12];
+            int n = cookies_count();
+            card(a->x, y, a->w, ROW_H);
+            draw_glyph(G_GLOBE, a->x + 24, y + (ROW_H - 30) / 2, 30, TEXT, theme.light ? 0xFFFFFF : 0x0E1A36);
+            gfx_text(&font_ui_bold, a->x + 76, y + 12, "Website data", TEXT);
+            str_number(num, (unsigned int)n);
+            str_copy(text, num, sizeof(text));
+            str_append(text, n == 1 ? " cookie: sites use them to keep you logged in" : " cookies: sites use them to keep you logged in", sizeof(text));
+            gfx_text(&font_small, a->x + 76, y + 34, text, TEXT_DIM);
+            ui_button(a->x + a->w - 120, y + (ROW_H - 34) / 2, 100, 34, "Clear", 0);
+        }
         y += ROW_H + 20;
         gfx_text(&font_small, a->x + 4, y, "Passwords are stored as a salted SHA-256 hash, never as text.", TEXT_DIM);
         break;
@@ -1548,6 +1561,8 @@ static int nav_press(struct window *w, struct area *a)
             open_section(SEC_ACCOUNT);
         else if (mouse_in(a->x, y + ROW_H + 8, a->w, ROW_H))
             desktop_lock_screen();
+        else if (mouse_in(a->x + a->w - 120, y + 2 * (ROW_H + 8) + (ROW_H - 34) / 2, 100, 34))
+            cookies_clear();
         break;
     }
     return 1;

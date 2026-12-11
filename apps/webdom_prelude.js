@@ -1077,18 +1077,10 @@ class Document extends Node {
     elementFromPoint() { return this.body; }
     elementsFromPoint() { return [this.body]; }
     exitFullscreen() { return Promise.resolve(); }
-    get cookie() { return Object.keys(cookies).map(k => k + '=' + cookies[k]).join('; '); }
-    set cookie(v) {
-        const first = String(v).split(';')[0];
-        const i = first.indexOf('=');
-        if (i <= 0) return;
-        const name = first.slice(0, i).trim(), value = first.slice(i + 1).trim();
-        if (/;\s*(max-age=0|expires=Thu, 01 Jan 1970)/i.test(v)) delete cookies[name];
-        else cookies[name] = value;
-    }
+    get cookie() { return M.cookieGet(); }
+    set cookie(v) { M.cookieSet(String(v)); }
     _parentTarget(ev) { return ev && ev.type === 'load' ? null : G; }
 }
-const cookies = {};
 
 const document = Object.create(Document.prototype);
 document._id = M.doc();
