@@ -68,6 +68,72 @@ static int fs_equal(const char *a, const char *b)
     return *a == 0 && *b == 0;
 }
 
+static int fs_length(const char *text)
+{
+    int length = 0;
+
+    if (!text)
+        return -1;
+
+    while (text[length])
+        length++;
+
+    return length;
+}
+
+static int fs_valid_name(const char *name)
+{
+    int length = fs_length(name);
+
+    if (length < 1 || length >= MATRIXFS_NAME_MAX)
+        return 0;
+
+    for (int i = 0; i < length; i++)
+    {
+        if (name[i] == '/')
+            return 0;
+    }
+
+    return 1;
+}
+
+/* Parent names are used as directory identifiers in this small FS. */
+static int fs_valid_parent(const char *parent)
+{
+    if (!parent)
+        return 0;
+
+    if (fs_equal(parent, "/"))
+        return 1;
+
+    if (!fs_valid_name(parent))
+        return 0;
+
+    for (int i = 0; i < MATRIXFS_MAX_FILES; i++)
+    {
+        if (matrixfs_entries[i].used &&
+            matrixfs_entries[i].directory &&
+            fs_equal(matrixfs_entries[i].name, parent))
+            return 1;
+    }
+
+    return 0;
+}
+
+static int fs_directory_name_exists(const char *name, int except_index)
+{
+    for (int i = 0; i < MATRIXFS_MAX_FILES; i++)
+    {
+        if (i != except_index &&
+            matrixfs_entries[i].used &&
+            matrixfs_entries[i].directory &&
+            fs_equal(matrixfs_entries[i].name, name))
+            return 1;
+    }
+
+    return 0;
+}
+
 
 /* ========================================
    Filesystem initialization
@@ -144,6 +210,9 @@ int matrixfs_find(const char *parent, const char *name)
 
     matrixfs_init();
 
+    if (!parent || !name)
+        return -1;
+
     for (i = 0; i < MATRIXFS_MAX_FILES; i++)
     {
         if (!matrixfs_entries[i].used)
@@ -193,7 +262,7 @@ int matrixfs_create_file(
 
     matrixfs_init();
 
-    if (!name || !name[0])
+    if (!fs_valid_name(name) || !fs_valid_parent(parent))
         return -1;
 
     if (matrixfs_find(parent, name) >= 0)
@@ -246,7 +315,11 @@ int matrixfs_create_directory(
 
     matrixfs_init();
 
-    if (!name || !name[0])
+    if (!fs_valid_name(name) || !fs_valid_parent(parent))
+        return -1;
+
+    /* Directory names double as parent identifiers; keep them unique. */
+    if (fs_directory_name_exists(name, -1))
         return -1;
 
     if (matrixfs_find(parent, name) >= 0)
@@ -292,6 +365,18 @@ int matrixfs_delete(int index)
     if (index <= 2)
         return 0;
 
+    if (matrixfs_entries[index].directory)
+    {
+        /* Never orphan children or make them unreachable. */
+        for (int i = 0; i < MATRIXFS_MAX_FILES; i++)
+        {
+            if (matrixfs_entries[i].used &&
+                fs_equal(matrixfs_entries[i].parent,
+                         matrixfs_entries[index].name))
+                return 0;
+        }
+    }
+
     matrixfs_entries[index].used = 0;
     matrixfs_entries[index].directory = 0;
     matrixfs_entries[index].size = 0;
@@ -321,23 +406,35 @@ int matrixfs_rename(
         return 0;
     }
 
-    if (!new_name || !new_name[0])
+    if (!fs_valid_name(new_name))
         return 0;
 
     if (index <= 2)
         return 0;
 
-    if (matrixfs_find(
-            matrixfs_entries[index].parent,
-            new_name) >= 0)
+    if (fs_equal(matrixfs_entries[index].name, new_name))
+        return 1;
+
+    if ((matrixfs_entries[index].directory &&
+         fs_directory_name_exists(new_name, index)) ||
+        matrixfs_find(matrixfs_entries[index].parent, new_name) >= 0)
     {
         return 0;
     }
 
-    fs_copy(
-        matrixfs_entries[index].name,
-        new_name
-    );
+    char old_name[MATRIXFS_NAME_MAX];
+    fs_copy(old_name, matrixfs_entries[index].name);
+    fs_copy(matrixfs_entries[index].name, new_name);
+
+    if (matrixfs_entries[index].directory)
+    {
+        for (int i = 0; i < MATRIXFS_MAX_FILES; i++)
+        {
+            if (matrixfs_entries[i].used &&
+                fs_equal(matrixfs_entries[i].parent, old_name))
+                fs_copy(matrixfs_entries[i].parent, new_name);
+        }
+    }
 
     return 1;
 }
@@ -465,6 +562,9 @@ int matrixfs_list(
     int i;
 
     matrixfs_init();
+
+    if (!parent || !results || max_results <= 0)
+        return 0;
 
     for (i = 0; i < MATRIXFS_MAX_FILES; i++)
     {

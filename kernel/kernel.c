@@ -299,6 +299,32 @@ static int files_viewed_entry = -1;
 static int files_click_armed = 0;
 static int files_selected_entry = -1;
 
+static int browser_open = 0;
+static int browser_section = 0;
+static int browser_tabs = 1;
+
+static int files_create_unique_folder(const char *parent)
+{
+    int entry = matrixfs_create_directory(parent, "NEWFOLDER");
+
+    if (entry >= 0)
+        return entry;
+
+    for (int suffix = 1; suffix <= 9; suffix++)
+    {
+        char name[11] = "NEWFOLDER";
+        int length = 9;
+        name[length++] = (char)('0' + suffix);
+        name[length] = 0;
+
+        entry = matrixfs_create_directory(parent, name);
+        if (entry >= 0)
+            return entry;
+    }
+
+    return -1;
+}
+
 static int terminal_open = 0;
 
 static int terminal_x = 25;
@@ -552,6 +578,130 @@ static void draw_files_close_button(void) {
     }
 }
 
+static void draw_browser_dot(int cx, int cy, int radius, unsigned char color)
+{
+    for (int y = -radius; y <= radius; y++)
+    {
+        for (int x = -radius; x <= radius; x++)
+        {
+            if (x * x + y * y <= radius * radius)
+                graphics_put_pixel(cx + x, cy + y, color);
+        }
+    }
+}
+
+static void draw_browser_window(void)
+{
+    if (!browser_open)
+        return;
+
+    /* A compact, 320x200 take on the Matrix Web reference. */
+    graphics_rectangle(2, 19, 316, 179, BLACK);
+    graphics_rectangle(3, 20, 314, 176, BLUE);
+    graphics_rectangle(3, 20, 314, 1, LIGHT_BLUE);
+    graphics_rectangle(3, 20, 1, 176, LIGHT_BLUE);
+    graphics_rectangle(316, 20, 1, 176, LIGHT_BLUE);
+    graphics_rectangle(3, 39, 314, 1, LIGHT_BLUE);
+
+    /* Browser title and tabs. */
+    draw_browser_dot(12, 30, 3, RED);
+    draw_browser_dot(22, 30, 3, 14);
+    draw_browser_dot(32, 30, 3, GREEN);
+    draw_text(43, 26, "M", LIGHT_BLUE);
+    draw_text(53, 26, "WEB", WHITE);
+    graphics_rectangle(83, 22, 77, 16, LIGHT_BLUE);
+    graphics_rectangle(84, 23, 75, 14, BLACK);
+    draw_text(89, 27, "NEW TAB", WHITE);
+    if (browser_tabs > 1)
+    {
+        graphics_rectangle(163, 22, 82, 16, GRAY);
+        graphics_rectangle(164, 23, 80, 14, BLACK);
+        draw_text(169, 27, "MATRIX OS", WHITE);
+    }
+    graphics_rectangle(251, 27, 9, 1, WHITE);
+    graphics_rectangle(255, 23, 1, 9, WHITE);
+    draw_browser_dot(306, 29, 3, RED);
+
+    /* Navigation and address bar. */
+    graphics_rectangle(7, 43, 35, 15, GRAY);
+    graphics_rectangle(8, 44, 33, 13, BLACK);
+    graphics_rectangle(18, 49, 9, 1, WHITE);
+    graphics_put_pixel(18, 49, WHITE);
+    graphics_put_pixel(21, 46, WHITE);
+    graphics_put_pixel(21, 52, WHITE);
+    graphics_rectangle(49, 43, 253, 15, LIGHT_BLUE);
+    graphics_rectangle(50, 44, 251, 13, BLACK);
+    draw_text(56, 48, "SEARCH OR ENTER A WEBSITE", WHITE);
+    graphics_rectangle(3, 61, 314, 1, LIGHT_BLUE);
+
+    /* Sidebar. */
+    graphics_rectangle(4, 62, 68, 133, BLACK);
+    graphics_rectangle(5, 63, 66, 131, BLUE);
+    if (browser_section == 0)
+        graphics_rectangle(7, 67, 62, 13, LIGHT_BLUE);
+    else if (browser_section == 1)
+        graphics_rectangle(7, 82, 62, 13, LIGHT_BLUE);
+    else if (browser_section == 2)
+        graphics_rectangle(7, 97, 62, 13, LIGHT_BLUE);
+    else if (browser_section == 3)
+        graphics_rectangle(7, 112, 62, 13, LIGHT_BLUE);
+    draw_text(12, 71, "HOME", WHITE);
+    draw_text(12, 86, "BOOKMARKS", WHITE);
+    draw_text(12, 101, "HISTORY", WHITE);
+    draw_text(12, 116, "DOWNLOADS", WHITE);
+    graphics_rectangle(8, 134, 59, 1, GRAY);
+    draw_text(11, 140, "TABS", LIGHT_BLUE);
+    draw_text(11, 153, "MATRIX OS", WHITE);
+
+    /* Main dashboard, with the blue glass look from the reference. */
+    graphics_rectangle(73, 63, 242, 131, BLACK);
+    graphics_rectangle(74, 64, 240, 129, BLUE);
+    graphics_rectangle(75, 65, 238, 1, LIGHT_BLUE);
+
+    /* Geometric M mark. */
+    graphics_rectangle(183, 73, 3, 21, WHITE);
+    graphics_rectangle(204, 73, 3, 21, WHITE);
+    graphics_put_pixel(187, 76, LIGHT_BLUE);
+    graphics_put_pixel(190, 79, LIGHT_BLUE);
+    graphics_put_pixel(193, 82, LIGHT_BLUE);
+    graphics_put_pixel(196, 79, LIGHT_BLUE);
+    graphics_put_pixel(199, 76, LIGHT_BLUE);
+    draw_text(163, 98, "MATRIX WEB", WHITE);
+
+    graphics_rectangle(91, 111, 204, 20, LIGHT_BLUE);
+    graphics_rectangle(93, 113, 200, 16, BLACK);
+    draw_text(102, 118, "SEARCH THE WEB", WHITE);
+
+    /* Quick sites. */
+    graphics_rectangle(88, 137, 42, 28, GRAY);
+    graphics_rectangle(89, 138, 40, 26, BLACK);
+    graphics_rectangle(135, 137, 42, 28, GRAY);
+    graphics_rectangle(136, 138, 40, 26, BLACK);
+    graphics_rectangle(182, 137, 42, 28, GRAY);
+    graphics_rectangle(183, 138, 40, 26, BLACK);
+    graphics_rectangle(229, 137, 42, 28, GRAY);
+    graphics_rectangle(230, 138, 40, 26, BLACK);
+    draw_text(104, 148, "YT", RED);
+    draw_text(150, 148, "IG", LIGHT_BLUE);
+    draw_text(197, 148, "G", GREEN);
+    draw_text(245, 148, "X", WHITE);
+    draw_text(88, 169, "YOUTUBE", WHITE);
+    draw_text(135, 169, "INSTAGRAM", WHITE);
+    draw_text(188, 169, "GMAIL", WHITE);
+    draw_text(237, 169, "MATRIX", WHITE);
+
+    /* Dashboard cards. */
+    graphics_rectangle(79, 180, 68, 12, LIGHT_BLUE);
+    graphics_rectangle(80, 181, 66, 10, BLACK);
+    graphics_rectangle(151, 180, 68, 12, LIGHT_BLUE);
+    graphics_rectangle(152, 181, 66, 10, BLACK);
+    graphics_rectangle(223, 180, 83, 12, LIGHT_BLUE);
+    graphics_rectangle(224, 181, 81, 10, BLACK);
+    draw_text(83, 183, "82 WEATHER", WHITE);
+    draw_text(155, 183, "QUICK LINK", WHITE);
+    draw_text(228, 183, "MATRIX NEWS", WHITE);
+}
+
 static void draw_folder_icon(int x, int y) {
     graphics_rectangle(x, y + 4, 18, 14, WHITE);
     graphics_rectangle(x + 3, y, 9, 5, WHITE);
@@ -661,7 +811,6 @@ static void draw_files_window(void)
     for (int i = 0; i < files_entry_count; i++)
     {
         int entry = files_entries[i];
-                        files_selected_entry = entry;
         int row_y = y + 43 + (i * 20);
 
         if (row_y + 12 >= y + FILES_HEIGHT - 28)
@@ -765,6 +914,19 @@ static void draw_files_icon(
         8,
         WHITE
     );
+}
+
+static void draw_web_icon(int x, int y)
+{
+    graphics_rectangle(x, y, 42, 32, BLACK);
+    graphics_rectangle(x + 2, y + 2, 38, 28, LIGHT_BLUE);
+    graphics_rectangle(x + 4, y + 4, 34, 24, BLUE);
+    graphics_rectangle(x + 8, y + 8, 2, 16, WHITE);
+    graphics_rectangle(x + 32, y + 8, 2, 16, WHITE);
+    graphics_put_pixel(x + 12, y + 10, WHITE);
+    graphics_put_pixel(x + 16, y + 14, WHITE);
+    graphics_put_pixel(x + 21, y + 14, WHITE);
+    graphics_put_pixel(x + 26, y + 10, WHITE);
 }
 
 static void draw_settings_icon(
@@ -997,34 +1159,42 @@ static void draw_desktop(void)
     );
 
     /* Icons. */
-    draw_terminal_icon(20, 35);
-    draw_files_icon(100, 35);
-    draw_settings_icon(180, 35);
-    draw_about_icon(260, 35);
+    draw_terminal_icon(10, 35);
+    draw_files_icon(70, 35);
+    draw_web_icon(130, 35);
+    draw_settings_icon(190, 35);
+    draw_about_icon(250, 35);
 
     draw_text(
-        20,
+        8,
         72,
         "TERMINAL",
         WHITE
     );
 
     draw_text(
-        104,
+        76,
         72,
         "FILES",
         WHITE
     );
 
     draw_text(
-        181,
+        139,
+        72,
+        "WEB",
+        WHITE
+    );
+
+    draw_text(
+        184,
         72,
         "SETTINGS",
         WHITE
     );
 
     draw_text(
-        266,
+        256,
         72,
         "ABOUT",
         WHITE
@@ -1048,6 +1218,7 @@ static void draw_desktop(void)
 
     draw_terminal_window();
     draw_files_window();
+    draw_browser_window();
 }
 
 
@@ -1175,6 +1346,33 @@ static void handle_mouse(void)
             files_click_armed = 1;
     }
 
+    /* The browser is a frontmost screen; clicks stay inside it. */
+    if (browser_open)
+    {
+        if (left_pressed)
+        {
+            if (mouse_x >= 298 && mouse_x <= 313 &&
+                mouse_y >= 21 && mouse_y <= 38)
+                browser_open = 0;
+            else if (mouse_x >= 247 && mouse_x <= 264 &&
+                     mouse_y >= 21 && mouse_y <= 38 && browser_tabs < 2)
+                browser_tabs = 2;
+            else if (mouse_x < 73 && mouse_y >= 67 && mouse_y < 128)
+            {
+                if (mouse_y < 82) browser_section = 0;
+                else if (mouse_y < 97) browser_section = 1;
+                else if (mouse_y < 112) browser_section = 2;
+                else browser_section = 3;
+            }
+
+            redraw_all();
+        }
+
+        previous_mouse_buttons = buttons;
+        mouse_buttons = buttons;
+        return;
+    }
+
     /*
      * =====================================================
      * FILES WINDOW
@@ -1274,6 +1472,7 @@ static void handle_mouse(void)
                 {
                     files_click_armed = 0;
                     files_current_dir = "/";
+                    files_selected_entry = -1;
                     files_viewing_file = 0;
                     files_viewed_entry = -1;
 
@@ -1328,16 +1527,9 @@ static void handle_mouse(void)
                 {
                     files_click_armed = 0;
 
-                    matrixfs_create_directory(
-                        files_current_dir,
-                        "NEWFOLDER"
+                    files_selected_entry = files_create_unique_folder(
+                        files_current_dir
                     );
-
-                    files_selected_entry =
-                        matrixfs_find(
-                            files_current_dir,
-                            "NEWFOLDER"
-                        );
 
                     redraw_all();
                 }
@@ -1400,11 +1592,14 @@ static void handle_mouse(void)
                          * Consume this press immediately.
                          */
                         files_click_armed = 0;
+                        files_selected_entry = entry;
 
                         if (matrixfs_is_directory(entry))
                         {
                             files_current_dir =
                                 matrixfs_name(entry);
+
+                            files_selected_entry = -1;
 
                             files_viewing_file = 0;
                             files_viewed_entry = -1;
@@ -1434,8 +1629,8 @@ static void handle_mouse(void)
     if (!files_open &&
         !terminal_open &&
         left_pressed &&
-        mouse_x >= 100 &&
-        mouse_x < 142 &&
+        mouse_x >= 70 &&
+        mouse_x < 112 &&
         mouse_y >= 35 &&
         mouse_y < 67)
     {
@@ -1447,6 +1642,21 @@ static void handle_mouse(void)
          */
         files_click_armed = 0;
 
+        redraw_all();
+    }
+
+    /* Open the browser from its desktop icon. */
+    if (!files_open &&
+        !terminal_open &&
+        left_pressed &&
+        mouse_x >= 130 &&
+        mouse_x < 172 &&
+        mouse_y >= 35 &&
+        mouse_y < 67)
+    {
+        browser_open = 1;
+        browser_section = 0;
+        browser_tabs = 1;
         redraw_all();
     }
 
@@ -1534,8 +1744,8 @@ static void handle_mouse(void)
     if (!files_open &&
         !terminal_open &&
         left_pressed &&
-        mouse_x >= 20 &&
-        mouse_x < 62 &&
+        mouse_x >= 10 &&
+        mouse_x < 52 &&
         mouse_y >= 35 &&
         mouse_y < 67)
     {
@@ -1567,6 +1777,9 @@ void kernel_main(void)
     mouse_init();
 
     terminal_open = 0;
+    browser_open = 0;
+    browser_section = 0;
+    browser_tabs = 1;
 
     files_open = 0;
     files_x = 45;
