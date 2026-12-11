@@ -1270,6 +1270,7 @@ static void cmd_history(void)
 static const char *const command_names[] = {
     "about", "apps", "calc", "cat", "cd", "clear", "cp", "date", "disk", "download",
     "echo", "exit", "find", "grep", "head", "help", "history", "kill", "logout",
+    "reboot", "shutdown",
     "ls", "mem", "mkdir", "mv", "net", "open", "ping", "play", "ps", "pwd", "rm",
     "run", "sound", "touch", "tree", "uptime", "wallpaper", "wc", "whoami", "write",
 };
@@ -1423,6 +1424,7 @@ static void run_command(void)
         print("Network:  net   ping HOST   download URL [NAME]", C_TEXT);
         print("Apps:     apps   run NAME   ps   kill NAME   play FILE   sound NAME", C_TEXT);
         print("Other:    calc SUM   history   about   clear   logout   exit", C_TEXT);
+        print("Power:    shutdown   reboot", C_TEXT);
         print("Tab finishes names, Up / Down bring back commands.", C_DIM);
     }
     else if (str_eq_nocase(command, "about"))
@@ -1645,6 +1647,8 @@ static void run_command(void)
     }
     else if (str_eq_nocase(command, "clear")) line_count = 0;
     else if (str_eq_nocase(command, "logout")) desktop_logout();
+    else if (str_eq_nocase(command, "shutdown")) power_off();
+    else if (str_eq_nocase(command, "reboot") || str_eq_nocase(command, "restart")) power_restart();
     else if (str_eq_nocase(command, "exit")) window_close(APP_TERMINAL);
     else say(command, ": unknown command (type help)", C_ERR);
 }

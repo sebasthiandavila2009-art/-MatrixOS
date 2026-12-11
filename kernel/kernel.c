@@ -21,6 +21,9 @@ void kernel_panic(const char *message, unsigned int code)
     char address[11] = "0x00000000";
 
     __asm__ volatile ("cli");
+    serial_write("MatrixOS stopped: ");
+    serial_write(message);
+    serial_write("\n");
 
     for (int i = 0; i < 8; i++)
         address[2 + i] = hex[(code >> (28 - i * 4)) & 0xF];
@@ -64,6 +67,8 @@ void kernel_main(void)
      * is set up first because it talks to the PS/2 controller by
      * polling.
      */
+    serial_init();
+    serial_write("MatrixOS " MATRIX_VERSION " starting\n");
     interrupts_init();
     timer_init();
     keyboard_init();

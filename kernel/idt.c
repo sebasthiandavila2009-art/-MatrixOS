@@ -33,7 +33,7 @@ struct idt_pointer
 static struct idt_entry idt[256];
 struct idt_pointer idt_descriptor;     /* used by idt_load in interrupts.asm */
 
-static irq_handler_t irq_handlers[16];
+static irq_handler_t irq_handlers[16][4];   /* PCI cards can share a line */
 
 extern unsigned int isr_stub_table[49];
 extern void idt_load(void);
@@ -90,8 +90,14 @@ static void pic_remap(void)
 
 void irq_install_handler(int irq, irq_handler_t handler)
 {
-    if (irq >= 0 && irq < 16)
-        irq_handlers[irq] = handler;
+    if (irq < 0 || irq >= 16)
+        return;
+    for (int i = 0; i < 4; i++)
+        if (!irq_handlers[irq][i] || irq_handlers[irq][i] == handler)
+        {
+            irq_handlers[irq][i] = handler;
+            return;
+        }
 }
 
 void irq_unmask(int irq)
@@ -157,8 +163,8 @@ void interrupt_dispatch(struct interrupt_frame *frame)
         }
     }
 
-    if (irq_handlers[irq])
-        irq_handlers[irq]();
+    for (int i = 0; i < 4 && irq_handlers[irq][i]; i++)
+        irq_handlers[irq][i]();
 
     if (irq >= 8)
         outb(PIC2_COMMAND, PIC_EOI);

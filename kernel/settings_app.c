@@ -1598,10 +1598,12 @@ static void draw_power(struct area *a)
     gfx_text(&font_ui_bold, a->x + 72, a->y + 62, "Plugged in", TEXT);
     gfx_text(&font_small, a->x + 72, a->y + 86, "This computer runs from the mains: the battery shows 100%.", TEXT_DIM);
 
-    ui_button(a->x, a->y + 150, 150, 38, "Lock Screen", 0);
-    ui_button(a->x + 162, a->y + 150, 150, 38, "Log Out", 0);
+    ui_button(a->x, a->y + 150, 150, 38, "Shut Down", 1);
+    ui_button(a->x + 162, a->y + 150, 150, 38, "Restart", 0);
+    ui_button(a->x + 324, a->y + 150, 150, 38, "Lock Screen", 0);
+    ui_button(a->x + 486, a->y + 150, 150, 38, "Log Out", 0);
     gfx_text(&font_small, a->x + 4, a->y + 206,
-             "To turn the computer off, log out and close the window (or press the power button).", TEXT_DIM);
+             "Shut Down turns the computer off (ACPI). Your files are already saved.", TEXT_DIM);
 }
 
 static void draw_multitask(struct area *a)
@@ -1823,8 +1825,12 @@ void settings_event(struct window *w, struct event *e)
 
     case SEC_POWER:
         if (mouse_in(a.x, a.y + 150, 150, 38))
-            desktop_lock_screen();
+            power_off();
         else if (mouse_in(a.x + 162, a.y + 150, 150, 38))
+            power_restart();
+        else if (mouse_in(a.x + 324, a.y + 150, 150, 38))
+            desktop_lock_screen();
+        else if (mouse_in(a.x + 486, a.y + 150, 150, 38))
             desktop_logout();
         break;
 

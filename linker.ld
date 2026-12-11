@@ -34,7 +34,7 @@ SECTIONS
      * kernel_main, so C globals really start at 0. The heap (memory.c)
      * starts after it.
      */
-    .bss ALIGN(4096) (NOLOAD) : {
+    .bss ALIGN(131072) (NOLOAD) : {      /* 128KB: the sound DMA buffer needs it */
         __bss_start = .;
         *(.bss .bss.*)
         *(COMMON)

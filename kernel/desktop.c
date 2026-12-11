@@ -1273,7 +1273,7 @@ static void dock_launch(int slot)
 enum { MENU_MATRIX, MENU_FILE, MENU_EDIT, MENU_VIEW, MENU_GO, MENU_WINDOW, MENU_HELP, MENU_COUNT };
 static const char *const menu_titles[MENU_COUNT] = { "", "File", "Edit", "View", "Go", "Window", "Help" };
 static const char *const menu_rows[MENU_COUNT][8] = {
-    { "About MATRIX OS", "System Settings...", "-", "Lock Screen", "Log Out", 0 },
+    { "About MATRIX OS", "System Settings...", "-", "Lock Screen", "Log Out", "-", "Restart", "Shut Down" },
     { "New Files Window", "New Terminal", "-", "Take Screenshot", "-", "Close Window", 0 },
     { "Search", "Edit Widgets", "-", "Change Wallpaper", 0 },
     { "Show Seconds", "Show Date", "-", "Next Wallpaper", 0 },
@@ -1517,6 +1517,8 @@ static void menu_action(int m, int row)
         else if (row == 1) window_open(APP_SETTINGS);
         else if (row == 3) lock_screen();
         else if (row == 4) logout_requested = 1;
+        else if (row == 6) power_restart();
+        else if (row == 7) power_off();
         break;
 
     case MENU_FILE:

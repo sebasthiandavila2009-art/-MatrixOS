@@ -128,6 +128,11 @@ int pci_find(unsigned short vendor, unsigned short device, int *bus, int *dev, i
 
 /* ---------- network (drivers/e1000.c, net.c) ---------- */
 
+void power_off(void);                          /* ACPI shut down (drivers/power.c) */
+void power_restart(void);
+void serial_init(void);                         /* COM1 log (drivers/serial.c) */
+void serial_write(const char *text);
+
 int nic_init(void);
 int nic_present(void);
 const char *nic_name(void);

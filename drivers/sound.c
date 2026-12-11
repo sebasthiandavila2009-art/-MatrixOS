@@ -10,8 +10,11 @@
  *     short fade in and out so notes don't click), and recorded system
  *     sounds (assets/sounds.bin, kept on the disk), up to 4 at once, and
  *     a stream of samples from an app (music: WAV, MP3).
+ *   - Intel AC'97 (QEMU: -device AC97; many real PCs from 2000-2010):
+ *     the same 16-bit stereo sound, by PCI bus mastering. Used when
+ *     there's no Sound Blaster.
  *   - PC speaker: the beeper every PC has. One note at a time, square
- *     wave, used when there's no Sound Blaster.
+ *     wave, used when there's no other sound card.
  *
  * Apps (and the system) hand over a list of notes per voice; the timer
  * steps through them 100 times a second, so playback keeps going while
@@ -43,7 +46,9 @@
 static short dma_buffer[HALF * 2] __attribute__((aligned(131072)));
 static int next_half = 0;
 
-static int sb16 = 0;
+static int sb16 = 0;                    /* real audio: a Sound Blaster 16 ... */
+static int ac97 = 0;                    /* ... or an AC'97 */
+#define AUDIO (sb16 || ac97)
 
 /* Turn interrupts off, and later back to how they were. */
 static unsigned int irq_off(void)
@@ -303,6 +308,154 @@ static void sb_start(void)
 }
 
 
+/* ---------- Intel AC'97 ---------- */
+
+#define AC_RESET        0x00                /* mixer (NAM) registers */
+#define AC_MASTER       0x02
+#define AC_PCM_OUT      0x18
+#define AC_EXT_ID       0x28
+#define AC_EXT_CTRL     0x2A
+#define AC_FRONT_RATE   0x2C
+
+#define PO_BDBAR        0x10                /* bus master (NABM): PCM out */
+#define PO_CIV          0x14
+#define PO_LVI          0x15
+#define PO_SR           0x16
+#define PO_CR           0x1B
+#define GLOB_CNT        0x2C
+#define GLOB_STA        0x30
+
+#define BDL_ENTRIES     32
+
+struct bdl_entry { unsigned int address; unsigned short samples, flags; };
+
+static unsigned short ac_mixer, ac_bus;     /* I/O ports */
+static int ac_irq;
+static struct bdl_entry ac_bdl[BDL_ENTRIES] __attribute__((aligned(8)));
+
+/* Entry i plays half (i & 1) of dma_buffer. Keep the "last valid" entry
+   one behind the current one, so the card never runs out. */
+static void ac_feed(void)
+{
+    unsigned char civ = inb(ac_bus + PO_CIV) & 31;
+    outb(ac_bus + PO_LVI, (civ + BDL_ENTRIES - 1) & 31);
+}
+
+static void ac_irq_handler(void)
+{
+    unsigned short status = inw(ac_bus + PO_SR);
+
+    if (!(status & 0x1C))
+        return;                                         /* not ours (shared line) */
+    outw(ac_bus + PO_SR, 0x1C);                         /* acknowledge */
+
+    if (!sb_running)
+        return;
+
+    if (quiet_ticks > TIMER_HZ)
+    {
+        outb(ac_bus + PO_CR, 0);                        /* stop */
+        sb_running = 0;
+        return;
+    }
+
+    /* The card moved on to entry CIV: fill the half it just finished. */
+    unsigned char civ = inb(ac_bus + PO_CIV) & 31;
+    render(dma_buffer + ((civ + 1) & 1) * HALF, HALF / 2);
+    ac_feed();
+}
+
+static int ac97_detect(void)
+{
+    static const unsigned short ids[][2] = {
+        { 0x8086, 0x2415 }, { 0x8086, 0x2425 }, { 0x8086, 0x2445 }, { 0x8086, 0x2485 },
+        { 0x8086, 0x24C5 }, { 0x8086, 0x24D5 }, { 0x8086, 0x266E }, { 0x8086, 0x27DE },
+    };
+    int bus, dev, fn, found = 0;
+
+    for (unsigned int i = 0; i < sizeof(ids) / sizeof(ids[0]) && !found; i++)
+        found = pci_find(ids[i][0], ids[i][1], &bus, &dev, &fn);
+    if (!found)
+        return 0;
+
+    unsigned int bar0 = pci_read(bus, dev, fn, 0x10), bar1 = pci_read(bus, dev, fn, 0x14);
+    if (!(bar0 & 1) || !(bar1 & 1))
+        return 0;                                       /* needs I/O ports */
+
+    ac_mixer = (unsigned short)(bar0 & 0xFFFC);
+    ac_bus = (unsigned short)(bar1 & 0xFFFC);
+    ac_irq = pci_read(bus, dev, fn, 0x3C) & 0xFF;
+
+    /* I/O and bus mastering on. */
+    pci_write(bus, dev, fn, 0x04, pci_read(bus, dev, fn, 0x04) | 0x5);
+
+    /* Wake the codec (cold reset off), wait for it to be ready. */
+    outl(ac_bus + GLOB_CNT, 0x2);
+    for (int i = 0; i < 100000 && !(inl(ac_bus + GLOB_STA) & 0x100); i++)
+        io_wait();
+
+    outw(ac_mixer + AC_RESET, 0);
+    outw(ac_mixer + AC_MASTER, 0x0000);                 /* loudest, not muted */
+    outw(ac_mixer + AC_PCM_OUT, 0x0808);
+
+    /* 44100 samples a second (variable rate), if the codec can. */
+    if (inw(ac_mixer + AC_EXT_ID) & 1)
+    {
+        outw(ac_mixer + AC_EXT_CTRL, inw(ac_mixer + AC_EXT_CTRL) | 1);
+        outw(ac_mixer + AC_FRONT_RATE, RATE);
+    }
+
+    for (int i = 0; i < BDL_ENTRIES; i++)
+    {
+        ac_bdl[i].address = (unsigned int)(dma_buffer + (i & 1) * HALF);
+        ac_bdl[i].samples = HALF;                       /* 16-bit samples */
+        ac_bdl[i].flags = 0x8000;                       /* interrupt when done */
+    }
+
+    outb(ac_bus + PO_CR, 0x02);                         /* reset the PCM out engine */
+    for (int i = 0; i < 1000 && (inb(ac_bus + PO_CR) & 0x02); i++)
+        io_wait();
+    outl(ac_bus + PO_BDBAR, (unsigned int)ac_bdl);
+
+    if (ac_irq > 0 && ac_irq < 16)
+    {
+        irq_install_handler(ac_irq, ac_irq_handler);
+        irq_unmask(ac_irq);
+    }
+    return 1;
+}
+
+static void ac97_start(void)
+{
+    if (sb_running)
+        return;
+
+    unsigned int flags = irq_off();
+
+    quiet_ticks = 0;
+    render(dma_buffer, HALF);                           /* both halves */
+
+    outb(ac_bus + PO_CR, 0x02);                         /* back to entry 0 */
+    for (int i = 0; i < 1000 && (inb(ac_bus + PO_CR) & 0x02); i++)
+        io_wait();
+    outl(ac_bus + PO_BDBAR, (unsigned int)ac_bdl);
+    outb(ac_bus + PO_LVI, BDL_ENTRIES - 1);
+    outw(ac_bus + PO_SR, 0x1C);
+    outb(ac_bus + PO_CR, 0x11);                         /* run, interrupt on each entry */
+
+    sb_running = 1;
+    irq_restore(flags);
+}
+
+/* Start whichever card there is. */
+static void audio_start(void)
+{
+    if (sb16)
+        sb_start();
+    else if (ac97)
+        ac97_start();
+}
+
 /* Load the recorded system sounds from the disk. */
 static void load_effects(void)
 {
@@ -349,6 +502,10 @@ void sound_init(void)
 
     ready = voices[SOUND_VOICES - 1].notes != 0;
     sb16 = sb_detect();
+    if (!AUDIO)
+        ac97 = ac97_detect();
+    if (ac97)
+        load_effects();
 
     if (sb16)
     {
@@ -366,7 +523,7 @@ void sound_init(void)
 
 const char *sound_device(void)
 {
-    return sb16 ? "Sound Blaster 16 (16-bit)" : "PC speaker";
+    return sb16 ? "Sound Blaster 16 (16-bit)" : ac97 ? "Intel AC'97" : "PC speaker";
 }
 
 int sound_play(int voice, const struct app_note *notes, int count, int owner)
@@ -390,11 +547,11 @@ int sound_play(int voice, const struct app_note *notes, int count, int owner)
     s->hz = 0;
     irq_restore(flags);
 
-    if (!count && !sb16)
+    if (!count && !AUDIO)
         speaker(0);
 
-    if (count && sb16)
-        sb_start();
+    if (count && AUDIO)
+        audio_start();
 
     return 1;
 }
@@ -479,14 +636,14 @@ void sound_tick(void)
     quiet_ticks = busy ? 0 : quiet_ticks + 1;
 
     /* The PC speaker can only play one note: the highest (the melody). */
-    if (!sb16)
+    if (!AUDIO)
         speaker(settings_get(SET_VOLUME) ? loudest : 0);
 }
 
 /* Play a recorded system sound by name ("app_open"). 1 = it's playing. */
 int sound_effect(const char *name)
 {
-    if (!sb16 || !settings_get(SET_SOUNDS))
+    if (!AUDIO || !settings_get(SET_SOUNDS))
         return 0;
 
     for (int i = 0; i < effect_count; i++)
@@ -511,7 +668,7 @@ int sound_effect(const char *name)
         quiet_ticks = 0;
         irq_restore(flags);
 
-        sb_start();
+        audio_start();
         return 1;
     }
     return 0;
@@ -559,7 +716,7 @@ void sound_chime(int which)
  */
 int sound_stream(const short *in, int count, int rate, int channels, int owner)
 {
-    if (!sb16 || count < 0 || count > 32768 || rate < 4000 || rate > 96000 ||
+    if (!AUDIO || count < 0 || count > 32768 || rate < 4000 || rate > 96000 ||
         (channels != 1 && channels != 2))
         return -1;
 
@@ -626,7 +783,7 @@ int sound_stream(const short *in, int count, int rate, int channels, int owner)
 
     stream_write = w;                       /* now the interrupt can play them */
     quiet_ticks = 0;
-    sb_start();
+    audio_start();
     return 1;
 }
 
