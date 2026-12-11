@@ -138,9 +138,11 @@ $(BUILD)/kernel/%.o: kernel/%.asm
 	@mkdir -p $(dir $@)
 	$(ASM) -f elf32 $< -o $@
 
+# -MMD: each .o also gets a .d list of the headers it used, so changing a
+# header (a struct in tls.h, say) rebuilds every file that uses it.
 $(BUILD)/%.o: %.c
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -c $< -o $@
+	$(CC) $(CFLAGS) -MMD -MP -c $< -o $@
 
 $(C_OBJECTS): include/matrixos.h include/ui.h
 
@@ -244,6 +246,8 @@ run: $(IMAGE)
 reset-disk:
 	rm -f $(IMAGE)
 	$(MAKE) $(IMAGE)
+
+-include $(shell find $(BUILD) -name '*.d' 2>/dev/null)
 
 clean:
 	rm -rf $(BUILD)

@@ -1,6 +1,12 @@
 /*
- * MatrixOS TLS 1.3 client (RFC 8446) - the "S" in HTTPS
+ * MatrixOS TLS client - the "S" in HTTPS
  *
+ * TLS 1.3 (RFC 8446), and TLS 1.2 (RFC 5246) for sites that don't speak
+ * 1.3 yet: ECDHE key exchange (X25519 or P-256), AES-128-GCM or
+ * ChaCha20-Poly1305, the extended master secret (RFC 7627), and the
+ * server's signature checked against its certificate.
+ *
+ * TLS 1.3:
  *   1. We send a ClientHello with a fresh X25519 public key.
  *   2. The server answers with its own key; both sides now share a
  *      secret, and everything after that is encrypted.
@@ -10,9 +16,7 @@
  *   4. From then on, web pages travel encrypted (ChaCha20-Poly1305 or
  *      AES-128-GCM, whichever the server picks).
  *
- * Not done yet: checking the certificate itself (that the key really
- * belongs to the site). The connection is private from anyone watching,
- * but a determined attacker in the middle could pretend to be the site.
+ * The certificate chain is checked in pki.c (against Mozilla's roots).
  */
 #include "../include/tls.h"
 
@@ -61,6 +65,8 @@ static void transcript_hash(struct tls *t, u8 out[32])
     sha256_final(&copy, out);
 }
 
+static int suite_chacha(int suite) { return suite == 0x1303 || suite == 0xCCA8 || suite == 0xCCA9; }
+
 static void key_iv(struct tls *t, const u8 secret[32], u8 *key, u8 *iv)
 {
     int key_len = t->suite == 0x1301 ? 16 : 32;
@@ -82,21 +88,58 @@ static void nonce_for(const u8 iv[12], unsigned long long seq, u8 out[12])
 
 static void send_record(struct tls *t, int type, const u8 *data, int length)
 {
-    u8 rec[5 + 1024 + 1 + 16];
+    u8 rec[5 + 8 + 1024 + 1 + 16];
 
     while (length > 0 || type != 23)
     {
         int n = length > 1024 ? 1024 : length;
 
-        if (!t->encrypted)
+        if (!t->enc_send)
         {
             rec[0] = (u8)type;
             rec[1] = 3;
-            rec[2] = 1;
+            rec[2] = t->v12 ? 3 : 1;
             rec[3] = (u8)(n >> 8);
             rec[4] = (u8)n;
             tcopy(rec + 5, data, n);
             t->send(t->ctx, rec, 5 + n);
+        }
+        else if (t->v12)
+        {
+            /* TLS 1.2: the type stays outside; AES-GCM sends 8 bytes of its nonce. */
+            u8 nonce[12], aad[13];
+            unsigned long long seq = t->c_seq++;
+            int explicit_len = suite_chacha(t->suite) ? 0 : 8, total = explicit_len + n + 16;
+
+            for (int i = 0; i < 8; i++)
+                aad[i] = (u8)(seq >> (56 - 8 * i));
+            aad[8] = (u8)type;
+            aad[9] = 3;
+            aad[10] = 3;
+            aad[11] = (u8)(n >> 8);
+            aad[12] = (u8)n;
+
+            rec[0] = (u8)type;
+            rec[1] = 3;
+            rec[2] = 3;
+            rec[3] = (u8)(total >> 8);
+            rec[4] = (u8)total;
+
+            if (explicit_len)
+            {
+                tcopy(nonce, t->c_iv, 4);
+                tcopy(nonce + 4, aad, 8);                   /* the sequence number */
+                tcopy(rec + 5, aad, 8);
+                tcopy(rec + 13, data, n);
+                aes128_gcm_seal(t->c_key, nonce, aad, 13, rec + 13, n);
+            }
+            else
+            {
+                nonce_for(t->c_iv, seq, nonce);
+                tcopy(rec + 5, data, n);
+                chacha20_poly1305_seal(t->c_key, nonce, aad, 13, rec + 5, n);
+            }
+            t->send(t->ctx, rec, 5 + total);
         }
         else
         {
@@ -133,7 +176,7 @@ static void put16(u8 *p, int v) { p[0] = (u8)(v >> 8); p[1] = (u8)v; }
 
 void tls_start(struct tls *t, const char *host, u8 *rec_buf, u8 *hs_buf)
 {
-    u8 hello[600];
+    u8 hello[700];
     int n = 0;
 
     t->state = TLS_HANDSHAKE;
@@ -147,6 +190,9 @@ void tls_start(struct tls *t, const char *host, u8 *rec_buf, u8 *hs_buf)
     t->cert_reason[0] = 0;
     t->c_seq = t->s_seq = 0;
     t->suite = 0;
+    t->v12 = t->ems = t->enc_send = t->enc_recv = 0;
+    t->group = 0;
+    t->have_pre_master = 0;
 
     int host_len = tlen(host);
     if (host_len > 127)
@@ -160,12 +206,17 @@ void tls_start(struct tls *t, const char *host, u8 *rec_buf, u8 *hs_buf)
     /* Handshake header filled in at the end. */
     n = 4;
     hello[n++] = 3; hello[n++] = 3;                     /* legacy version 1.2 */
-    tls_random(hello + n, 32); n += 32;                  /* random */
+    tls_random(t->client_random, 32);                    /* random */
+    tcopy(hello + n, t->client_random, 32); n += 32;
     hello[n++] = 32;                                     /* session id (for middleboxes) */
     tls_random(hello + n, 32); n += 32;
-    put16(hello + n, 4); n += 2;                         /* cipher suites */
-    put16(hello + n, 0x1303); n += 2;                    /* ChaCha20-Poly1305 */
-    put16(hello + n, 0x1301); n += 2;                    /* AES-128-GCM */
+    put16(hello + n, 12); n += 2;                        /* cipher suites */
+    put16(hello + n, 0x1303); n += 2;                    /* 1.3 ChaCha20-Poly1305 */
+    put16(hello + n, 0x1301); n += 2;                    /* 1.3 AES-128-GCM */
+    put16(hello + n, 0xC02B); n += 2;                    /* 1.2 ECDHE-ECDSA-AES128-GCM-SHA256 */
+    put16(hello + n, 0xC02F); n += 2;                    /* 1.2 ECDHE-RSA-AES128-GCM-SHA256 */
+    put16(hello + n, 0xCCA9); n += 2;                    /* 1.2 ECDHE-ECDSA-CHACHA20-POLY1305 */
+    put16(hello + n, 0xCCA8); n += 2;                    /* 1.2 ECDHE-RSA-CHACHA20-POLY1305 */
     hello[n++] = 1; hello[n++] = 0;                      /* no compression */
 
     int ext_start = n;
@@ -179,11 +230,25 @@ void tls_start(struct tls *t, const char *host, u8 *rec_buf, u8 *hs_buf)
     put16(hello + n, host_len); n += 2;
     tcopy(hello + n, host, host_len); n += host_len;
 
-    /* supported_groups: x25519 */
+    /* supported_groups: x25519, P-256 (P-256 for TLS 1.2 sites) */
     put16(hello + n, 10); n += 2;
+    put16(hello + n, 6); n += 2;
     put16(hello + n, 4); n += 2;
-    put16(hello + n, 2); n += 2;
     put16(hello + n, 0x001d); n += 2;
+    put16(hello + n, 0x0017); n += 2;
+
+    /* ec_point_formats: uncompressed (TLS 1.2) */
+    put16(hello + n, 11); n += 2;
+    put16(hello + n, 2); n += 2;
+    hello[n++] = 1;
+    hello[n++] = 0;
+
+    /* extended_master_secret, renegotiation_info (TLS 1.2) */
+    put16(hello + n, 23); n += 2;
+    put16(hello + n, 0); n += 2;
+    put16(hello + n, 0xFF01); n += 2;
+    put16(hello + n, 1); n += 2;
+    hello[n++] = 0;
 
     /* signature_algorithms */
     static const unsigned short sigs[] = {
@@ -206,11 +271,12 @@ void tls_start(struct tls *t, const char *host, u8 *rec_buf, u8 *hs_buf)
     hello[n++] = 8;
     tcopy(hello + n, "http/1.1", 8); n += 8;
 
-    /* supported_versions: TLS 1.3 */
+    /* supported_versions: TLS 1.3, then 1.2 */
     put16(hello + n, 43); n += 2;
-    put16(hello + n, 3); n += 2;
-    hello[n++] = 2;
+    put16(hello + n, 5); n += 2;
+    hello[n++] = 4;
     put16(hello + n, 0x0304); n += 2;
+    put16(hello + n, 0x0303); n += 2;
 
     /* psk_key_exchange_modes: psk_dhe_ke */
     put16(hello + n, 45); n += 2;
@@ -260,6 +326,7 @@ static void derive_handshake_keys(struct tls *t, const u8 shared[32])
     key_iv(t, t->s_hs, t->s_key, t->s_iv);
     t->c_seq = t->s_seq = 0;
     t->encrypted = 1;
+    t->enc_send = t->enc_recv = 1;
 }
 
 static void server_hello(struct tls *t, const u8 *m, int n)
@@ -286,6 +353,7 @@ static void server_hello(struct tls *t, const u8 *m, int n)
         return;
     }
 
+    tcopy(t->server_random, m + 2, 32);
     o += 1 + m[o];                                       /* session id */
     if (o + 3 > n)
         return fail(t, "The site sent a broken greeting.");
@@ -293,16 +361,11 @@ static void server_hello(struct tls *t, const u8 *m, int n)
     t->suite = m[o] << 8 | m[o + 1];
     o += 3;                                              /* suite + compression */
 
-    if (t->suite != 0x1301 && t->suite != 0x1303)
-        return fail(t, "The site picked encryption MatrixOS doesn't have.");
-
-    int version = 0x0303;
+    int version = m[0] << 8 | m[1];
     const u8 *their_key = 0;
+    int ems = 0;
 
-    if (o + 2 > n)
-        return fail(t, "This site only speaks an older kind of encryption (TLS 1.2).");
-
-    int ext_end = o + 2 + (m[o] << 8 | m[o + 1]);
+    int ext_end = o + 2 <= n ? o + 2 + (m[o] << 8 | m[o + 1]) : o;
     o += 2;
 
     while (o + 4 <= ext_end && ext_end <= n)
@@ -314,12 +377,37 @@ static void server_hello(struct tls *t, const u8 *m, int n)
             version = v[0] << 8 | v[1];
         if (type == 51 && len >= 4 && (v[0] << 8 | v[1]) == 0x001d && (v[2] << 8 | v[3]) == 32 && len >= 36)
             their_key = v + 4;
+        if (type == 23)
+            ems = 1;
 
         o += 4 + len;
     }
 
+    if (version == 0x0303)
+    {
+        /* TLS 1.2. A 1.3 server must not pick it: "DOWNGRD" at the end of
+           its random means someone in the middle removed 1.3. */
+        static const u8 downgrade[7] = { 'D', 'O', 'W', 'N', 'G', 'R', 'D' };
+        int forced = 1;
+        for (int i = 0; i < 7; i++)
+            if (t->server_random[24 + i] != downgrade[i])
+                forced = 0;
+        if (forced)
+            return fail(t, "Someone tried to weaken this connection (downgrade attack).");
+
+        if (t->suite != 0xC02B && t->suite != 0xC02F && t->suite != 0xCCA8 && t->suite != 0xCCA9)
+            return fail(t, "The site picked encryption MatrixOS doesn't have.");
+
+        t->v12 = 1;
+        t->ems = ems;
+        t->got_server_hello = 1;
+        return;
+    }
+
+    if (t->suite != 0x1301 && t->suite != 0x1303)
+        return fail(t, "The site picked encryption MatrixOS doesn't have.");
     if (version != 0x0304)
-        return fail(t, "This site only speaks an older kind of encryption (TLS 1.2).");
+        return fail(t, "This site only speaks a very old kind of encryption (TLS 1.1 or older).");
     if (!their_key)
         return fail(t, "The site didn't send a key MatrixOS can use.");
 
@@ -463,6 +551,217 @@ static void complete_handshake(struct tls *t)
     t->state = TLS_CONNECTED;
 }
 
+/* ---------- TLS 1.2 ---------- */
+
+/* PRF with SHA-256 (RFC 5246 section 5). */
+static void prf(const u8 *secret, int secret_len, const char *label, const u8 *seed, int seed_len,
+                u8 *out, int out_len)
+{
+    u8 ls[13 + 64 + 32], a[32], block[32], input[32 + sizeof(ls)];
+    int label_len = tlen(label), ls_len = label_len + seed_len;
+
+    tcopy(ls, label, label_len);
+    tcopy(ls + label_len, seed, seed_len);
+    hmac_sha256(secret, secret_len, ls, ls_len, a);        /* A(1) */
+
+    while (out_len > 0)
+    {
+        tcopy(input, a, 32);
+        tcopy(input + 32, ls, ls_len);
+        hmac_sha256(secret, secret_len, input, 32 + ls_len, block);
+        int n = out_len < 32 ? out_len : 32;
+        tcopy(out, block, n);
+        out += n;
+        out_len -= n;
+        hmac_sha256(secret, secret_len, a, 32, a);         /* A(i+1) */
+    }
+}
+
+/* Certificate in TLS 1.2: no request context, no extensions per certificate. */
+static void certificate12(struct tls *t, const u8 *m, int n)
+{
+    const u8 *certs[8];
+    int lengths[8], count = 0;
+
+    if (n < 3)
+        return untrusted(t, "its certificate message was damaged");
+
+    int total = m[0] << 16 | m[1] << 8 | m[2], o = 3;
+    if (3 + total > n)
+        return untrusted(t, "its certificate message was damaged");
+
+    while (o + 3 <= 3 + total && count < 8)
+    {
+        int len = m[o] << 16 | m[o + 1] << 8 | m[o + 2];
+        o += 3;
+        if (o + len > n)
+            break;
+        certs[count] = m + o;
+        lengths[count++] = len;
+        o += len;
+    }
+
+    char now[16];
+    tls_now(now);
+    t->cert_state = pki_check(certs, lengths, count, t->host, now, t->cert_reason, sizeof(t->cert_reason))
+                  ? TLS_CERT_TRUSTED : TLS_CERT_UNTRUSTED;
+}
+
+/* ServerKeyExchange: the site's ECDHE key, signed with its certificate. */
+static void server_key_exchange(struct tls *t, const u8 *m, int n)
+{
+    if (n < 4 || m[0] != 3)
+        return fail(t, "The site wants a key exchange MatrixOS doesn't have.");
+
+    int group = m[1] << 8 | m[2], key_len = m[3];
+    const u8 *key = m + 4;
+    int params_len = 4 + key_len;
+
+    if (params_len + 4 > n)
+        return fail(t, "The site sent a broken key.");
+
+    if (group == 0x001d && key_len == 32)
+    {
+        u8 zero = 0;
+        x25519(t->pre_master, t->secret, key);
+        for (int i = 0; i < 32; i++)
+            zero |= t->pre_master[i];
+        if (!zero)
+            return fail(t, "The site sent a bad key.");
+    }
+    else if (group == 0x0017 && key_len == 65)
+    {
+        u8 mine[65];
+        t->secret[0] &= 0x7F;                           /* below the curve's order */
+        if (!p256_ecdh(t->secret, key, key_len, mine, t->pre_master))
+            return fail(t, "The site sent a bad key.");
+        tcopy(t->public_key, mine, 32);                 /* (not used for P-256) */
+    }
+    else
+        return fail(t, "The site wants a kind of key MatrixOS doesn't have yet.");
+
+    t->group = group;
+    t->have_pre_master = 1;
+
+    /* The signature covers both randoms and the parameters. */
+    if (t->cert_state != TLS_CERT_TRUSTED)
+        return;
+
+    int scheme = m[params_len] << 8 | m[params_len + 1];
+    int sig_len = m[params_len + 2] << 8 | m[params_len + 3];
+    if (params_len + 4 + sig_len > n || params_len > 4 + 65)
+        return untrusted(t, "its signature was damaged");
+
+    u8 content[64 + 4 + 65];
+    tcopy(content, t->client_random, 32);
+    tcopy(content + 32, t->server_random, 32);
+    tcopy(content + 64, m, params_len);
+
+    if (pki_check_signature12(scheme, content, 64 + params_len, m + params_len + 4, sig_len))
+        t->verified_handshake = 1;
+    else
+        untrusted(t, "the site couldn't prove the certificate is its own");
+}
+
+static void finished_hash(struct tls *t, u8 out[32]) { transcript_hash(t, out); }
+
+/* ServerHelloDone: our key, the switch to encryption, our Finished. */
+static void server_hello_done(struct tls *t)
+{
+    if (!t->have_pre_master)
+        return fail(t, "The site didn't send a key.");
+
+    if (t->cert_requested)
+    {
+        u8 cert[7] = { 11, 0, 0, 3, 0, 0, 0 };             /* an empty Certificate */
+        sha256_update(&t->transcript, cert, 7);
+        send_record(t, 22, cert, 7);
+    }
+
+    /* ClientKeyExchange: our public key. */
+    u8 cke[4 + 1 + 65];
+    int key_len;
+
+    if (t->group == 0x0017)
+    {
+        u8 mine[65];
+        p256_ecdh(t->secret, 0, 0, mine, 0);
+        key_len = 65;
+        tcopy(cke + 5, mine, 65);
+    }
+    else
+    {
+        key_len = 32;
+        tcopy(cke + 5, t->public_key, 32);
+    }
+    cke[0] = 16;
+    cke[1] = 0;
+    cke[2] = 0;
+    cke[3] = (u8)(1 + key_len);
+    cke[4] = (u8)key_len;
+    sha256_update(&t->transcript, cke, (unsigned int)(5 + key_len));
+    send_record(t, 22, cke, 5 + key_len);
+
+    /* The master secret, then the keys. */
+    int secret_len = t->group == 0x0017 ? 32 : 32;
+    if (t->ems)
+    {
+        u8 session_hash[32];
+        transcript_hash(t, session_hash);
+        prf(t->pre_master, secret_len, "extended master secret", session_hash, 32, t->master, 48);
+    }
+    else
+    {
+        u8 seed[64];
+        tcopy(seed, t->client_random, 32);
+        tcopy(seed + 32, t->server_random, 32);
+        prf(t->pre_master, secret_len, "master secret", seed, 64, t->master, 48);
+    }
+
+    u8 seed[64], block[2 * 32 + 2 * 12];
+    tcopy(seed, t->server_random, 32);
+    tcopy(seed + 32, t->client_random, 32);
+
+    int chacha = suite_chacha(t->suite), key_size = chacha ? 32 : 16, iv_size = chacha ? 12 : 4;
+    prf(t->master, 48, "key expansion", seed, 64, block, 2 * key_size + 2 * iv_size);
+    tcopy(t->c_key, block, key_size);
+    tcopy(t->s_key, block + key_size, key_size);
+    tcopy(t->c_iv, block + 2 * key_size, iv_size);
+    tcopy(t->s_iv, block + 2 * key_size + iv_size, iv_size);
+
+    u8 ccs = 1;
+    send_record(t, 20, &ccs, 1);
+    t->enc_send = 1;
+    t->c_seq = 0;
+
+    u8 hash[32], fin[4 + 12];
+    finished_hash(t, hash);
+    fin[0] = 20;
+    fin[1] = 0;
+    fin[2] = 0;
+    fin[3] = 12;
+    prf(t->master, 48, "client finished", hash, 32, fin + 4, 12);
+    sha256_update(&t->transcript, fin, 16);
+    send_record(t, 22, fin, 16);
+}
+
+static void finished12(struct tls *t, const u8 *m, int n, const u8 hash_before[32])
+{
+    u8 expected[12];
+    int diff = n != 12;
+
+    if (t->cert_state == TLS_CERT_TRUSTED && !t->verified_handshake)
+        untrusted(t, "the site didn't sign the connection");
+
+    prf(t->master, 48, "server finished", hash_before, 32, expected, 12);
+    for (int i = 0; i < 12 && !diff; i++)
+        diff |= expected[i] ^ m[i];
+
+    if (diff)
+        return fail(t, "The secure connection was tampered with (Finished didn't match).");
+    t->state = TLS_CONNECTED;
+}
+
 static void handshake_messages(struct tls *t)
 {
     int o = 0;
@@ -495,7 +794,20 @@ static void handshake_messages(struct tls *t)
         case 8:                                         /* EncryptedExtensions */
             break;
         case 11:                                        /* Certificate */
-            certificate(t, m, n);
+            if (t->v12)
+                certificate12(t, m, n);
+            else
+                certificate(t, m, n);
+            break;
+        case 12:                                        /* ServerKeyExchange (1.2) */
+            if (!t->v12)
+                return fail(t, "The site sent a handshake message MatrixOS doesn't understand.");
+            server_key_exchange(t, m, n);
+            break;
+        case 14:                                        /* ServerHelloDone (1.2) */
+            if (!t->v12)
+                return fail(t, "The site sent a handshake message MatrixOS doesn't understand.");
+            server_hello_done(t);
             break;
         case 15:                                        /* CertificateVerify */
             certificate_verify(t, m, n, before);
@@ -504,11 +816,18 @@ static void handshake_messages(struct tls *t)
             t->cert_requested = 1;
             break;
         case 20:                                        /* Finished */
+            if (t->v12)
+            {
+                finished12(t, m, n, before);
+                break;
+            }
             finished(t, m, n, before);
             if (t->state != TLS_FAILED)
                 complete_handshake(t);
             break;
         case 4:                                         /* NewSessionTicket: not used */
+            break;
+        case 0:                                         /* HelloRequest (1.2): ignored */
             break;
         case 24:                                        /* KeyUpdate */
             hkdf_expand_label(t->s_ap, "traffic upd", 0, 0, t->s_ap, 32);
@@ -554,7 +873,7 @@ static void alert(struct tls *t, const u8 *a, int n)
 
     static const struct { int code; const char *text; } alerts[] = {
         { 40, "The site and MatrixOS couldn't agree on encryption (handshake failure)." },
-        { 70, "This site only speaks an older kind of encryption (TLS 1.2)." },
+        { 70, "This site only speaks a very old kind of encryption (TLS 1.1 or older)." },
         { 112, "The site doesn't know that name (unrecognized name)." },
         { 50, "The site couldn't read MatrixOS's message (decode error)." },
         { 47, "The site didn't like a value MatrixOS sent (illegal parameter)." },
@@ -567,10 +886,76 @@ static void alert(struct tls *t, const u8 *a, int n)
     fail(t, "The site ended the secure connection with an error.");
 }
 
+/* A TLS 1.2 record: decrypt it (once the site has switched), then use it. */
+static void record12(struct tls *t, u8 *r, int length)
+{
+    int type = r[0];
+    u8 *body = r + 5;
+
+    if (type == 20)
+    {
+        /* ChangeCipherSpec: from here on, the site encrypts. */
+        if (!t->enc_send || t->enc_recv)
+            return fail(t, "The site switched to encryption at the wrong time.");
+        t->enc_recv = 1;
+        t->s_seq = 0;
+        return;
+    }
+
+    if (t->enc_recv)
+    {
+        u8 nonce[12], aad[13];
+        unsigned long long seq = t->s_seq++;
+        int chacha = suite_chacha(t->suite), explicit_len = chacha ? 0 : 8;
+        int n = length - explicit_len - 16;
+        int ok;
+
+        if (n < 0)
+            return fail(t, "A secure message from the site was too short.");
+
+        for (int i = 0; i < 8; i++)
+            aad[i] = (u8)(seq >> (56 - 8 * i));
+        aad[8] = (u8)type;
+        aad[9] = 3;
+        aad[10] = 3;
+        aad[11] = (u8)(n >> 8);
+        aad[12] = (u8)n;
+
+        if (chacha)
+        {
+            nonce_for(t->s_iv, seq, nonce);
+            ok = chacha20_poly1305_open(t->s_key, nonce, aad, 13, body, n + 16);
+        }
+        else
+        {
+            tcopy(nonce, t->s_iv, 4);
+            tcopy(nonce + 4, body, 8);
+            body += 8;
+            ok = aes128_gcm_open(t->s_key, nonce, aad, 13, body, n + 16);
+        }
+
+        if (!ok)
+            return fail(t, "A secure message from the site didn't check out.");
+        length = n;
+    }
+
+    if (type == 21)
+        alert(t, body, length);
+    else if (type == 22)
+        add_handshake(t, body, length);
+    else if (type == 23 && t->state == TLS_CONNECTED)
+        t->deliver(t->ctx, body, length);
+    else
+        fail(t, "The site sent something unexpected.");
+}
+
 static void record(struct tls *t, u8 *r, int length)
 {
     int type = r[0];
     u8 *body = r + 5;
+
+    if (t->v12)
+        return record12(t, r, length);
 
     if (type == 20)
         return;                                         /* ChangeCipherSpec: just for old boxes */
