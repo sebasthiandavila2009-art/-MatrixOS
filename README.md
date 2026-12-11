@@ -130,7 +130,21 @@ app slot on the disk and shows up in the dock and Matrix Hub. See
 
 ## Building
 
-You need `nasm`, `clang`, `ld.lld` and `make` (on Windows, use WSL):
+You need `nasm`, `clang`, `ld.lld`, `make` and Python 3 with Pillow
+(`pip install pillow`).
+
+On Windows, either use WSL, or build natively from **Git Bash** (it comes with
+Git for Windows) after installing the tools:
+
+```
+winget install LLVM.LLVM NASM.NASM ezwinports.make
+```
+
+The Makefile finds LLVM and NASM in their install folders even though they aren't
+on PATH, and uses `python` when `python3` is only the Microsoft Store placeholder.
+Open a new Git Bash window after installing, so `make` is on PATH. Running make
+from PowerShell or cmd stops with a message asking for Git Bash.
+
 
 ```sh
 make            # builds build/matrixos.img (a 136MB hard-disk image; an older, smaller one is made bigger, keeping your files)

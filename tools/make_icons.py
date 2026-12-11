@@ -410,7 +410,7 @@ def main():
                            ('glyph_gear_big', g_gear, 34)]:
         lines += emit_alpha(name, glyph(fn, size))
 
-    open('kernel/icons.c', 'w').write('\n'.join(lines) + '\n')
+    open('kernel/icons.c', 'w', encoding='utf-8').write('\n'.join(lines) + '\n')
 
     # preview sheet for checking by eye
     prev = Image.new('RGBA', (560, 90), (10, 16, 34, 255))
