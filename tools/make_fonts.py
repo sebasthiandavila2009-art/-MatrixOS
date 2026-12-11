@@ -100,7 +100,7 @@ def main():
         lines += out
         total += n
         print('%-18s %5d bytes' % (spec[0], n))
-    open('kernel/fonts.c', 'w').write('\n'.join(lines) + '\n')
+    open('kernel/fonts.c', 'w', encoding='utf-8').write('\n'.join(lines) + '\n')
     print('total %d bytes' % total)
 
 
