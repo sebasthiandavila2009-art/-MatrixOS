@@ -587,3 +587,44 @@ int matrixfs_list(
 
     return count;
 }
+
+
+/* ========================================
+   Find directory by name
+   ======================================== */
+
+/* Directory names are unique, so a name identifies one directory. */
+int matrixfs_find_directory(const char *name)
+{
+    matrixfs_init();
+
+    if (!name)
+        return -1;
+
+    for (int i = 0; i < MATRIXFS_MAX_FILES; i++)
+    {
+        if (matrixfs_entries[i].used &&
+            matrixfs_entries[i].directory &&
+            fs_equal(matrixfs_entries[i].name, name))
+            return i;
+    }
+
+    return -1;
+}
+
+
+/* ========================================
+   Get entry parent
+   ======================================== */
+
+const char *matrixfs_parent(int index)
+{
+    if (index < 0 ||
+        index >= MATRIXFS_MAX_FILES ||
+        !matrixfs_entries[index].used)
+    {
+        return "";
+    }
+
+    return matrixfs_entries[index].parent;
+}

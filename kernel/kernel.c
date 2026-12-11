@@ -88,6 +88,10 @@ extern int matrixfs_rename(
     const char *new_name
 );
 
+extern int matrixfs_find_directory(const char *name);
+
+extern const char *matrixfs_parent(int index);
+
 extern int matrixfs_write(
     int index,
     const char *data
@@ -198,11 +202,11 @@ static void draw_char(
     }
     else if (c == '>')
     {
-        graphics_put_pixel(x, y + 3, color);
+        graphics_put_pixel(x, y + 1, color);
         graphics_put_pixel(x + 1, y + 2, color);
-        graphics_put_pixel(x + 2, y + 1, color);
+        graphics_put_pixel(x + 2, y + 3, color);
         graphics_put_pixel(x + 1, y + 4, color);
-        graphics_put_pixel(x + 2, y + 5, color);
+        graphics_put_pixel(x, y + 5, color);
     }
     else if (c == ':')
     {
@@ -221,6 +225,15 @@ static void draw_char(
             2,
             color
         );
+    }
+    else if (c == '/')
+    {
+        graphics_put_pixel(x + 4, y + 1, color);
+        graphics_put_pixel(x + 3, y + 2, color);
+        graphics_put_pixel(x + 3, y + 3, color);
+        graphics_put_pixel(x + 2, y + 4, color);
+        graphics_put_pixel(x + 1, y + 5, color);
+        graphics_put_pixel(x + 1, y + 6, color);
     }
     else if (c == '.')
     {
@@ -339,10 +352,15 @@ static char terminal_input[64];
 static int terminal_length = 0;
 
 
-/* Terminal output. */
-static char output_line_1[43];
-static char output_line_2[43];
-static char output_line_3[43];
+/* Terminal output: 41 characters fit across the terminal body. */
+#define TERMINAL_COLUMNS 41
+#define TERMINAL_OUTPUT_LINES 5
+
+static char output_lines[TERMINAL_OUTPUT_LINES][TERMINAL_COLUMNS + 1];
+static int output_count = 0;
+
+/* Terminal working directory: "/" or a directory name. */
+static char terminal_dir[32] = "/";
 
 
 /* =========================
@@ -476,19 +494,27 @@ static void draw_cursor(void)
 
 static void clear_output(void)
 {
-    output_line_1[0] = 0;
-    output_line_2[0] = 0;
-    output_line_3[0] = 0;
+    for (int i = 0; i < TERMINAL_OUTPUT_LINES; i++)
+        output_lines[i][0] = 0;
+
+    output_count = 0;
 }
 
-static void copy_text(
-    char *destination,
-    const char *source
-)
+static int text_length(const char *text)
+{
+    int length = 0;
+
+    while (text[length])
+        length++;
+
+    return length;
+}
+
+static void copy_name(char *destination, const char *source, int max)
 {
     int i = 0;
 
-    while (source[i] && i < 42)
+    while (source[i] && i < max - 1)
     {
         destination[i] = source[i];
         i++;
@@ -497,66 +523,458 @@ static void copy_text(
     destination[i] = 0;
 }
 
+/* Print text, wrapping onto the next lines; text past the last line is dropped. */
+static void terminal_print(const char *text)
+{
+    do
+    {
+        char *line;
+        int i = 0;
+
+        if (output_count >= TERMINAL_OUTPUT_LINES)
+            return;
+
+        line = output_lines[output_count++];
+
+        while (text[i] && i < TERMINAL_COLUMNS)
+        {
+            line[i] = text[i];
+            i++;
+        }
+
+        line[i] = 0;
+        text += i;
+    } while (*text);
+}
+
+/* Print a message followed by a name, e.g. "NOT FOUND: X". */
+static void terminal_print2(const char *message, const char *name)
+{
+    char line[TERMINAL_COLUMNS + 1];
+    int length = 0;
+
+    while (*message && length < TERMINAL_COLUMNS)
+        line[length++] = *message++;
+
+    while (*name && length < TERMINAL_COLUMNS)
+        line[length++] = *name++;
+
+    line[length] = 0;
+    terminal_print(line);
+}
+
+
+/* =========================
+   TERMINAL WORKING DIRECTORY
+   ========================= */
+
+static int terminal_at_root(void)
+{
+    return string_equal(terminal_dir, "/");
+}
+
+/* The folder may have been deleted or renamed from the Files window. */
+static void terminal_check_dir(void)
+{
+    if (!terminal_at_root() &&
+        matrixfs_find_directory(terminal_dir) < 0)
+    {
+        copy_name(terminal_dir, "/", sizeof(terminal_dir));
+    }
+}
+
+/* Prompt shown before the input: "/ >" or "DOCUMENTS >". */
+static void terminal_prompt(char *prompt)
+{
+    int length = 0;
+    const char *dir = terminal_dir;
+
+    while (*dir && length < 20)
+        prompt[length++] = *dir++;
+
+    prompt[length++] = ' ';
+    prompt[length++] = '>';
+    prompt[length] = 0;
+}
+
+/* How many characters fit after the prompt on one line. */
+static int terminal_max_input(void)
+{
+    char prompt[24];
+    int max;
+
+    terminal_prompt(prompt);
+    max = TERMINAL_COLUMNS - text_length(prompt) - 2;
+
+    if (max > 63)
+        max = 63;
+
+    if (max < 1)
+        max = 1;
+
+    return max;
+}
+
 
 /* =========================
    TERMINAL COMMANDS
    ========================= */
 
+static char command_buffer[64];
+
+static void skip_spaces(char **cursor)
+{
+    while (**cursor == ' ')
+        (*cursor)++;
+}
+
+/* Cut the next space-separated word out of the buffer. */
+static char *next_word(char **cursor)
+{
+    char *start;
+
+    skip_spaces(cursor);
+    start = *cursor;
+
+    while (**cursor && **cursor != ' ')
+        (*cursor)++;
+
+    if (**cursor)
+    {
+        **cursor = 0;
+        (*cursor)++;
+    }
+
+    return start;
+}
+
+static void command_ls(const char *name)
+{
+    const char *target = terminal_dir;
+    int entries[16];
+    int count;
+    char line[TERMINAL_COLUMNS + 1];
+    int length = 0;
+
+    if (name[0])
+    {
+        int index = matrixfs_find(terminal_dir, name);
+
+        if (index < 0 || !matrixfs_is_directory(index))
+        {
+            terminal_print2("NO SUCH FOLDER: ", name);
+            return;
+        }
+
+        target = matrixfs_name(index);
+    }
+
+    count = matrixfs_list(target, entries, 16);
+
+    if (count == 0)
+    {
+        terminal_print("EMPTY");
+        return;
+    }
+
+    for (int i = 0; i < count; i++)
+    {
+        const char *entry = matrixfs_name(entries[i]);
+        int directory = matrixfs_is_directory(entries[i]);
+        int size = text_length(entry) + (directory ? 1 : 0);
+
+        if (length > 0 && length + 2 + size > TERMINAL_COLUMNS)
+        {
+            line[length] = 0;
+            terminal_print(line);
+            length = 0;
+        }
+
+        if (length > 0)
+        {
+            line[length++] = ' ';
+            line[length++] = ' ';
+        }
+
+        while (*entry && length < TERMINAL_COLUMNS)
+            line[length++] = *entry++;
+
+        if (directory && length < TERMINAL_COLUMNS)
+            line[length++] = '/';
+    }
+
+    line[length] = 0;
+    terminal_print(line);
+}
+
+static void command_cd(const char *name)
+{
+    int index;
+
+    if (!name[0] || string_equal(name, "/"))
+    {
+        copy_name(terminal_dir, "/", sizeof(terminal_dir));
+        return;
+    }
+
+    if (string_equal(name, ".."))
+    {
+        if (!terminal_at_root())
+        {
+            index = matrixfs_find_directory(terminal_dir);
+            copy_name(
+                terminal_dir,
+                index >= 0 ? matrixfs_parent(index) : "/",
+                sizeof(terminal_dir)
+            );
+        }
+
+        return;
+    }
+
+    index = matrixfs_find(terminal_dir, name);
+
+    if (index < 0)
+        terminal_print2("NOT FOUND: ", name);
+    else if (!matrixfs_is_directory(index))
+        terminal_print2("NOT A FOLDER: ", name);
+    else
+        copy_name(terminal_dir, matrixfs_name(index), sizeof(terminal_dir));
+}
+
+static void command_pwd(void)
+{
+    const char *parts[16];
+    int depth = 0;
+    const char *current = terminal_dir;
+    char path[TERMINAL_COLUMNS + 1];
+    int length = 0;
+
+    while (!string_equal(current, "/") && current[0] && depth < 16)
+    {
+        int index = matrixfs_find_directory(current);
+
+        parts[depth++] = current;
+
+        if (index < 0)
+            break;
+
+        current = matrixfs_parent(index);
+    }
+
+    if (depth == 0)
+    {
+        terminal_print("/");
+        return;
+    }
+
+    while (depth > 0 && length < TERMINAL_COLUMNS)
+    {
+        const char *part = parts[--depth];
+
+        path[length++] = '/';
+
+        while (*part && length < TERMINAL_COLUMNS)
+            path[length++] = *part++;
+    }
+
+    path[length] = 0;
+    terminal_print(path);
+}
+
+static void command_cat(const char *name)
+{
+    int index = matrixfs_find(terminal_dir, name);
+
+    if (!name[0])
+        terminal_print("USAGE: CAT NAME");
+    else if (index < 0)
+        terminal_print2("NOT FOUND: ", name);
+    else if (matrixfs_is_directory(index))
+        terminal_print2("IS A FOLDER: ", name);
+    else if (matrixfs_size(index) == 0)
+        terminal_print("EMPTY FILE");
+    else
+        terminal_print(matrixfs_read(index));
+}
+
+static void command_mkdir(const char *name)
+{
+    if (!name[0])
+        terminal_print("USAGE: MKDIR NAME");
+    else if (matrixfs_create_directory(terminal_dir, name) >= 0)
+        terminal_print2("CREATED FOLDER ", name);
+    else
+        terminal_print2("CANNOT CREATE ", name);
+}
+
+static void command_touch(const char *name)
+{
+    if (!name[0])
+        terminal_print("USAGE: TOUCH NAME");
+    else if (matrixfs_find(terminal_dir, name) >= 0)
+        terminal_print2("EXISTS: ", name);
+    else if (matrixfs_create_file(terminal_dir, name, "") >= 0)
+        terminal_print2("CREATED ", name);
+    else
+        terminal_print2("CANNOT CREATE ", name);
+}
+
+static void command_write(const char *name, const char *text)
+{
+    int index;
+
+    if (!name[0])
+    {
+        terminal_print("USAGE: WRITE NAME TEXT");
+        return;
+    }
+
+    index = matrixfs_find(terminal_dir, name);
+
+    if (index < 0)
+        index = matrixfs_create_file(terminal_dir, name, text);
+    else if (matrixfs_is_directory(index))
+        index = -1;
+    else if (!matrixfs_write(index, text))
+        index = -1;
+
+    if (index >= 0)
+        terminal_print2("SAVED ", name);
+    else
+        terminal_print2("CANNOT WRITE ", name);
+}
+
+static void command_rm(const char *name)
+{
+    int index = matrixfs_find(terminal_dir, name);
+
+    if (!name[0])
+    {
+        terminal_print("USAGE: RM NAME");
+        return;
+    }
+
+    if (index < 0)
+    {
+        terminal_print2("NOT FOUND: ", name);
+        return;
+    }
+
+    if (!matrixfs_delete(index))
+    {
+        terminal_print2("CANNOT REMOVE ", name);
+
+        if (matrixfs_is_directory(index))
+            terminal_print("FOLDER IS NOT EMPTY OR IS PROTECTED");
+
+        return;
+    }
+
+    /* Files may have been showing the folder that was just removed. */
+    if (!files_current_dir[0])
+        files_current_dir = "/";
+
+    if (files_selected_entry == index)
+        files_selected_entry = -1;
+
+    terminal_print2("REMOVED ", name);
+}
+
+static void command_mv(const char *name, const char *new_name)
+{
+    int index = matrixfs_find(terminal_dir, name);
+
+    if (!name[0] || !new_name[0])
+        terminal_print("USAGE: MV NAME NEWNAME");
+    else if (index < 0)
+        terminal_print2("NOT FOUND: ", name);
+    else if (matrixfs_rename(index, new_name))
+        terminal_print2("RENAMED TO ", new_name);
+    else
+        terminal_print2("CANNOT RENAME ", name);
+}
+
 static void terminal_command(void)
 {
+    char *cursor = command_buffer;
+    char *command;
+    char *line;
+    char *argument;
+    char *rest;
+    int i = 0;
+
+    /* Filenames are stored in uppercase, so commands are case-insensitive. */
+    while (terminal_input[i] && i < 63)
+    {
+        char c = terminal_input[i];
+
+        if (c >= 'a' && c <= 'z')
+            c = (char)(c - 'a' + 'A');
+
+        command_buffer[i++] = c;
+    }
+
+    command_buffer[i] = 0;
+
     clear_output();
+    terminal_check_dir();
 
-    if (string_equal(
-            terminal_input,
-            "help"))
+    command = next_word(&cursor);
+    skip_spaces(&cursor);
+    line = cursor;
+
+    if (!command[0])
+        return;
+
+    if (string_equal(command, "ECHO"))
     {
-        copy_text(
-            output_line_1,
-            "COMMANDS:"
-        );
-
-        copy_text(
-            output_line_2,
-            "HELP ABOUT CLEAR EXIT"
-        );
+        terminal_print(line);
+        return;
     }
-    else if (string_equal(
-                 terminal_input,
-                 "about"))
-    {
-        copy_text(
-            output_line_1,
-            "MATRIXOS VERSION 2.8"
-        );
 
-        copy_text(
-            output_line_2,
-            "MATRIXBOOK DESKTOP"
-        );
-    }
-    else if (string_equal(
-                 terminal_input,
-                 "clear"))
+    argument = next_word(&cursor);
+    skip_spaces(&cursor);
+    rest = cursor;
+
+    if (string_equal(command, "HELP"))
     {
+        terminal_print("LS CD PWD CAT MKDIR TOUCH RM MV");
+        terminal_print("WRITE NAME TEXT  ECHO TEXT");
+        terminal_print("ABOUT CLEAR EXIT");
+        terminal_print("CD .. GOES UP  CD / GOES HOME");
+    }
+    else if (string_equal(command, "ABOUT"))
+    {
+        terminal_print("MATRIXOS VERSION 2.9");
+        terminal_print("MATRIXBOOK DESKTOP");
+    }
+    else if (string_equal(command, "CLEAR"))
         clear_output();
-    }
-    else if (string_equal(
-                 terminal_input,
-                 "exit"))
-    {
+    else if (string_equal(command, "EXIT"))
         terminal_open = 0;
-    }
-    else if (terminal_length > 0)
+    else if (string_equal(command, "LS"))
+        command_ls(argument);
+    else if (string_equal(command, "CD"))
+        command_cd(argument);
+    else if (string_equal(command, "PWD"))
+        command_pwd();
+    else if (string_equal(command, "CAT"))
+        command_cat(argument);
+    else if (string_equal(command, "MKDIR"))
+        command_mkdir(argument);
+    else if (string_equal(command, "TOUCH"))
+        command_touch(argument);
+    else if (string_equal(command, "WRITE"))
+        command_write(argument, rest);
+    else if (string_equal(command, "RM"))
+        command_rm(argument);
+    else if (string_equal(command, "MV"))
+        command_mv(argument, next_word(&rest));
+    else
     {
-        copy_text(
-            output_line_1,
-            "UNKNOWN COMMAND"
-        );
-
-        copy_text(
-            output_line_2,
-            "TYPE HELP"
-        );
+        terminal_print2("UNKNOWN COMMAND: ", command);
+        terminal_print("TYPE HELP");
     }
 }
 
@@ -1071,59 +1489,47 @@ static void draw_terminal_window(void)
         WHITE
     );
 
-    if (output_line_1[0])
+    for (int line = 0; line < output_count; line++)
     {
         draw_text(
             x + 12,
-            y + 51,
-            output_line_1,
+            y + 51 + line * 9,
+            output_lines[line],
             WHITE
         );
     }
 
-    if (output_line_2[0])
+    /* Prompt: current folder, then the input. */
     {
+        char prompt[24];
+        int input_x;
+
+        terminal_prompt(prompt);
+        input_x = x + 12 + (text_length(prompt) + 1) * 6;
+
         draw_text(
             x + 12,
-            y + 60,
-            output_line_2,
+            y + 102,
+            prompt,
+            GREEN
+        );
+
+        draw_text(
+            input_x,
+            y + 102,
+            terminal_input,
+            WHITE
+        );
+
+        /* Text cursor. */
+        graphics_rectangle(
+            input_x + terminal_length * 6,
+            y + 101,
+            5,
+            8,
             WHITE
         );
     }
-
-    if (output_line_3[0])
-    {
-        draw_text(
-            x + 12,
-            y + 69,
-            output_line_3,
-            WHITE
-        );
-    }
-
-    /* Prompt. */
-    draw_text(
-        x + 12,
-        y + 102,
-        "MATRIXBOOK $",
-        GREEN
-    );
-
-    draw_text(
-        x + 90,
-        y + 102,
-        terminal_input,
-        WHITE
-    );
-
-    /* Text cursor. */
-    graphics_rectangle(
-        x + 90 + terminal_length * 6,
-        y + 101,
-        5,
-        8,
-        WHITE
-    );
 }
 
 
@@ -1853,7 +2259,7 @@ void kernel_main(void)
                 /*
                  * Normal character.
                  */
-                else if (terminal_length < 63)
+                else if (terminal_length < terminal_max_input())
                 {
                     terminal_input[
                         terminal_length
