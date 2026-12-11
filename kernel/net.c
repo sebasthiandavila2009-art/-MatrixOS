@@ -842,7 +842,6 @@ struct tcp
     int retries;
 };
 
-static struct tcp conn;             /* one connection at a time */
 
 static void tcp_segment(struct tcp *c, int flags, unsigned int seq, const void *data, int length)
 {
@@ -933,10 +932,8 @@ static void tcp_write(struct tcp *c, const void *data, int length)
     c->snd_nxt = c->iss + 1 + c->out_length;
 }
 
-static int tcp_connect(unsigned int ip, unsigned short port, int limit)
+static int tcp_connect(struct tcp *c, unsigned int ip, unsigned short port, int limit)
 {
-    struct tcp *c = &conn;
-
     if (!c->in)
     {
         c->in_capacity = 64 * 1024;
@@ -963,10 +960,8 @@ static int tcp_connect(unsigned int ip, unsigned short port, int limit)
     return 1;
 }
 
-static void tcp_receive(unsigned int src, const unsigned char *seg, int length)
+static void tcp_receive_one(struct tcp *c, unsigned int src, const unsigned char *seg, int length)
 {
-    struct tcp *c = &conn;
-
     if (length < 20 || c->state == TCP_CLOSED || c->state == TCP_DONE || c->state == TCP_FAILED)
         return;
 
@@ -1067,10 +1062,8 @@ static void tcp_receive(unsigned int src, const unsigned char *seg, int length)
 }
 
 /* Resend what got lost; give up eventually. */
-static void tcp_timer(void)
+static void tcp_timer_one(struct tcp *c)
 {
-    struct tcp *c = &conn;
-
     if (c->state != TCP_SYN_SENT && c->state != TCP_ESTABLISHED)
         return;
 
@@ -1100,7 +1093,7 @@ static void tcp_timer(void)
 
 enum { F_IDLE, F_WAIT_NET, F_DNS, F_CONNECTING, F_DONE, F_ERROR };
 
-static struct
+struct slot
 {
     int state;
     int owner;                          /* pid + 1, 0 = the system */
@@ -1126,7 +1119,20 @@ static struct
     int notified;                       /* the app has been told it's finished */
     int cert_state;                     /* https: TLS_CERT_*, for the last connection */
     char cert_reason[96];
-} fetch;
+    int taken;                          /* the app has read the result */
+
+    /* its connection */
+    struct tcp conn;
+    struct tls tls;                     /* https: the encryption layer between TCP and HTTP */
+    unsigned char *tls_rec, *tls_hs;
+    unsigned char *plain;               /* decrypted response */
+    int plain_length, plain_capacity, tls_consumed, request_sent;
+};
+
+/* Several downloads at once (a page and its pictures). */
+#define SLOTS 6
+static struct slot slots[SLOTS];
+static int dns_owner = -1;              /* the slot whose name is being looked up */
 
 /* Close a connection we're done with (FIN), so the site isn't left waiting. */
 static void tcp_hangup(struct tcp *c)
@@ -1141,26 +1147,21 @@ static void tcp_hangup(struct tcp *c)
 
 static int fetch_counter = 0;
 
-/* https: the encryption layer between TCP and HTTP. */
-static struct tls tls;
-static unsigned char *tls_rec, *tls_hs;
-static unsigned char *plain;            /* decrypted response */
-static int plain_length, plain_capacity, tls_consumed, request_sent;
 
 static void tls_send_cb(void *ctx, const unsigned char *data, int length)
 {
-    (void)ctx;
-    tcp_write(&conn, data, length);
+    struct slot *f = ctx;
+    tcp_write(&f->conn, data, length);
 }
 
 static void tls_deliver_cb(void *ctx, const unsigned char *data, int length)
 {
-    (void)ctx;
+    struct slot *f = ctx;
 
-    if (plain_length + length > plain_capacity && plain_capacity < FETCH_LIMIT)
+    if (f->plain_length + length > f->plain_capacity && f->plain_capacity < FETCH_LIMIT)
     {
-        int cap = plain_capacity ? plain_capacity * 2 : 64 * 1024;
-        while (cap < plain_length + length)
+        int cap = f->plain_capacity ? f->plain_capacity * 2 : 64 * 1024;
+        while (cap < f->plain_length + length)
             cap *= 2;
         if (cap > FETCH_LIMIT)
             cap = FETCH_LIMIT;
@@ -1168,24 +1169,24 @@ static void tls_deliver_cb(void *ctx, const unsigned char *data, int length)
         unsigned char *bigger = kmalloc(cap);
         if (bigger)
         {
-            copy(bigger, plain, plain_length);
-            kfree(plain);
-            plain = bigger;
-            plain_capacity = cap;
+            copy(bigger, f->plain, f->plain_length);
+            kfree(f->plain);
+            f->plain = bigger;
+            f->plain_capacity = cap;
         }
     }
 
-    if (plain_length + length > plain_capacity)
-        length = plain_capacity - plain_length;
+    if (f->plain_length + length > f->plain_capacity)
+        length = f->plain_capacity - f->plain_length;
 
-    copy(plain + plain_length, data, length);
-    plain_length += length;
+    copy(f->plain + f->plain_length, data, length);
+    f->plain_length += length;
 }
 
-static void fetch_fail(const char *why)
+static void fetch_fail(struct slot *f, const char *why)
 {
-    scopy(fetch.error, why, sizeof(fetch.error));
-    fetch.state = F_ERROR;
+    scopy(f->error, why, sizeof(f->error));
+    f->state = F_ERROR;
 }
 
 static int lower(int c) { return c >= 'A' && c <= 'Z' ? c + 32 : c; }
@@ -1199,15 +1200,15 @@ static int starts_nocase(const char *s, const char *p)
 }
 
 /* "http://host:port/path" -> parts. 0 if it's not http. */
-static int parse_url(const char *url)
+static int parse_url(struct slot *f, const char *url)
 {
     const char *p = url;
 
-    fetch.secure = 0;
+    f->secure = 0;
 
     if (starts_nocase(p, "https://"))
     {
-        fetch.secure = 1;
+        f->secure = 1;
         p += 8;
     }
     else if (starts_nocase(p, "http://"))
@@ -1215,51 +1216,51 @@ static int parse_url(const char *url)
 
     int n = 0;
     while (*p && *p != '/' && *p != ':' && n < 127)
-        fetch.host[n++] = *p++;
-    fetch.host[n] = 0;
+        f->host[n++] = *p++;
+    f->host[n] = 0;
 
-    fetch.port = fetch.secure ? 443 : 80;
+    f->port = f->secure ? 443 : 80;
     if (*p == ':')
     {
         p++;
-        fetch.port = 0;
+        f->port = 0;
         while (*p >= '0' && *p <= '9')
-            fetch.port = fetch.port * 10 + (*p++ - '0');
+            f->port = f->port * 10 + (*p++ - '0');
     }
 
-    scopy(fetch.path, *p ? p : "/", sizeof(fetch.path));
+    scopy(f->path, *p ? p : "/", sizeof(f->path));
 
     /* Drop "#anchor" parts: they're not sent to the server. */
-    for (int i = 0; fetch.path[i]; i++)
-        if (fetch.path[i] == '#')
-            fetch.path[i] = 0;
+    for (int i = 0; f->path[i]; i++)
+        if (f->path[i] == '#')
+            f->path[i] = 0;
 
-    if (!fetch.host[0])
+    if (!f->host[0])
     {
-        fetch_fail("That address doesn't have a site name in it.");
+        fetch_fail(f, "That address doesn't have a site name in it.");
         return 0;
     }
 
     return 1;
 }
 
-static void fetch_connect(void)
+static void fetch_connect(struct slot *f)
 {
-    char *r = fetch.request;
+    char *r = f->request;
 
     r[0] = 0;
     /* "Lynx" tells sites we're a text browser, so they send simple pages
        (Google, for one, then sends its basic HTML version). */
     char length[16] = "0";
-    int post = fetch.post_length >= 0;
+    int post = f->post_length >= 0;
     static char cookie_line[4096];
 
-    cookies_header(fetch.host, fetch.path, fetch.secure, 0, cookie_line, sizeof(cookie_line));
+    cookies_header(f->host, f->path, f->secure, 0, cookie_line, sizeof(cookie_line));
 
     if (post)
     {
         /* Content-Length as text */
-        int v = fetch.post_length, k = 0;
+        int v = f->post_length, k = 0;
         char rev[12];
         do { rev[k++] = (char)('0' + v % 10); v /= 10; } while (v && k < 11);
         for (int i = 0; i < k; i++)
@@ -1268,75 +1269,80 @@ static void fetch_connect(void)
     }
 
     const char *parts[] = {
-        post ? "POST " : "GET ", fetch.path, " HTTP/1.1\r\nHost: ", fetch.host,
-        "\r\nUser-Agent: Lynx/2.9.0 MatrixOS/1.9\r\nAccept: text/html, text/plain, */*\r\n"
-        "Accept-Language: en\r\nAccept-Encoding: identity\r\nConnection: close\r\n",
+        post ? "POST " : "GET ", f->path, " HTTP/1.1\r\nHost: ", f->host,
+        "\r\nUser-Agent: Lynx/2.9.0 MatrixOS/1.9\r\nAccept: text/html, text/f->plain, */*\r\n"
+        "Accept-Language: en\r\nAccept-Encoding: gzip, deflate\r\nConnection: close\r\n",
         cookie_line[0] ? "Cookie: " : "", cookie_line, cookie_line[0] ? "\r\n" : "",
         post ? "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: " : "",
         post ? length : "", post ? "\r\n" : "",
-        "\r\n", post ? fetch.post : "",
+        "\r\n", post ? f->post : "",
     };
 
     for (unsigned int i = 0; i < sizeof(parts) / sizeof(parts[0]); i++)
     {
         int n = slen(r);
-        scopy(r + n, parts[i], (int)sizeof(fetch.request) - n);
+        scopy(r + n, parts[i], (int)sizeof(f->request) - n);
     }
 
-    if (!tcp_connect(fetch.ip, (unsigned short)fetch.port, FETCH_LIMIT))
+    if (!tcp_connect(&f->conn, f->ip, (unsigned short)f->port, FETCH_LIMIT))
     {
-        fetch_fail("Not enough memory.");
+        fetch_fail(f, "Not enough memory.");
         return;
     }
 
-    plain_length = 0;
-    tls_consumed = 0;
-    request_sent = 0;
+    f->plain_length = 0;
+    f->tls_consumed = 0;
+    f->request_sent = 0;
 
-    if (fetch.secure)
+    if (f->secure)
     {
-        if (!tls_rec)
+        if (!f->tls_rec)
         {
-            tls_rec = kmalloc(TLS_RECORD_BUF);
-            tls_hs = kmalloc(TLS_HS_BUF);
+            f->tls_rec = kmalloc(TLS_RECORD_BUF);
+            f->tls_hs = kmalloc(TLS_HS_BUF);
         }
 
-        if (!tls_rec || !tls_hs)
+        if (!f->tls_rec || !f->tls_hs)
         {
-            fetch_fail("Not enough memory.");
+            fetch_fail(f, "Not enough memory.");
             return;
         }
 
-        tls.send = tls_send_cb;
-        tls.deliver = tls_deliver_cb;
-        tls.ctx = 0;
-        tls_start(&tls, fetch.host, tls_rec, tls_hs);       /* queues the ClientHello */
+        f->tls.send = tls_send_cb;
+        f->tls.deliver = tls_deliver_cb;
+        f->tls.ctx = f;
+        tls_start(&f->tls, f->host, f->tls_rec, f->tls_hs);       /* queues the ClientHello */
     }
     else
-        tcp_write(&conn, r, slen(r));
+        tcp_write(&f->conn, r, slen(r));
 
-    fetch.state = F_CONNECTING;
+    f->state = F_CONNECTING;
 }
 
-static void fetch_begin(void)
+static void fetch_begin(struct slot *f)
 {
-    if (!parse_url(fetch.url))
+    if (!parse_url(f, f->url))
         return;
 
     if (!configured)
     {
-        fetch.state = F_WAIT_NET;
+        f->state = F_WAIT_NET;
         return;
     }
 
-    if (parse_ip(fetch.host, &fetch.ip) || dns_cached(fetch.host, &fetch.ip))
+    if (parse_ip(f->host, &f->ip) || dns_cached(f->host, &f->ip))
     {
-        fetch_connect();
+        fetch_connect(f);
         return;
     }
 
-    dns_start(fetch.host);
-    fetch.state = F_DNS;
+    /* One name lookup at a time: wait if another download is looking one up. */
+    f->state = F_DNS;
+    if (dns_owner < 0 || dns_state != 1)
+    {
+        dns_owner = (int)(f - slots);
+        dns_start(f->host);
+    }
 }
 
 /* Find a header's value in the response head. */
@@ -1403,11 +1409,11 @@ static int unchunk(unsigned char *b, int length)
     return out;
 }
 
-static void fetch_finish(void)
+static void fetch_finish(struct slot *f)
 {
-    struct tcp *c = &conn;
-    unsigned char *r = fetch.secure ? plain : c->in;
-    int length = fetch.secure ? plain_length : c->in_length;
+    struct tcp *c = &f->conn;
+    unsigned char *r = f->secure ? f->plain : c->in;
+    int length = f->secure ? f->plain_length : c->in_length;
 
     if (!r)
         length = 0;
@@ -1422,7 +1428,7 @@ static void fetch_finish(void)
 
     if (head_end < 0 || length < 12 || !starts_nocase((const char *)r, "HTTP/"))
     {
-        fetch_fail("The site sent something that isn't a web page.");
+        fetch_fail(f, "The site sent something that isn't a web page.");
         return;
     }
 
@@ -1430,12 +1436,12 @@ static void fetch_finish(void)
     int i = 0;
     while (i < length && r[i] != ' ')
         i++;
-    fetch.status = 0;
+    f->status = 0;
     while (++i < length && r[i] >= '0' && r[i] <= '9')
-        fetch.status = fetch.status * 10 + (r[i] - '0');
+        f->status = f->status * 10 + (r[i] - '0');
 
-    header(r, head_end, "Content-Type", fetch.type, sizeof(fetch.type));
-    header(r, head_end, "Location", fetch.location, sizeof(fetch.location));
+    header(r, head_end, "Content-Type", f->type, sizeof(f->type));
+    header(r, head_end, "Location", f->location, sizeof(f->location));
 
     char te[32];
     header(r, head_end, "Transfer-Encoding", te, sizeof(te));
@@ -1452,242 +1458,365 @@ static void fetch_finish(void)
             while (j < head_end && r[j] != '\r' && r[j] != '\n' && o < (int)sizeof(line) - 1)
                 line[o++] = (char)r[j++];
             line[o] = 0;
-            cookies_set(fetch.host, fetch.path, fetch.secure, line, 0);
+            cookies_set(f->host, f->path, f->secure, line, 0);
         }
     }
 
     /* Follow redirects (to http:// addresses). */
-    if (fetch.status >= 300 && fetch.status < 400 && fetch.location[0] && fetch.redirects < 6)
+    if (f->status >= 300 && f->status < 400 && f->location[0] && f->redirects < 6)
     {
         char next[512];
 
         /* After a form is sent, a redirect is fetched normally (except 307/308). */
-        if (fetch.status != 307 && fetch.status != 308)
-            fetch.post_length = -1;
+        if (f->status != 307 && f->status != 308)
+            f->post_length = -1;
 
-        if (fetch.location[0] == '/')
+        if (f->location[0] == '/')
         {
-            scopy(next, fetch.secure ? "https://" : "http://", sizeof(next));
+            scopy(next, f->secure ? "https://" : "http://", sizeof(next));
             int n = slen(next);
-            scopy(next + n, fetch.host, (int)sizeof(next) - n);
+            scopy(next + n, f->host, (int)sizeof(next) - n);
             n = slen(next);
-            scopy(next + n, fetch.location, (int)sizeof(next) - n);
+            scopy(next + n, f->location, (int)sizeof(next) - n);
         }
         else
-            scopy(next, fetch.location, sizeof(next));
+            scopy(next, f->location, sizeof(next));
 
-        fetch.redirects++;
-        scopy(fetch.url, next, sizeof(fetch.url));
-        fetch_begin();
+        f->redirects++;
+        scopy(f->url, next, sizeof(f->url));
+        fetch_begin(f);
         return;
     }
 
     /* The page itself. */
     int body_length = length - head_end;
 
-    kfree(fetch.body);
-    fetch.body = kmalloc(body_length + 1);
+    kfree(f->body);
+    f->body = kmalloc(body_length + 1);
 
-    if (!fetch.body)
+    if (!f->body)
     {
-        fetch_fail("The page is too big to fit in memory.");
+        fetch_fail(f, "The page is too big to fit in memory.");
         return;
     }
 
-    copy(fetch.body, r + head_end, body_length);
+    copy(f->body, r + head_end, body_length);
 
     if (starts_nocase(te, "chunked"))
-        body_length = unchunk(fetch.body, body_length);
+        body_length = unchunk(f->body, body_length);
 
-    fetch.body[body_length] = 0;
-    fetch.body_length = body_length;
-    fetch.state = F_DONE;
-    fetch.cert_state = fetch.secure ? tls.cert_state : TLS_CERT_UNKNOWN;
-    scopy(fetch.cert_reason, fetch.secure ? tls.cert_reason : "", sizeof(fetch.cert_reason));
+    /* Packed (gzip / deflate): unpack it. */
+    char encoding[32];
+    header(r, head_end, "Content-Encoding", encoding, sizeof(encoding));
+    if (starts_nocase(encoding, "gzip") || starts_nocase(encoding, "x-gzip") || starts_nocase(encoding, "deflate"))
+    {
+        unsigned char *unpacked;
+        int n = inflate_any(f->body, body_length, &unpacked, FETCH_LIMIT);
+
+        if (n < 0)
+        {
+            fetch_fail(f, "The site sent a damaged packed (gzip) page.");
+            return;
+        }
+        kfree(f->body);
+        f->body = unpacked;
+        body_length = n;
+    }
+
+    f->body[body_length] = 0;
+    f->body_length = body_length;
+    f->state = F_DONE;
+    f->cert_state = f->secure ? f->tls.cert_state : TLS_CERT_UNKNOWN;
+    scopy(f->cert_reason, f->secure ? f->tls.cert_reason : "", sizeof(f->cert_reason));
 }
 
-static void fetch_step(void)
+static void fetch_step(struct slot *f)
 {
-    if (fetch.state == F_IDLE)
+    if (f->state == F_IDLE)
         return;
 
-    if ((fetch.state == F_DONE || fetch.state == F_ERROR))
+    if ((f->state == F_DONE || f->state == F_ERROR))
         goto finished;
 
-    if (now() - fetch.started > TIMER_HZ * 45)
+    if (now() - f->started > TIMER_HZ * 45)
     {
-        fetch_fail("The site took too long to answer.");
+        fetch_fail(f, "The site took too long to answer.");
         return;
     }
 
-    switch (fetch.state)
+    switch (f->state)
     {
     case F_WAIT_NET:
         if (configured)
-            fetch_begin();
+            fetch_begin(f);
         else if (!nic_present())
-            fetch_fail("No network card found. Start QEMU with a network card (see the README).");
-        else if (now() - fetch.started > TIMER_HZ * 10)
-            fetch_fail("Couldn't connect to the network (no address from DHCP).");
+            fetch_fail(f, "No network card found. Start QEMU with a network card (see the README).");
+        else if (now() - f->started > TIMER_HZ * 10)
+            fetch_fail(f, "Couldn't connect to the network (no address from DHCP).");
         break;
 
     case F_DNS:
-        if (dns_state == 2)
+        if (dns_owner != (int)(f - slots))
         {
-            fetch.ip = dns_answer;
-            fetch_connect();
+            /* Waiting for the lookup line (or someone else found our name). */
+            if (dns_cached(f->host, &f->ip))
+                fetch_connect(f);
+            else if (dns_owner < 0 || dns_state != 1)
+            {
+                dns_owner = (int)(f - slots);
+                dns_start(f->host);
+            }
+        }
+        else if (dns_state == 2)
+        {
+            f->ip = dns_answer;
+            dns_owner = -1;
+            fetch_connect(f);
         }
         else if (dns_state == 3)
         {
-            fetch_fail("Couldn't find that site (no such name).");
+            dns_owner = -1;
+            fetch_fail(f, "Couldn't find that site (no such name).");
         }
         else if (now() - dns_sent_at > TIMER_HZ * 2)
         {
             if (++dns_tries > 3)
-                fetch_fail("Couldn't find that site (the name server didn't answer).");
+            {
+                dns_owner = -1;
+                dns_state = 0;
+                fetch_fail(f, "Couldn't find that site (the name server didn't answer).");
+            }
             else
                 dns_send();
         }
         break;
 
     case F_CONNECTING:
-        if (fetch.secure)
+        if (f->secure)
         {
             /* Feed what arrived to TLS; send the request once it's ready. */
-            if (conn.in_length > tls_consumed)
+            if (f->conn.in_length > f->tls_consumed)
             {
-                tls_receive(&tls, conn.in + tls_consumed, conn.in_length - tls_consumed);
-                tls_consumed = conn.in_length;
+                tls_receive(&f->tls, f->conn.in + f->tls_consumed, f->conn.in_length - f->tls_consumed);
+                f->tls_consumed = f->conn.in_length;
             }
 
-            if (tls.state == TLS_CONNECTED && !request_sent)
+            if (f->tls.state == TLS_CONNECTED && !f->request_sent)
             {
-                tls_write(&tls, (const unsigned char *)fetch.request, slen(fetch.request));
-                request_sent = 1;
+                tls_write(&f->tls, (const unsigned char *)f->request, slen(f->request));
+                f->request_sent = 1;
             }
 
-            if (tls.state == TLS_FAILED)
+            if (f->tls.state == TLS_FAILED)
             {
-                fetch_fail(tls.error);
-                conn.state = TCP_CLOSED;
+                fetch_fail(f, f->tls.error);
+                f->conn.state = TCP_CLOSED;
                 break;
             }
 
-            if ((tls.state == TLS_CLOSED || conn.state == TCP_DONE) && request_sent)
+            if ((f->tls.state == TLS_CLOSED || f->conn.state == TCP_DONE) && f->request_sent)
             {
-                tcp_hangup(&conn);              /* the site said goodbye: so do we */
-                fetch_finish();
+                tcp_hangup(&f->conn);              /* the site said goodbye: so do we */
+                fetch_finish(f);
                 break;
             }
 
-            if (conn.state == TCP_DONE)
+            if (f->conn.state == TCP_DONE)
             {
-                fetch_fail("The site closed the secure connection.");
+                fetch_fail(f, "The site closed the secure connection.");
                 break;
             }
         }
 
-        if (fetch.state != F_CONNECTING)
+        if (f->state != F_CONNECTING)
             break;
 
-        if (!fetch.secure && conn.state == TCP_DONE)
-            fetch_finish();
-        else if (conn.state == TCP_FAILED)
-            fetch_fail(conn.rcv_nxt ? "The connection broke." : "The site refused the connection.");
+        if (!f->secure && f->conn.state == TCP_DONE)
+            fetch_finish(f);
+        else if (f->conn.state == TCP_FAILED)
+            fetch_fail(f, f->conn.rcv_nxt ? "The connection broke." : "The site refused the connection.");
         break;
     }
 
 finished:
-    if ((fetch.state == F_DONE || fetch.state == F_ERROR) && fetch.owner && !fetch.notified)
+    if ((f->state == F_DONE || f->state == F_ERROR) && f->owner && !f->notified)
     {
-        struct app_event e = { EVENT_APP_NET, 0, 0, fetch.id, 0 };
-        proc_send_event(fetch.owner - 1, &e);
-        fetch.notified = 1;
+        struct app_event e = { EVENT_APP_NET, 0, 0, f->id, 0 };
+        proc_send_event(f->owner - 1, &e);
+        f->notified = 1;
     }
+}
+
+static struct slot *slot_for(int id)
+{
+    for (int i = 0; i < SLOTS; i++)
+        if (slots[i].id == id && slots[i].state != F_IDLE)
+            return &slots[i];
+    return 0;
+}
+
+static int slot_busy(const struct slot *f)
+{
+    return f->state == F_WAIT_NET || f->state == F_DNS || f->state == F_CONNECTING;
+}
+
+/* A slot for a new download: a free one, else the oldest finished one whose
+   app has read it (or that's old), else the oldest finished, else the oldest. */
+static struct slot *free_slot(void)
+{
+    struct slot *best = 0;
+    int best_rank = -1;
+
+    for (int i = 0; i < SLOTS; i++)
+    {
+        struct slot *f = &slots[i];
+        int rank;
+
+        if (f->state == F_IDLE)
+            return f;
+        if (!slot_busy(f) && (f->taken || !f->owner || now() - f->started > TIMER_HZ * 30))
+            rank = 3;
+        else if (!slot_busy(f))
+            rank = 2;
+        else
+            rank = 1;
+
+        if (rank > best_rank || (rank == best_rank && (int)(f->started - best->started) < 0))
+        {
+            best = f;
+            best_rank = rank;
+        }
+    }
+    return best;
 }
 
 int net_fetch(const char *url, const char *post, int owner)
 {
-    tcp_hangup(&conn);                  /* end the last connection politely */
+    struct slot *f = free_slot();
 
-    fetch.post_length = -1;
-    if (post)
+    if (slot_busy(f))
     {
-        scopy(fetch.post, post, sizeof(fetch.post));
-        fetch.post_length = slen(fetch.post);
+        /* Every line is busy: this one gives way (its app is told it failed). */
+        fetch_fail(f, "Too many downloads at once.");
+        fetch_step(f);
     }
 
-    conn.state = TCP_CLOSED;            /* drop anything in progress */
+    tcp_hangup(&f->conn);               /* end the last connection politely */
+    f->conn.state = TCP_CLOSED;
+    if (dns_owner == (int)(f - slots))
+        dns_owner = -1;
 
-    fetch.state = F_IDLE;
-    fetch.owner = owner;
-    fetch.id = ++fetch_counter;
-    fetch.redirects = 0;
-    fetch.status = 0;
-    fetch.error[0] = 0;
-    fetch.type[0] = 0;
-    fetch.location[0] = 0;
-    fetch.body_length = 0;
-    fetch.notified = 0;
-    fetch.started = now();
-    scopy(fetch.url, url, sizeof(fetch.url));
+    f->post_length = -1;
+    if (post)
+    {
+        scopy(f->post, post, sizeof(f->post));
+        f->post_length = slen(f->post);
+    }
 
-    fetch.state = F_WAIT_NET;           /* fetch_begin() needs a state to replace */
-    fetch_begin();
-    return fetch.id;                    /* net_poll() tells the app when it's done */
+    f->state = F_IDLE;
+    f->owner = owner;
+    f->id = ++fetch_counter;
+    f->redirects = 0;
+    f->status = 0;
+    f->error[0] = 0;
+    f->type[0] = 0;
+    f->location[0] = 0;
+    f->body_length = 0;
+    f->notified = 0;
+    f->taken = 0;
+    f->started = now();
+    scopy(f->url, url, sizeof(f->url));
+
+    f->state = F_WAIT_NET;              /* fetch_begin() needs a state to replace */
+    fetch_begin(f);
+    return f->id;                       /* net_poll() tells the app when it's done */
 }
 
-/* An app's fetch is under way (or finished but not yet told): leave the line alone. */
+/* Are all the lines in use? (The weather waits for a free one.) */
 int net_fetch_busy(void)
 {
-    if (fetch.state == F_WAIT_NET || fetch.state == F_DNS || fetch.state == F_CONNECTING)
-        return 1;
-    return fetch.owner && (fetch.state == F_DONE || fetch.state == F_ERROR) &&
-           (!fetch.notified || now() - fetch.started < 300);
+    int busy = 0;
+    for (int i = 0; i < SLOTS; i++)
+        busy += slot_busy(&slots[i]) || (slots[i].owner && !slots[i].taken && slots[i].state != F_IDLE);
+    return busy >= SLOTS - 1;
 }
 
 void net_fetch_cancel(int owner)
 {
-    if (fetch.owner == owner && fetch.state != F_DONE && fetch.state != F_ERROR)
+    for (int i = 0; i < SLOTS; i++)
     {
-        conn.state = TCP_CLOSED;
-        fetch.state = F_IDLE;
-    }
+        struct slot *f = &slots[i];
 
-    if (fetch.owner == owner)
-        fetch.owner = 0;
+        if (f->owner != owner)
+            continue;
+        if (slot_busy(f))
+        {
+            tcp_hangup(&f->conn);
+            f->conn.state = TCP_CLOSED;
+            if (dns_owner == i)
+                dns_owner = -1;
+            f->state = F_IDLE;
+        }
+        f->owner = 0;
+    }
 }
 
 /* Was the site really who it said (https)? 1 = yes, 0 = couldn't be confirmed
    (reason says why), -1 = not a secure fetch (or still loading). */
 int net_fetch_security(int id, char *reason, int max)
 {
-    if (id != fetch.id || fetch.state != F_DONE || !fetch.secure)
+    struct slot *f = slot_for(id);
+
+    if (!f || f->state != F_DONE || !f->secure)
         return -1;
-    scopy(reason, fetch.cert_reason, max);
-    return fetch.cert_state == TLS_CERT_TRUSTED ? 1 : 0;
+    scopy(reason, f->cert_reason, max);
+    return f->cert_state == TLS_CERT_TRUSTED ? 1 : 0;
 }
 
-/* What happened to a fetch. Copies the page into buf (if given). */
+/* What happened to a download. Copies the page into buf (if given). */
 int net_fetch_result(int id, struct app_fetch_info *info, char *buf, int max)
 {
-    if (id != fetch.id)
+    struct slot *f = slot_for(id);
+
+    if (!f)
+    {
+        info->state = FETCH_FAILED;
+        info->status = 0;
+        info->length = 0;
+        info->url[0] = 0;
+        info->type[0] = 0;
+        info->location[0] = 0;
+        scopy(info->error, "The download was cancelled.", sizeof(info->error));
         return -1;
+    }
 
-    info->state = fetch.state == F_DONE ? FETCH_DONE : fetch.state == F_ERROR ? FETCH_FAILED : FETCH_LOADING;
-    info->status = fetch.status;
-    info->length = fetch.state == F_DONE ? fetch.body_length : fetch.secure ? plain_length : conn.in_length;
-    scopy(info->url, fetch.url, sizeof(info->url));
-    scopy(info->error, fetch.error, sizeof(info->error));
-    scopy(info->type, fetch.type, sizeof(info->type));
-    scopy(info->location, fetch.location, sizeof(info->location));
+    info->state = f->state == F_DONE ? FETCH_DONE : f->state == F_ERROR ? FETCH_FAILED : FETCH_LOADING;
+    info->status = f->status;
+    info->length = f->state == F_DONE ? f->body_length : f->secure ? f->plain_length : f->conn.in_length;
+    scopy(info->url, f->url, sizeof(info->url));
+    scopy(info->error, f->error, sizeof(info->error));
+    scopy(info->type, f->type, sizeof(info->type));
+    scopy(info->location, f->location, sizeof(info->location));
 
-    if (fetch.state != F_DONE || !buf)
+    if (f->state != F_DONE && f->state != F_ERROR)
+        return 0;
+    if (!buf)
         return 0;
 
-    int n = fetch.body_length < max ? fetch.body_length : max;
-    copy(buf, fetch.body, n);
+    f->taken = 1;
+    if (f->state != F_DONE)
+        return 0;
+
+    int n = f->body_length < max ? f->body_length : max;
+    copy(buf, f->body, n);
     return n;
+}
+
+/* TCP segments go to whichever download's connection they belong to. */
+static void tcp_receive(unsigned int src, const unsigned char *seg, int length)
+{
+    for (int i = 0; i < SLOTS; i++)
+        tcp_receive_one(&slots[i].conn, src, seg, length);
 }
 
 
@@ -1729,7 +1858,8 @@ void net_poll(void)
 
     if (!ready)
     {
-        fetch_step();                   /* lets a fetch fail with a clear message */
+        for (int i = 0; i < SLOTS; i++)
+            fetch_step(&slots[i]);      /* lets a fetch fail with a clear message */
         return;
     }
 
@@ -1768,8 +1898,11 @@ void net_poll(void)
              now() - dhcp_sent_at > TIMER_HZ * 3)
         dhcp_start();
 
-    tcp_timer();
-    fetch_step();
+    for (int i = 0; i < SLOTS; i++)
+    {
+        tcp_timer_one(&slots[i].conn);
+        fetch_step(&slots[i]);
+    }
 }
 
 void net_init(void)

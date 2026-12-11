@@ -133,6 +133,9 @@ void power_restart(void);
 void serial_init(void);                         /* COM1 log (drivers/serial.c) */
 void serial_write(const char *text);
 
+/* gzip / deflate (kernel/inflate.c): -> new buffer, its length or -1 */
+int inflate_any(const unsigned char *in, int length, unsigned char **out, int limit);
+
 /* Website cookies (kernel/cookies.c) */
 void cookies_set(const char *host, const char *path, int secure, const char *line, int from_script);
 int cookies_header(const char *host, const char *path, int secure, int for_script, char *out, int max);

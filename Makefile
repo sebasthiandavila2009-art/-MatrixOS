@@ -26,7 +26,7 @@ C_SOURCES = kernel/kernel.c kernel/matrixfs.c kernel/lib.c \
             kernel/cpu.c kernel/proc.c kernel/appicons.c \
             kernel/wallpaper.c kernel/ui.c kernel/login.c kernel/desktop.c \
             kernel/files.c kernel/terminal.c kernel/settings_app.c \
-            kernel/fonts.c kernel/icons.c kernel/pci.c kernel/webpages.c kernel/editor.c kernel/net.c kernel/cookies.c kernel/crypto.c kernel/tls.c kernel/pki.c kernel/png.c \
+            kernel/fonts.c kernel/icons.c kernel/pci.c kernel/webpages.c kernel/editor.c kernel/net.c kernel/cookies.c kernel/inflate.c kernel/crypto.c kernel/tls.c kernel/pki.c kernel/png.c \
             drivers/keyboard.c drivers/mouse.c drivers/graphics.c drivers/ata.c drivers/sound.c drivers/e1000.c \
             drivers/rtl8139.c drivers/nic.c drivers/power.c drivers/serial.c
 C_OBJECTS = $(patsubst %.c,$(BUILD)/%.o,$(C_SOURCES))

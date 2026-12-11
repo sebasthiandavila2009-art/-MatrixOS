@@ -139,7 +139,33 @@ static struct webimg images[MAX_IMAGES];
 static int image_count_on_page;
 static struct webimg saved_images[MAX_IMAGES];  /* the pictures before a script's change */
 static int saved_image_count;
-static int img_fetch_id = -1, img_loading = -1;
+/* Pictures come in several at a time (the system has 6 download lines). */
+#define IMG_PARALLEL 3
+static int img_fetch_ids[IMG_PARALLEL] = { -1, -1, -1 }, img_indexes[IMG_PARALLEL] = { -1, -1, -1 };
+static int img_loading = -1;            /* >= 0 while any picture is being fetched */
+
+static void img_forget(void)
+{
+    for (int i = 0; i < IMG_PARALLEL; i++)
+        img_fetch_ids[i] = img_indexes[i] = -1;
+    img_loading = -1;
+}
+
+static int img_free_line(void)
+{
+    for (int i = 0; i < IMG_PARALLEL; i++)
+        if (img_fetch_ids[i] < 0)
+            return i;
+    return -1;
+}
+
+static void img_recount(void)
+{
+    img_loading = -1;
+    for (int i = 0; i < IMG_PARALLEL; i++)
+        if (img_fetch_ids[i] >= 0)
+            img_loading = img_indexes[i];
+}
 static int relayout_needed = 0;
 static u32 page_memory;             /* app memory from here on belongs to this page */
 
@@ -3561,8 +3587,7 @@ static void shown(const char *where, int keep)
     scroll = 0;
     fields_fresh = 1;
     focus = -1;
-    img_loading = -1;
-    img_fetch_id = -1;
+    img_forget();
     relayout_needed = 0;
     page_generation++;
     scripts_waiting = 0;
@@ -3645,7 +3670,7 @@ static void load_post(const char *where, int keep, const char *post)
     if (bridge_ok == 1 && !post && (str_eq(target, HOME) || is_web(target)))
     {
         loading = 0;
-        img_loading = -1;
+        img_forget();
         bridge_go(str_eq(target, HOME) ? "home" : target);
         return;
     }
@@ -3659,7 +3684,7 @@ static void load_post(const char *where, int keep, const char *post)
     if (starts_with(target, "matrix:"))
     {
         loading = 0;
-        img_loading = -1;
+        img_forget();
         dom_stop();
         mem_release(page_memory);
         download = 0;
@@ -3672,7 +3697,7 @@ static void load_post(const char *where, int keep, const char *post)
 
     tidy(target);
     loading = 0;
-    img_loading = -1;               /* a new fetch replaces a picture being fetched */
+    img_forget();                   /* a new page: pictures still on the way are dropped */
 
     if (is_web(target))
     {
@@ -4418,8 +4443,10 @@ static int scripts_step(void)
 
 static void next_picture(void)
 {
-    if (loading || img_loading >= 0 || sheet_fetch_id >= 0 || js_request_id >= 0)
+    if (loading || sheet_fetch_id >= 0 || js_request_id >= 0)
         return;
+    if (img_loading >= 0)
+        goto pictures;              /* more pictures alongside the ones on the way */
 
     /* Scripts first: they can change everything. */
     if (scripts_step())
@@ -4450,6 +4477,7 @@ static void next_picture(void)
         sheet_next++;
     }
 
+pictures:
     for (int i = 0; i < image_count_on_page; i++)
     {
         struct webimg *im = &images[i];
@@ -4459,10 +4487,14 @@ static void next_picture(void)
 
         if (is_web(im->url))
         {
-            img_fetch_id = net_fetch(im->url);
+            int line = img_free_line();
+            if (line < 0)
+                return;             /* all lines busy: the next one starts when one arrives */
+            img_fetch_ids[line] = net_fetch(im->url);
+            img_indexes[line] = i;
             img_loading = i;
             im->state = IMG_LOADING;
-            return;
+            continue;
         }
 
         /* A picture on the disk, or inside the page (data:). */
@@ -4498,6 +4530,9 @@ static void next_picture(void)
         picture_done(im);
     }
 
+    if (img_loading >= 0)
+        return;                     /* still some on the way */
+
     /* All done. */
     if (relayout_needed)
         relayout();
@@ -4531,12 +4566,13 @@ static void sheet_arrived(void)
 }
 
 /* A picture arrived from the internet. */
-static void picture_arrived(void)
+static void picture_arrived(int line)
 {
     struct app_fetch_info info;
-    struct webimg *im = &images[img_loading];
+    int id = img_fetch_ids[line];
+    struct webimg *im = &images[img_indexes[line]];
 
-    net_result(img_fetch_id, &info, 0, 0);
+    net_result(id, &info, 0, 0);
     if (info.state == FETCH_LOADING)
         return;
 
@@ -4548,16 +4584,18 @@ static void picture_arrived(void)
         unsigned char *buf = mem_alloc((u32)info.length);
         if (buf)
         {
-            int n = net_result(img_fetch_id, &info, (char *)buf, info.length);
+            int n = net_result(id, &info, (char *)buf, info.length);
             ok = n > 0 && store_picture(im, mark, buf, n, 0);
         }
     }
+    else
+        net_result(id, &info, (char *)&ok, 0);      /* lets the line go */
 
     if (!ok)
         mem_release(mark);
     im->state = ok ? IMG_READY : IMG_FAILED;
-    img_loading = -1;
-    img_fetch_id = -1;
+    img_fetch_ids[line] = img_indexes[line] = -1;
+    img_recount();
     picture_done(im);
 
     /* Show progress every few pictures (laying out a long page takes a moment). */
@@ -4850,7 +4888,7 @@ static void show_tab(int i)
 
     tab_current = i;
     loading = 0;
-    img_loading = -1;
+    img_forget();
     editing = 0;
     focus = -1;
 
@@ -6385,8 +6423,13 @@ int main(void)
                 finish_load();
             else if (sheet_fetch_id >= 0 && e.key == sheet_fetch_id)
                 sheet_arrived();
-            else if (img_loading >= 0 && e.key == img_fetch_id)
-                picture_arrived();
+            else
+                for (int k = 0; k < IMG_PARALLEL; k++)
+                    if (img_fetch_ids[k] >= 0 && e.key == img_fetch_ids[k])
+                    {
+                        picture_arrived(k);
+                        break;
+                    }
             draw();
             break;
 
