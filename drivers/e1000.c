@@ -1,5 +1,5 @@
 /*
- * MatrixOS network card driver: Intel PRO/1000 (e1000)
+ * MatrixOS network card driver: Intel PRO/1000 (e1000) and 82574L (e1000e)
  *
  * The network card QEMU (and VirtualBox, and many real PCs) provide.
  * MatrixOS gives the card two rings of buffers in memory: it puts
@@ -82,27 +82,36 @@ static void wr(int reg, unsigned int value)
     *(volatile unsigned int *)(mmio + reg) = value;
 }
 
+static int newer;                       /* 82574 (e1000e): another EEPROM register layout */
+
 static unsigned short eeprom_read(int word)
 {
-    wr(REG_EERD, ((unsigned int)word << 8) | 1);
+    if (newer)
+        wr(REG_EERD, ((unsigned int)word << 2) | 1);
+    else
+        wr(REG_EERD, ((unsigned int)word << 8) | 1);
 
     for (int i = 0; i < 100000; i++)
     {
         unsigned int v = rd(REG_EERD);
 
-        if (v & (1 << 4))
+        if (v & (newer ? (1 << 1) : (1 << 4)))
             return (unsigned short)(v >> 16);
     }
 
     return 0;
 }
 
-int nic_init(void)
+int e1000_init(void)
 {
     static const struct { unsigned short device; const char *name; } cards[] = {
         { 0x100E, "Intel PRO/1000 (82540EM)" },
         { 0x100F, "Intel PRO/1000 (82545EM)" },
         { 0x1004, "Intel PRO/1000 (82543GC)" },
+        { 0x1026, "Intel PRO/1000 (82545GM)" },
+        { 0x1076, "Intel PRO/1000 (82541GI)" },
+        { 0x107C, "Intel PRO/1000 (82541PI)" },
+        { 0x10D3, "Intel 82574L (e1000e)" },
     };
     int bus = 0, dev = 0, fn = 0, found = 0;
 
@@ -112,6 +121,7 @@ int nic_init(void)
         {
             found = 1;
             model = cards[i].name;
+            newer = cards[i].device == 0x10D3;
         }
     }
 
@@ -221,16 +231,16 @@ int nic_init(void)
     return 1;
 }
 
-int nic_present(void) { return present; }
-const char *nic_name(void) { return present ? model : "none"; }
-void nic_mac(unsigned char out[6]) { for (int i = 0; i < 6; i++) out[i] = mac[i]; }
+int e1000_present(void) { return present; }
+const char *e1000_name(void) { return present ? model : "none"; }
+void e1000_mac(unsigned char out[6]) { for (int i = 0; i < 6; i++) out[i] = mac[i]; }
 
-int nic_link_up(void)
+int e1000_link_up(void)
 {
     return present && (rd(REG_STATUS) & 2);
 }
 
-int nic_send(const void *frame, int length)
+int e1000_send(const void *frame, int length)
 {
     if (!present || length > BUF_SIZE)
         return 0;
@@ -267,7 +277,7 @@ int nic_send(const void *frame, int length)
 }
 
 /* Copy the next received frame into buf. Returns its length, 0 if none. */
-int nic_receive(void *buf, int max)
+int e1000_receive(void *buf, int max)
 {
     if (!present)
         return 0;
@@ -304,7 +314,7 @@ int nic_receive(void *buf, int max)
 }
 
 /* For the Terminal's "net" command: what the card is doing. */
-void nic_debug(unsigned int out[10])
+void e1000_debug(unsigned int out[10])
 {
     out[0] = sent_count;
     out[1] = received_count;

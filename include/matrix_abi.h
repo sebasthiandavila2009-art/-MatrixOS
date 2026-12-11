@@ -101,6 +101,8 @@ enum
     SYS_AUDIO_STOP,     /* () */
     SYS_FILE_READ_AT,   /* (path, buffer, size, offset) -> bytes, -1  part of a (big) file */
     SYS_RUN_APP,        /* (name) open an app (or Files, Terminal, Settings) -> 0, -1 */
+    SYS_COOKIE_GET,     /* (page url, buffer, size) -> length: document.cookie for that page */
+    SYS_COOKIE_SET,     /* (page url, "name=value; attributes") a page script sets a cookie */
 };
 
 /* Fetching a web page (http:// only for now). */

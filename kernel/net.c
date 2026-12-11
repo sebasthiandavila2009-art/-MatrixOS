@@ -1110,7 +1110,7 @@ static struct
     char path[400];
     int port;
     unsigned int ip;
-    char request[2560];
+    char request[8192];                 /* the request, cookies included */
     char post[1536];                    /* form data to send (POST), if post_length >= 0 */
     int post_length;
     int secure;                         /* https:// */
@@ -1252,6 +1252,9 @@ static void fetch_connect(void)
        (Google, for one, then sends its basic HTML version). */
     char length[16] = "0";
     int post = fetch.post_length >= 0;
+    static char cookie_line[4096];
+
+    cookies_header(fetch.host, fetch.path, fetch.secure, 0, cookie_line, sizeof(cookie_line));
 
     if (post)
     {
@@ -1268,6 +1271,7 @@ static void fetch_connect(void)
         post ? "POST " : "GET ", fetch.path, " HTTP/1.1\r\nHost: ", fetch.host,
         "\r\nUser-Agent: Lynx/2.9.0 MatrixOS/1.9\r\nAccept: text/html, text/plain, */*\r\n"
         "Accept-Language: en\r\nAccept-Encoding: identity\r\nConnection: close\r\n",
+        cookie_line[0] ? "Cookie: " : "", cookie_line, cookie_line[0] ? "\r\n" : "",
         post ? "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: " : "",
         post ? length : "", post ? "\r\n" : "",
         "\r\n", post ? fetch.post : "",
@@ -1435,6 +1439,22 @@ static void fetch_finish(void)
 
     char te[32];
     header(r, head_end, "Transfer-Encoding", te, sizeof(te));
+
+    /* Cookies the site wants remembered (there can be many Set-Cookie lines). */
+    for (int at = 0; at < head_end; at++)
+    {
+        if ((at == 0 || r[at - 1] == '\n') && starts_nocase((const char *)r + at, "Set-Cookie:"))
+        {
+            static char line[1024];
+            int j = at + 11, o = 0;
+            while (j < head_end && r[j] == ' ')
+                j++;
+            while (j < head_end && r[j] != '\r' && r[j] != '\n' && o < (int)sizeof(line) - 1)
+                line[o++] = (char)r[j++];
+            line[o] = 0;
+            cookies_set(fetch.host, fetch.path, fetch.secure, line, 0);
+        }
+    }
 
     /* Follow redirects (to http:// addresses). */
     if (fetch.status >= 300 && fetch.status < 400 && fetch.location[0] && fetch.redirects < 6)
@@ -1705,6 +1725,8 @@ static void ip_receive(const unsigned char *data, int length)
 
 void net_poll(void)
 {
+    cookies_tick();
+
     if (!ready)
     {
         fetch_step();                   /* lets a fetch fail with a clear message */

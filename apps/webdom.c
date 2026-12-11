@@ -1699,6 +1699,28 @@ NATIVE(n_navigate)
 
 NATIVE(n_url) { UNUSED; (void)argv; return JS_NewString(c, page_url); }
 
+int web_cookie_get(const char *url, char *out, int size);    /* in web.c */
+void web_cookie_set(const char *url, const char *line);
+
+/* document.cookie: the same cookies the site gets (except HttpOnly ones). */
+NATIVE(n_cookie_get)
+{
+    UNUSED; (void)argv;
+    static char out[4096];
+    web_cookie_get(page_url, out, sizeof(out));
+    return JS_NewString(c, out);
+}
+
+NATIVE(n_cookie_set)
+{
+    UNUSED;
+    const char *s = JS_ToCString(c, argv[0]);
+    if (s)
+        web_cookie_set(page_url, s);
+    JS_FreeCString(c, s);
+    return JS_UNDEFINED;
+}
+
 NATIVE(n_set_title)
 {
     UNUSED;
@@ -1789,6 +1811,8 @@ NATIVE(n_storage_save)
 
 static const JSCFunctionListEntry natives[] = {
     JS_CFUNC_DEF("doc", 0, n_doc),
+    JS_CFUNC_DEF("cookieGet", 0, n_cookie_get),
+    JS_CFUNC_DEF("cookieSet", 1, n_cookie_set),
     JS_CFUNC_DEF("type", 1, n_type),
     JS_CFUNC_DEF("name", 1, n_name),
     JS_CFUNC_DEF("parent", 1, n_parent),
