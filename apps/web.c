@@ -57,6 +57,8 @@ enum { BOX_TEXT, BOX_RULE, BOX_BULLET, BOX_BACK, BOX_INPUT, BOX_BUTTON, BOX_CHEC
 struct box
 {
     unsigned char type, font, underline, pad;
+    signed char layer;          /* drawing order: 0 the page, above it positioned things (z-index) */
+    unsigned char group;        /* pinned in place: an entry in pins[], 0 = scrolls with the page */
     short x, y, w, h;
     u32 color;
     short link;                 /* -1 = not a link */
@@ -279,6 +281,17 @@ static int contains(const char *s, const char *what)
     return 0;
 }
 
+/* contains(), within the first n characters. */
+static int contains_n(const char *s, int n, const char *what)
+{
+    int wl = 0;
+    while (what[wl]) wl++;
+    for (int i = 0; i + wl <= n; i++)
+        if (starts_with(s + i, what))
+            return 1;
+    return 0;
+}
+
 static int pool_add(const char *s, int n)
 {
     if (pool_used + n + 1 > POOL_SIZE)
@@ -309,28 +322,91 @@ struct style
     u32 bg;                     /* the background it's on (for readable text) */
     int big;                    /* CSS font-size: 1 larger, 2 heading size */
     int hidden;                 /* display: none on something that may be left open (<p>, <li>) */
+    int lh;                     /* line-height: 0 normal, > 0 pixels, < 0 a multiple (-150 = 1.5) */
+    int mono;                   /* font-family: a monospace one */
 };
 
 static int cursor_x, cursor_y, line_h, line_start;
 static int right_edge;
 static int block_left = 22;         /* left side of the current block (a table cell, a quote) */
 static int cur_align;               /* how the current line lines up */
-static int list_depth, list_number[8], list_ordered[8];
+static int list_depth, list_number[8], list_ordered[8], list_plain[8];
 static int pending_space;
 static int back_box = -1;           /* background box of an open <pre> */
 static int line_first_box, line_pad;    /* for lines with form boxes in them */
+
+/* Positioned things (MatrixOS 5.0). */
+static int cur_layer;               /* new boxes: their drawing order */
+static int cur_group;               /* new boxes: pinned (pins[]) or 0 */
+static int layers_used;             /* bit (layer + 1) set: something is drawn in that layer */
+static int apart;                   /* laying out something out of the page's flow (boxes get group bit 0x80) */
+
+#define MAX_PINS 48
+struct pin
+{
+    unsigned char kind;             /* 1 fixed: where it is on the screen; 2 sticky */
+    short y0, h, top, limit;        /* sticky: its place on the page, height, gap from the top, how far down it can go */
+};
+static struct pin pins[MAX_PINS];
+static int pin_count = 1;           /* 0 = not pinned */
+
+/* Floats: the text goes around them until it's past their bottom. */
+#define MAX_FLOATS 16
+struct floater { int side, amount, bottom; };
+static struct floater floats[MAX_FLOATS];
+static int float_count, float_l, float_r;
+
+/* Where a box is on the screen: scrolled with the page, or pinned. */
+static int box_y(const struct box *b)
+{
+    int g = b->group & 0x7F;
+    if (!g || g >= pin_count)
+        return b->y - scroll;
+    const struct pin *p = &pins[g];
+    if (p->kind == 1)
+        return b->y;                                    /* fixed: laid out in screen places */
+    int y = b->y - scroll;
+    int top = p->y0 - scroll, want = BAR_H + p->top;   /* sticky */
+    if (top < want)
+    {
+        int push = want - top;
+        int limit = p->limit > 0 ? p->limit : 32000;
+        int room = limit - (p->y0 + p->h);
+        if (push > room) push = room > 0 ? room : 0;
+        y += push;
+    }
+    return y;
+}
 
 static int font_for(struct style *s)
 {
     if (s->heading == 1 || (s->big == 2 && !s->pre && !s->code)) return FONT_TITLE;
     if (s->heading || s->big == 1) return FONT_UI_BOLD;
-    if (s->pre || s->code) return FONT_MONO;
+    if (s->pre || s->code || s->mono) return FONT_MONO;
     return s->bold ? FONT_UI_BOLD : FONT_UI;
 }
 
 static int left_edge(void)
 {
     return block_left + list_depth * 26;
+}
+
+static int table_depth;
+
+/* Past the bottom of a float: the line is full width again. */
+static void expire_floats(void)
+{
+    if (table_depth || apart)
+        return;                     /* cells keep their sides until the table ends */
+    for (int i = 0; i < float_count; i++)
+        if (cursor_y >= floats[i].bottom)
+        {
+            if (floats[i].side == 1) { block_left -= floats[i].amount; float_l -= floats[i].amount; }
+            else { right_edge += floats[i].amount; float_r -= floats[i].amount; }
+            floats[i--] = floats[--float_count];
+            if (cursor_x == line_start)
+                cursor_x = line_start = left_edge();
+        }
 }
 
 static void new_line(void)
@@ -341,12 +417,13 @@ static void new_line(void)
         int shift = cur_align == 2 ? (right_edge - cursor_x) / 2 : right_edge - cursor_x;
 
         for (int i = line_first_box; i < box_count; i++)
-            if (boxes[i].type != BOX_BACK || boxes[i].h)
+            if ((boxes[i].type != BOX_BACK || boxes[i].h) && (apart || !(boxes[i].group & 0x80)))
                 boxes[i].x = (short)(boxes[i].x + shift);
     }
 
     if (cursor_x > line_start)
         cursor_y += line_h;
+    expire_floats();
     cursor_x = line_start = left_edge();
     line_h = font_height(FONT_UI) + 4;
     pending_space = 0;
@@ -403,6 +480,8 @@ static struct box *add_box(int type, int x, int y, int w, int h, u32 color)
     b->underline = 0;
     b->pad = 0;                 /* backgrounds: corner radius + 1 (0 = the usual 6) */
     b->node = current_node();
+    b->layer = (signed char)cur_layer;
+    b->group = (unsigned char)(cur_group | (apart ? 0x80 : 0));
     return b;
 }
 
@@ -479,6 +558,19 @@ static void add_word(const char *w, int n, struct style *s)
 
     int space = pending_space ? text_width(" ", font) : 0;
     int h = font_height(font) + (s->heading == 1 ? 8 : s->heading ? 6 : 4);
+    int lift = 0;
+
+    /* line-height: more (or less) room around the line. */
+    if (s->lh)
+    {
+        int fh = font_height(font);
+        int want = s->lh > 0 ? s->lh : fh * -s->lh / 100 + 2;
+        if (want < fh + 1) want = fh + 1;
+        if (want > fh * 4) want = fh * 4;
+        lift = (want - fh) / 2 - 2;
+        if (lift < 0) lift = 0;
+        h = want;
+    }
 
     if (cursor_x + space + width > right_edge && cursor_x > line_start)
     {
@@ -495,7 +587,7 @@ static void add_word(const char *w, int n, struct style *s)
         add_box(BOX_BACK, cursor_x - 3, cursor_y, width + 6, font_height(font) + 1,
                 theme.light ? 0xE9EDF3 : 0x232A36);
 
-    struct box *b = add_box(BOX_TEXT, cursor_x, cursor_y, width, font_height(font), color_for(s));
+    struct box *b = add_box(BOX_TEXT, cursor_x, cursor_y + lift, width, font_height(font), color_for(s));
 
     if (b)
     {
@@ -764,6 +856,17 @@ struct css_props
     signed char grid_n;         /* columns (0 = as many as fit grid_min) */
     short grid_min;
     short track[TRACKS];        /* > 0 pixels, < 0 fr units */
+
+    /* Positioning (MatrixOS 5.0). */
+    signed char position;       /* 0 not set, 1 static, 2 relative, 3 absolute, 4 fixed, 5 sticky */
+    signed char float_side;     /* 0 not set, 1 left, 2 right, 3 none */
+    signed char clear;          /* 0 not set, 1 left, 2 right, 3 both, 4 none */
+    signed char overflow;       /* 0 not set, 1 visible, 2 hidden / clip, 3 auto / scroll */
+    unsigned char off_set, off_pct, has_z, has_height, has_minh, has_lh, family, clipped;
+    short off[4];               /* top right bottom left */
+    short z, height, min_height;
+    short lh;                   /* line-height: > 0 pixels, < 0 a multiple (-150 = 1.5) */
+    unsigned char list_none;    /* list-style: none (1), or a marker again (2) */
 };
 
 struct css_rule
@@ -1197,6 +1300,123 @@ static void parse_decls(const char *d, int n, struct css_props *p)
                     break;
             }
         }
+        else if (PROP("list-style") || PROP("list-style-type"))
+            p->list_none = starts_with(v, "none") ? 1 : 2;
+        else if (PROP("position"))
+            p->position = starts_with(v, "relative") ? 2 : starts_with(v, "absolute") ? 3 :
+                          starts_with(v, "fixed") ? 4 : starts_with(v, "sticky") || starts_with(v, "-webkit-sticky") ? 5 : 1;
+        else if (PROP("top") || PROP("right") || PROP("bottom") || PROP("left") || PROP("inset"))
+        {
+            int val[4], cnt = 0, k = 0, len, pcts = 0;
+            while (cnt < 4 && css_word(v, vl, &k, &len))
+            {
+                int pc;
+                val[cnt] = css_length(v + k, len, &pc);
+                if (pc) pcts |= 1 << cnt;
+                cnt++;
+                k += len;
+            }
+            if (!cnt) continue;
+            for (int q = 0; q < 4; q++)
+            {
+                int from = PROP("inset") ? (cnt == 1 ? 0 : cnt == 2 ? q & 1 : cnt == 3 ? (q == 3 ? 1 : q) : q) : 0;
+                int side = PROP("inset") ? q : PROP("top") ? 0 : PROP("right") ? 1 : PROP("bottom") ? 2 : 3;
+                if (!PROP("inset") && q) break;
+                p->off_set &= (unsigned char)~(1 << side);
+                p->off_pct &= (unsigned char)~(1 << side);
+                if (val[from] <= -9998) continue;           /* auto */
+                p->off[side] = (short)(val[from] > 9000 ? 9000 : val[from] < -9000 ? -9000 : val[from]);
+                p->off_set |= (unsigned char)(1 << side);
+                if (pcts & (1 << from)) p->off_pct |= (unsigned char)(1 << side);
+            }
+        }
+        else if (PROP("z-index"))
+        {
+            if (!starts_with(v, "auto"))
+            {
+                int z = css_length(v, vl, &pct);
+                if (z > -9998) { p->z = (short)(z > 9999 ? 9999 : z < -9999 ? -9999 : z); p->has_z = 1; }
+            }
+        }
+        else if (PROP("float"))
+            p->float_side = starts_with(v, "left") || starts_with(v, "inline-start") ? 1 :
+                            starts_with(v, "right") || starts_with(v, "inline-end") ? 2 : 3;
+        else if (PROP("clear"))
+            p->clear = starts_with(v, "left") ? 1 : starts_with(v, "right") ? 2 :
+                       starts_with(v, "both") ? 3 : 4;
+        else if (PROP("overflow") || PROP("overflow-y"))
+            p->overflow = starts_with(v, "hidden") || starts_with(v, "clip") ? 2 :
+                          starts_with(v, "auto") || starts_with(v, "scroll") || starts_with(v, "overlay") ? 3 : 1;
+        else if (PROP("clip") || PROP("clip-path"))
+        {
+            if (contains_n(v, vl, "rect(0") || contains_n(v, vl, "inset(50%") || contains_n(v, vl, "rect(1px"))
+                p->clipped = 1;
+        }
+        else if (PROP("height") || PROP("min-height"))
+        {
+            int l = css_length(v, vl, &pct);
+            int vh = contains_n(v, vl, "vh");
+            if (vh && l > 0)
+                l = (HEIGHT - BAR_H) * l / 100, pct = 0;
+            if (l > -9998 && !pct)
+            {
+                if (l < 0) l = 0;
+                if (l > 4000) l = 4000;
+                if (PROP("height")) { p->height = (short)l; p->has_height = 1; }
+                else { p->min_height = (short)l; p->has_minh = 1; }
+            }
+        }
+        else if (PROP("line-height"))
+        {
+            if (starts_with(v, "normal"))
+            {
+                p->lh = 0;
+                p->has_lh = 1;
+            }
+            else
+            {
+                int l = css_length(v, vl, &pct);
+                int bare = vl > 0 && ((v[vl - 1] >= '0' && v[vl - 1] <= '9') || v[vl - 1] == '.');
+                if (l > -9998)
+                {
+                    if (bare || pct)
+                    {
+                        /* a multiple: css_length gave whole pixels, so work from the text again */
+                        int whole = 0, frac = 0, fd = 0, k = 0;
+                        for (; k < vl && v[k] >= '0' && v[k] <= '9'; k++) whole = whole * 10 + v[k] - '0';
+                        if (k < vl && v[k] == '.')
+                            for (k++; k < vl && v[k] >= '0' && v[k] <= '9'; k++)
+                                if (fd < 2) { frac = frac * 10 + v[k] - '0'; fd++; }
+                        while (fd < 2) { frac *= 10; fd++; }
+                        int m = whole * 100 + frac;
+                        if (pct) m = whole;             /* 150% */
+                        if (m >= 50 && m <= 400) { p->lh = (short)-m; p->has_lh = 1; }
+                    }
+                    else if (l >= 6 && l <= 200)
+                    {
+                        p->lh = (short)l;
+                        p->has_lh = 1;
+                    }
+                }
+            }
+        }
+        else if (PROP("font-family"))
+        {
+            /* The first family we can show. */
+            int mono = 0, k = 0;
+            for (; k + 4 <= vl; k++)
+                if (starts_with(v + k, "mono") || starts_with(v + k, "Mono") || starts_with(v + k, "Courier") ||
+                    starts_with(v + k, "courier") || starts_with(v + k, "Consolas") || starts_with(v + k, "Menlo"))
+                {
+                    mono = 1;
+                    break;
+                }
+            /* Only if the first choice is a monospace one: "Inter, monospace" stays normal. */
+            int comma = 0;
+            for (int q = 0; q < k && q < vl; q++)
+                if (v[q] == ',') comma = 1;
+            p->family = mono && !comma ? 2 : 1;
+        }
         else if (PROP("font-weight"))
             p->bold = (starts_with(v, "bold") || (v[0] >= '6' && v[0] <= '9' && vl == 3)) ? 1 : 2;
         else if (PROP("font-style"))
@@ -1257,6 +1477,24 @@ static void merge_props(struct css_props *to, const struct css_props *from)
     if (from->column) to->column = from->column;
     if (from->justify) to->justify = from->justify;
     if (from->has_gap) { to->has_gap = 1; to->gap = from->gap; }
+    if (from->position) to->position = from->position;
+    if (from->list_none) to->list_none = from->list_none;
+    if (from->float_side) to->float_side = from->float_side;
+    if (from->clear) to->clear = from->clear;
+    if (from->overflow) to->overflow = from->overflow;
+    if (from->clipped) to->clipped = 1;
+    if (from->family) to->family = from->family;
+    for (int q = 0; q < 4; q++)
+        if (from->off_set & (1 << q))
+        {
+            to->off[q] = from->off[q];
+            to->off_set |= (unsigned char)(1 << q);
+            to->off_pct = (unsigned char)((to->off_pct & ~(1 << q)) | (from->off_pct & (1 << q)));
+        }
+    if (from->has_z) { to->has_z = 1; to->z = from->z; }
+    if (from->has_height) { to->has_height = 1; to->height = from->height; }
+    if (from->has_minh) { to->has_minh = 1; to->min_height = from->min_height; }
+    if (from->has_lh) { to->has_lh = 1; to->lh = from->lh; }
     if (from->grid_n || from->grid_min)
     {
         to->grid_n = from->grid_n;
@@ -1460,7 +1698,9 @@ static void parse_css(const char *t, int n)
             !props.big && !props.has_color && !props.has_bg && !props.has_width && !props.has_max &&
             !props.has_basis && !props.has_pad && !props.margin_auto && !props.has_radius &&
             !props.has_border && !props.wrap && !props.column && !props.justify && !props.has_gap && !props.grow &&
-            !props.grid_n && !props.grid_min)
+            !props.grid_n && !props.grid_min && !props.position && !props.float_side && !props.clear &&
+            !props.overflow && !props.off_set && !props.has_z && !props.has_height && !props.has_minh &&
+            !props.has_lh && !props.family && !props.clipped && !props.list_none)
             continue;
 
         /* "a, b, c { }": each selector on its own. */
@@ -1618,7 +1858,8 @@ static void place_inline(int w, int h)
     if (pad > line_pad)
     {
         for (int i = line_first_box; i < box_count; i++)
-            boxes[i].y = (short)(boxes[i].y + pad - line_pad);
+            if ((apart || !(boxes[i].group & 0x80)) && (boxes[i].type != BOX_BACK || boxes[i].h))
+                boxes[i].y = (short)(boxes[i].y + pad - line_pad);
         cursor_y += pad - line_pad;
         line_pad = pad;
     }
@@ -1972,7 +2213,7 @@ static void image_size_shown(struct webimg *im, int *w, int *h)
     if (*h < 1) *h = 1;
 }
 
-static void image_tag(const char *tag, int n, struct style *st)
+static void image_tag(const char *tag, int n, struct style *st, int side)
 {
     char src[IMG_URL], alt[96];
 
@@ -2040,7 +2281,46 @@ static void image_tag(const char *tag, int n, struct style *st)
     if (idx >= 0 && images[idx].state != IMG_FAILED)
         image_size_shown(&images[idx], &w, &h);
 
-    if (idx >= 0 && w && h)
+    if (idx >= 0 && w && h && side && !table_depth && !apart && float_count < MAX_FLOATS)
+    {
+        /* A floating picture. */
+        if (cursor_x > line_start)
+            new_line();
+        if (right_edge - left_edge() - w < 80 && float_count)
+        {
+            for (int i = 0; i < float_count; i++)
+                if (cursor_y < floats[i].bottom)
+                    cursor_y = floats[i].bottom;
+            expire_floats();
+        }
+        if (w > right_edge - left_edge())
+        {
+            h = h * (right_edge - left_edge()) / w;
+            w = right_edge - left_edge();
+        }
+        int x = side == 1 ? left_edge() : right_edge - w;
+        struct box *b = add_box(BOX_IMAGE, x, cursor_y + 2, w, h, 0);
+        if (b)
+        {
+            b->text = idx;
+            b->link = (short)st->link;
+        }
+        int amount = w + 14;
+        if (right_edge - left_edge() - amount >= 120)
+        {
+            floats[float_count].side = side;
+            floats[float_count].amount = amount;
+            floats[float_count].bottom = cursor_y + h + 10;
+            float_count++;
+            if (side == 1) { block_left += amount; float_l += amount; }
+            else { right_edge -= amount; float_r += amount; }
+        }
+        else
+            cursor_y += h + 10;             /* too narrow beside it: underneath */
+        cursor_x = line_start = left_edge();
+        pending_space = 0;
+    }
+    else if (idx >= 0 && w && h)
     {
         place_inline(w, h);
         struct box *b = add_box(BOX_IMAGE, cursor_x, cursor_y + (font_height(FONT_UI) - h) / 2, w, h, 0);
@@ -2078,7 +2358,29 @@ struct frame
     int back_box, back_y;       /* its background box (being stretched), -1 = none */
     int made_block;             /* display: block on something inline */
     int saved_left, saved_right, edges;
+
+    /* Positioning. */
+    int position;               /* as in css_props */
+    int first_box;              /* its boxes: first_box .. box_count */
+    int ox, oy, cw;             /* where it is: a container for absolute children */
+    int content_top;            /* below its top padding */
+    int height, min_height, overflow, pad_r;
+    int fl_push, fr_push;       /* floats beside it when it began */
+    int saved_layer, saved_group;
+    int pin;                    /* its sticky pins[] entry, 0 = none */
+    int out;                    /* laid out apart from the page: 1 absolute / fixed, 2 float */
+    int off[4], off_set;        /* top right bottom left, resolved to pixels */
+    int width_given, x_start, y_start, avail_right;
+    int anc_x, anc_y, anc_w, anc_h, cont;   /* what it's positioned in (cont: frames[] index, -1 = the page) */
+    int float_side, hide_all;
+    struct { int cx, cy, lh, ls, ps, lfb, lp, bl, re, al; } flow;   /* the page, to go back to */
 };
+
+/* Bottom-anchored absolute things: moved once their container's height is known. */
+#define MAX_PENDING 24
+static struct { int cont, first, last, bottom, top, h; } pending[MAX_PENDING];
+static int pending_count;
+static short pin_parent[MAX_PINS];
 
 static struct frame frames[MAX_FRAMES];
 static int frame_count;
@@ -2188,15 +2490,94 @@ static const char *skip_element(const char *name, int nl, const char *p)
     return p;
 }
 
+static void shift_boxes(int from, int to, int dx, int dy)
+{
+    for (int i = from; i < to && i < box_count; i++)
+    {
+        boxes[i].x = (short)(boxes[i].x + dx);
+        boxes[i].y = (short)(boxes[i].y + dy);
+    }
+}
+
 static void finish_frame(struct frame *f, struct style *s)
 {
+    int fi = (int)(f - frames);
+
     if (f->flex >= 0)
         flex_close(f->flex);
+
+    /* height / min-height: at least that tall. overflow: hidden cuts off pictures past it
+       (text is never cut: it may wrap differently here than on a bigger screen). */
+    if (f->height || f->min_height)
+    {
+        new_line();
+        int target = f->content_top + (f->height > f->min_height ? f->height : f->min_height);
+        if (cursor_y < target)
+            cursor_y = target;
+        else if (f->height && f->overflow == 2 && cursor_y > target)
+        {
+            int text = 0;
+            for (int i = f->first_box; i < box_count; i++)
+                if (i != f->back_box && boxes[i].type != BOX_BACK && boxes[i].type != BOX_IMAGE &&
+                    boxes[i].type != BOX_RULE && boxes[i].y + boxes[i].h > target)
+                    text = 1;
+            if (!text)
+            {
+                for (int i = f->first_box; i < box_count; i++)
+                {
+                    if (i == f->back_box || boxes[i].y + boxes[i].h <= target)
+                        continue;
+                    if (boxes[i].y >= target)
+                        boxes[i].y = -30000;
+                    else if (boxes[i].type == BOX_BACK)
+                        boxes[i].h = (short)(target - boxes[i].y);
+                    else if (boxes[i].type == BOX_IMAGE && !boxes[i].underline && !boxes[i].pad)
+                    {
+                        boxes[i].underline = (unsigned char)(boxes[i].h & 255);
+                        boxes[i].pad = (unsigned char)(boxes[i].h >> 8);
+                        boxes[i].h = (short)(target - boxes[i].y);
+                    }
+                }
+                cursor_y = target;
+            }
+        }
+    }
+
+    /* overflow other than visible: the floats inside stay inside. */
+    if (f->overflow >= 2 && float_count && !apart)
+    {
+        new_line();
+        for (int i = 0; i < float_count; i++)
+            if (cursor_y < floats[i].bottom)
+                cursor_y = floats[i].bottom;
+        expire_floats();
+    }
+
     if (f->pad_bottom)
     {
         new_line();
         cursor_y += f->pad_bottom;
     }
+
+    /* Absolute things at its bottom, now that its height is known. */
+    for (int i = 0; i < pending_count; i++)
+        if (pending[i].cont == fi)
+        {
+            new_line();
+            shift_boxes(pending[i].first, pending[i].last, 0, cursor_y - pending[i].bottom - pending[i].h - pending[i].top);
+            pending[i--] = pending[--pending_count];
+        }
+        else if (pending[i].cont > fi)
+            pending[i--] = pending[--pending_count];    /* its container is gone */
+
+    /* Sticky things inside it: they stop at its end. */
+    for (int i = 1; i < pin_count; i++)
+        if (pins[i].kind == 2 && pins[i].limit < 0 && pin_parent[i] == fi)
+        {
+            new_line();
+            pins[i].limit = (short)cursor_y;
+        }
+
     if (f->back_box >= 0 && f->back_box < box_count)
     {
         new_line();
@@ -2210,11 +2591,108 @@ static void finish_frame(struct frame *f, struct style *s)
     if (f->edges)
     {
         new_line();
-        block_left = f->saved_left;
-        right_edge = f->saved_right;
+        block_left = f->saved_left - f->fl_push + float_l;
+        right_edge = f->saved_right + f->fr_push - float_r;
         cursor_x = line_start = left_edge();
     }
-    cur_align = s->align;
+
+    if (f->pin)
+    {
+        new_line();
+        pins[f->pin].h = (short)(cursor_y - pins[f->pin].y0);
+    }
+
+    /* position: relative - moved, but its place on the page stays. */
+    if (f->position == 2 && f->off_set)
+    {
+        int dx = (f->off_set & 8) ? f->off[3] : (f->off_set & 2) ? -f->off[1] : 0;
+        int dy = (f->off_set & 1) ? f->off[0] : (f->off_set & 4) ? -f->off[2] : 0;
+        shift_boxes(f->first_box, box_count, dx, dy);
+    }
+
+    if (f->out)
+    {
+        new_line();
+        int end_y = cursor_y;
+
+        /* How wide it turned out (it shrinks to what's in it). */
+        int ext = f->x_start;
+        for (int i = f->first_box; i < box_count; i++)
+            if (boxes[i].type != BOX_BACK && boxes[i].y > -30000 && boxes[i].x + boxes[i].w > ext)
+                ext = boxes[i].x + boxes[i].w;
+        if (f->width_given)
+            ext = f->avail_right;
+        else
+        {
+            ext += f->pad_r;
+            if (ext > f->avail_right) ext = f->avail_right;
+            for (int i = f->first_box; i < box_count; i++)
+                if (boxes[i].type == BOX_BACK && boxes[i].x + boxes[i].w >= f->avail_right - 1 && ext > boxes[i].x)
+                    boxes[i].w = (short)(ext - boxes[i].x);
+        }
+
+        if (f->hide_all)
+            box_count = f->first_box;
+
+        if (f->out == 2)
+        {
+            /* A float: put on its side, the text goes around it. */
+            int dx = f->float_side == 2 ? f->avail_right - ext : 0;
+            shift_boxes(f->first_box, box_count, dx, 0);
+            int amount = ext - f->x_start + 12;
+            apart--;
+            block_left = f->flow.bl;
+            right_edge = f->flow.re;
+            if (end_y > f->y_start && float_count < MAX_FLOATS && box_count > f->first_box)
+            {
+                floats[float_count].side = f->float_side;
+                floats[float_count].amount = amount;
+                floats[float_count].bottom = end_y + 6;
+                float_count++;
+                if (f->float_side == 1) { block_left += amount; float_l += amount; }
+                else { right_edge -= amount; float_r += amount; }
+            }
+            cursor_y = f->flow.cy;
+            cursor_x = line_start = left_edge();
+            line_h = f->flow.lh;
+            pending_space = 0;
+            line_first_box = box_count;
+            line_pad = 0;
+            cur_align = f->flow.al;
+        }
+        else
+        {
+            int dx = 0, dy = 0;
+            if ((f->off_set & 2) && !(f->off_set & 8))
+                dx = f->anc_x + f->anc_w - f->off[1] - ext;
+            if ((f->off_set & 4) && !(f->off_set & 1))
+            {
+                if (f->cont < 0)
+                    dy = f->anc_y + f->anc_h - f->off[2] - (end_y - f->y_start) - f->y_start;
+                else if (f->cont >= 0 && pending_count < MAX_PENDING && box_count > f->first_box)
+                {
+                    pending[pending_count].cont = f->cont;
+                    pending[pending_count].first = f->first_box;
+                    pending[pending_count].last = box_count;
+                    pending[pending_count].bottom = f->off[2];
+                    pending[pending_count].top = f->y_start;
+                    pending[pending_count].h = end_y - f->y_start;
+                    pending_count++;
+                }
+            }
+            shift_boxes(f->first_box, box_count, dx, dy);
+            apart--;
+            cursor_x = f->flow.cx; cursor_y = f->flow.cy; line_h = f->flow.lh; line_start = f->flow.ls;
+            pending_space = f->flow.ps; line_first_box = f->flow.lfb; line_pad = f->flow.lp;
+            block_left = f->flow.bl; right_edge = f->flow.re; cur_align = f->flow.al;
+            if (line_first_box > box_count) line_first_box = box_count;
+        }
+    }
+    else
+        cur_align = s->align;
+
+    cur_layer = f->saved_layer;
+    cur_group = f->saved_group;
 }
 
 /* An element ends: back to the style from before it (and before anything left open inside it). */
@@ -2301,6 +2779,203 @@ static void push_frame(const char *name, int nl, const struct style *before, con
         f->id[i] = (char)lower(f->id[i]);
 
     int block = is_block(name, nl);
+    int root = name_is(name, nl, "body") || name_is(name, nl, "html");
+
+    f->position = root ? 0 : cp->position;
+    f->out = 0;
+    f->pin = 0;
+    f->hide_all = 0;
+    f->float_side = 0;
+    f->height = cp->has_height && block ? cp->height : 0;
+    f->min_height = cp->has_minh && block ? cp->min_height : 0;
+    f->overflow = root ? 0 : cp->overflow;
+    f->pad_r = cp->has_pad && cp->pad[1] > 0 ? cp->pad[1] : 0;
+    f->saved_layer = cur_layer;
+    f->saved_group = cur_group;
+    f->fl_push = float_l;
+    f->fr_push = float_r;
+    f->width_given = 0;
+
+    /* clear: below the floats. */
+    if (block && cp->clear >= 1 && cp->clear <= 3 && float_count && !apart && !table_depth)
+    {
+        new_line();
+        for (int i = 0; i < float_count; i++)
+            if ((cp->clear == 3 || cp->clear == floats[i].side) && cursor_y < floats[i].bottom)
+                cursor_y = floats[i].bottom;
+        expire_floats();
+        cursor_x = line_start = left_edge();
+    }
+
+    /* Drawn above the page: positioned things, in z-index order. */
+    if (f->position >= 2)
+    {
+        int layer = cur_layer > 1 ? cur_layer : 1;
+        if (cp->has_z)
+            layer = cp->z < 0 ? -1 : cp->z > 12 ? 13 : 1 + cp->z;
+        if (layer < cur_layer && cur_layer > 0 && !(cp->has_z && cp->z < 0))
+            layer = cur_layer;
+        cur_layer = layer;
+        layers_used |= 1 << (layer + 1);
+    }
+
+    /* Taken out of the page: absolute / fixed, and floats (not in tables or flex rows). */
+    int is_float = !root && !apart && !table_depth && cp->float_side >= 1 && cp->float_side <= 2 &&
+                   f->position != 3 && f->position != 4;
+    if (f->position == 3 || f->position == 4 || is_float)
+    {
+        f->out = is_float ? 2 : 1;
+        f->float_side = is_float ? cp->float_side : 0;
+        if (cursor_x > line_start && is_float)
+            new_line();
+        int static_x = cursor_x > line_start ? cursor_x : left_edge();
+        f->flow.cx = cursor_x; f->flow.cy = cursor_y; f->flow.lh = line_h; f->flow.ls = line_start;
+        f->flow.ps = pending_space; f->flow.lfb = line_first_box; f->flow.lp = line_pad;
+        f->flow.bl = block_left; f->flow.re = right_edge; f->flow.al = cur_align;
+
+        /* What it's positioned in. */
+        f->cont = -1;
+        f->anc_x = side_w();
+        f->anc_y = BAR_H;
+        f->anc_w = WIDTH - side_w() - 10;
+        f->anc_h = HEIGHT - BAR_H;
+        if (f->position == 3)
+            for (int i = frame_count - 2; i >= 0; i--)
+                if (frames[i].position >= 2)
+                {
+                    f->cont = i;
+                    f->anc_x = frames[i].ox;
+                    f->anc_y = frames[i].oy;
+                    f->anc_w = frames[i].cw;
+                    f->anc_h = frames[i].height ? frames[i].height : -1;
+                    break;
+                }
+        if (is_float)
+        {
+            f->anc_x = left_edge();
+            f->anc_w = right_edge - left_edge();
+        }
+
+        /* The offsets, in pixels. */
+        f->off_set = is_float ? 0 : cp->off_set;
+        for (int q = 0; q < 4; q++)
+        {
+            int v = cp->off[q];
+            if (cp->off_pct & (1 << q))
+                v = (q & 1) ? f->anc_w * v / 100 : f->anc_h > 0 ? f->anc_h * v / 100 : 0;
+            f->off[q] = v;
+        }
+
+        /* How wide. */
+        int room = f->anc_w, w = 0;
+        if (cp->has_width)
+        {
+            w = cp->width_pct ? room * cp->width / 100 : cp->width;
+            if (cp->has_max)
+            {
+                int m = cp->max_pct ? room * cp->max_width / 100 : cp->max_width;
+                if (w > m) w = m;
+            }
+            f->width_given = 1;
+        }
+        else if ((f->off_set & 10) == 10)
+        {
+            w = room - f->off[1] - f->off[3];
+            f->width_given = 1;
+        }
+        if (f->width_given && cp->has_width && cp->width <= 2 && !cp->width_pct)
+            f->hide_all = 1;                /* "screen reader only" text */
+        if (cp->clipped || (cp->has_height && cp->height <= 2 && cp->overflow == 2))
+            f->hide_all = 1;
+
+        if (is_float)
+        {
+            int avail = right_edge - left_edge();
+            if (f->width_given && w > avail - 40 && float_count)
+            {
+                /* No room beside the floats already here: below them. */
+                for (int i = 0; i < float_count; i++)
+                    if (cursor_y < floats[i].bottom)
+                        cursor_y = floats[i].bottom;
+                expire_floats();
+                f->flow.cy = cursor_y;
+                f->flow.bl = block_left;
+                f->flow.re = right_edge;
+                avail = right_edge - left_edge();
+            }
+            if (!f->width_given || w > avail)
+                w = f->width_given ? avail : avail;
+            f->x_start = cp->float_side == 1 ? left_edge() : right_edge - w;
+            f->y_start = cursor_y;
+        }
+        else
+        {
+            if (!f->width_given)
+            {
+                int from = (f->off_set & 8) ? f->anc_x + f->off[3] : static_x;
+                w = f->anc_x + room - from - ((f->off_set & 2) ? f->off[1] : 0);
+                if (w > 640) w = 640;
+            }
+            if (f->off_set & 8)
+                f->x_start = f->anc_x + f->off[3];
+            else if (f->off_set & 2)
+                f->x_start = f->anc_x + room - f->off[1] - w;
+            else
+                f->x_start = static_x;
+            if (f->off_set & 1)
+                f->y_start = f->anc_y + f->off[0];
+            else if ((f->off_set & 4) && f->cont < 0)
+                f->y_start = f->anc_y;          /* moved to the bottom at the end */
+            else
+                f->y_start = f->position == 4 ? BAR_H : cursor_y;
+            if (f->off[3] <= -999 || f->off[1] <= -999 || f->off[0] <= -999)
+                f->hide_all = 1;                /* parked off the page */
+        }
+        if (w < 40) w = 40;
+
+        apart++;
+        block_left = f->x_start - list_depth * 26;
+        right_edge = f->x_start + w;
+        f->avail_right = right_edge;
+        cursor_y = f->y_start;
+        cursor_x = line_start = left_edge();
+        line_h = font_height(FONT_UI) + 4;
+        pending_space = 0;
+        line_first_box = box_count;
+        line_pad = 0;
+
+        /* Fixed: pinned to the screen. */
+        if (f->position == 4 && pin_count < MAX_PINS && !cur_group)
+        {
+            pins[pin_count].kind = 1;
+            cur_group = pin_count++;
+        }
+    }
+
+    /* Sticky: scrolls until it reaches the top, then stays while its container is on the screen. */
+    if (f->position == 5 && (cp->off_set & 1) && !apart && !cur_group && pin_count < MAX_PINS)
+    {
+        if (block)
+            new_line();
+        f->pin = pin_count++;
+        pins[f->pin].kind = 2;
+        pins[f->pin].y0 = (short)cursor_y;
+        pins[f->pin].top = (short)cp->off[0];
+        pins[f->pin].limit = -1;
+        pin_parent[f->pin] = (short)(frame_count - 2);
+        cur_group = f->pin;
+    }
+    if (f->position == 2)
+    {
+        f->off_set = cp->off_set;
+        for (int q = 0; q < 4; q++)
+            f->off[q] = (cp->off_pct & (1 << q)) ? 0 : cp->off[q];
+    }
+
+    f->first_box = box_count;
+    f->ox = block ? left_edge() : cursor_x;
+    f->oy = cursor_y;
+    f->cw = right_edge - left_edge();
 
     if ((cp->display == 2 || cp->display == 4 || cp->display == 5) && !block)
     {
@@ -2312,7 +2987,7 @@ static void push_frame(const char *name, int nl, const struct style *before, con
                name_is(name, nl, "table") || name_is(name, nl, "body") || name_is(name, nl, "html");
 
     /* width / max-width, and margin: auto (centred). */
-    if (block && !cell && (cp->has_width || cp->has_max))
+    if (block && !cell && !f->out && (cp->has_width || cp->has_max))
     {
         new_line();
         int room = right_edge - left_edge();
@@ -2336,12 +3011,20 @@ static void push_frame(const char *name, int nl, const struct style *before, con
             cursor_x = line_start = left_edge();
         }
     }
+    if (block)
+    {
+        f->ox = left_edge();
+        f->oy = cursor_y;
+        f->cw = right_edge - left_edge();
+    }
 
     if (cp->bold) s->bold = cp->bold == 1;
     if (cp->italic) s->italic = cp->italic == 1;
     if (cp->underline) s->underline = cp->underline == 1;
     if (cp->align) s->align = cp->align == 1 ? 0 : cp->align;
     if (cp->big) s->big = cp->big == 3 ? 0 : cp->big;
+    if (cp->has_lh) s->lh = cp->lh;
+    if (cp->family) s->mono = cp->family == 2;
     if (cp->has_color)
     {
         s->color = cp->color;
@@ -2418,6 +3101,8 @@ static void push_frame(const char *name, int nl, const struct style *before, con
         cursor_x = line_start = left_edge();
     }
 
+    f->content_top = cursor_y;
+
     /* display: flex (a row) or grid: the children side by side. */
     if ((cp->display == 4 && cp->column != 1) || cp->display == 5)
         f->flex = flex_open(cp, after);
@@ -2452,7 +3137,6 @@ struct table_ctx
 };
 
 static struct table_ctx tables[MAX_TABLES];
-static int table_depth;
 
 /* "40%" / "120" / "120px" -> width in pixels (of `room`), 0 = not given. */
 static int width_value(const char *v, int room)
@@ -2986,6 +3670,11 @@ static void layout(void)
     option_count = 0;
     node_depth = 0;
     void_node = -1;
+    cur_layer = cur_group = apart = 0;
+    layers_used = 2;                /* layer 0: the page */
+    pin_count = 1;
+    float_count = float_l = float_r = 0;
+    pending_count = 0;
 
     while (*p)
     {
@@ -3076,6 +3765,7 @@ static void layout(void)
 
         /* A child of a flex / grid container: its own column. */
         if (!closing && nl > 0 && top_flex() >= 0 && !no_frame(name, nl) && !(IS("br") || IS("wbr")) &&
+            cp.position != 3 && cp.position != 4 &&
             !(IS("input") && contains(tag, "hidden")))
             flex_item(top_flex());
 
@@ -3176,6 +3866,7 @@ static void layout(void)
                 list_depth++;
                 list_number[list_depth] = 0;
                 list_ordered[list_depth] = name[0] == 'o' || name[0] == 'O';
+                list_plain[list_depth] = cp.list_none == 1;
                 new_line();
             }
             else if (closing && list_depth > 0)
@@ -3191,7 +3882,10 @@ static void layout(void)
                 new_line();
                 int bx = left_edge() - 14, by = cursor_y + font_height(FONT_UI) / 2;
 
-                if (list_ordered[list_depth])
+                if ((list_plain[list_depth] && cp.list_none != 2) || cp.list_none == 1 ||
+                    cp.float_side == 1 || cp.float_side == 2 || cp.display == 3 || cp.display == 4)
+                    ;                           /* no marker */
+                else if (list_ordered[list_depth])
                 {
                     char num[8];
                     str_number(num, ++list_number[list_depth]);
@@ -3302,7 +3996,16 @@ static void layout(void)
             }
         }
         else if (IS("img"))
-            image_tag(tag, n, &s);
+        {
+            /* float: left / right (or the old align="left"): the text goes around it. */
+            struct css_props icp = { 0 };
+            char al[12];
+            element_props(name, nl, tag, n, &icp);
+            int side = icp.float_side == 1 || icp.float_side == 2 ? icp.float_side : 0;
+            if (!side && attribute(tag, n, "align", al, sizeof(al)))
+                side = starts_with(al, "left") ? 1 : starts_with(al, "right") ? 2 : 0;
+            image_tag(tag, n, &s, side);
+        }
         else if (IS("table"))
         {
             if (!closing)
@@ -3369,6 +4072,13 @@ static void layout(void)
         table_close();
 
     new_line();
+    for (int i = 0; i < float_count; i++)
+        if (cursor_y < floats[i].bottom)
+            cursor_y = floats[i].bottom;
+    float_count = float_l = float_r = 0;
+    for (int i = 1; i < pin_count; i++)
+        if (pins[i].kind == 2 && pins[i].limit < 0)
+            pins[i].limit = (short)cursor_y;
     content_h = cursor_y + 30;
     fields_fresh = 0;
     if (focus >= field_count)
@@ -5286,7 +5996,7 @@ static void draw(void)
     for (int i = 0; i < box_count; i++)
     {
         struct box *b = &boxes[i];
-        int y = b->y - scroll;
+        int y = box_y(b);
 
         if (y + b->h < BAR_H || y > HEIGHT)
             continue;
@@ -5295,10 +6005,17 @@ static void draw(void)
             hovered_link = b->link;
     }
 
+    /* In layers: the page, then positioned things by z-index. */
+    for (int pass = -1; pass <= 13; pass++)
+    {
+    if (!(layers_used & (1 << (pass + 1))))
+        continue;
     for (int i = 0; i < box_count; i++)
     {
         struct box *b = &boxes[i];
-        int y = b->y - scroll;
+        if (b->layer != pass)
+            continue;
+        int y = box_y(b);
 
         if (y + b->h < BAR_H - 20 || y > HEIGHT)
             continue;
@@ -5353,7 +6070,14 @@ static void draw(void)
         {
             struct webimg *im = b->text >= 0 && b->text < image_count_on_page ? &images[b->text] : 0;
 
-            if (im && im->state == IMG_READY && im->pic.pixels)
+            int full = b->underline | (b->pad << 8);   /* cut off by overflow: hidden (its whole height) */
+            if (im && im->state == IMG_READY && im->pic.pixels && full > b->h)
+            {
+                int sh = im->pic.h * b->h / full;
+                if (sh > 0)
+                    picture(im->pic.pixels, im->pic.w, sh, b->x, y, b->w, b->h);
+            }
+            else if (im && im->state == IMG_READY && im->pic.pixels)
                 picture(im->pic.pixels, im->pic.w, im->pic.h, b->x, y, b->w, b->h);
             else
                 round_rect(b->x, y, b->w, b->h, 6, theme.light ? 0xE9EDF3 : 0x1A2030, 255);
@@ -5376,6 +6100,8 @@ static void draw(void)
             break;
         }
         }
+    }
+
     }
 
     /* Scroll bar. */
@@ -5994,7 +6720,7 @@ static void click(int x, int y)
             {
                 struct box *b = &boxes[i];
                 if (b->node >= 0 && (pass == 1 || b->type != BOX_BACK) &&
-                    inside(x, y, b->x - 2, b->y - scroll - 2, b->w + 4, b->h + 4))
+                    inside(x, y, b->x - 2, box_y(b) - 2, b->w + 4, b->h + 4))
                 {
                     node = b->node;
                     break;
@@ -6020,7 +6746,7 @@ static void click(int x, int y)
         struct box *b = &boxes[i];
 
         if (b->type < BOX_INPUT || b->text < 0 || b->text >= field_count ||
-            !inside(x, y, b->x - 2, b->y - scroll - 2, b->w + 4, b->h + 4))
+            !inside(x, y, b->x - 2, box_y(b) - 2, b->w + 4, b->h + 4))
             continue;
 
         int fi = b->text;
@@ -6049,7 +6775,7 @@ static void click(int x, int y)
     {
         struct box *b = &boxes[i];
 
-        if (b->link >= 0 && inside(x, y, b->x - 4, b->y - scroll, b->w + 8, b->h + 2))
+        if (b->link >= 0 && inside(x, y, b->x - 4, box_y(b), b->w + 8, b->h + 2))
         {
             char href[URL_MAX];
 
