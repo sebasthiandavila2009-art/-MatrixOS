@@ -6,9 +6,20 @@
 
 MatrixOS is being built to provide a modern, independent software platform designed for future devices, including smartphones and other connected hardware.
 
+## Screenshots
+
+![The MatrixOS desktop](docs/screenshots/desktop.png)
+
+| | |
+|:-:|:-:|
+| ![Login screen](docs/screenshots/login.png) | ![The Web app's start page](docs/screenshots/web.png) |
+| Login | Web, with the Sora start page |
+| ![Settings](docs/screenshots/settings.png) | ![Photos](docs/screenshots/photos.png) |
+| Settings | Photos |
+
 ## Development Status
 
-**Version:** 1.9 (kernel 4.9)
+**Version:** 5.0
 **Status:** Early Development — boots to a full-colour 1280x720 desktop
 
 What works today:
