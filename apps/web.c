@@ -131,6 +131,8 @@ struct webimg
 {
     char url[IMG_URL];
     int data_at, data_len;      /* data: pictures: where the base64 text is in the page */
+    int data_kind;              /* 0 base64, 1 %-escaped text (data:image/svg+xml,...), 2 an <svg> in the page */
+    u32 color;                  /* SVG: what currentColor is */
     short attr_w, attr_h;       /* width= / height= (0 = not given) */
     int nat_w, nat_h;           /* its real size, once known */
     int state;
@@ -256,6 +258,7 @@ static void load_post(const char *where, int keep, const char *post);
 static void file_page(const char *url, int keep);
 struct webimg;
 static int store_picture(struct webimg *im, u32 mark, unsigned char *data, int length, int keep_data);
+extern u32 svg_current_color;
 static void relayout(void);
 
 /* ---------- small helpers ---------- */
@@ -2220,8 +2223,7 @@ static void image_tag(const char *tag, int n, struct style *st, int side)
     if (st->hidden)
         return;
 
-    if ((!attribute(tag, n, "src", src, sizeof(src)) || !src[0] || starts_with(src, "data:image/gif") ||
-         starts_with(src, "data:image/svg")) && !attribute(tag, n, "data-src", src, sizeof(src)))
+    if ((!attribute(tag, n, "src", src, sizeof(src)) || !src[0] || starts_with(src, "data:image/gif")) && !attribute(tag, n, "data-src", src, sizeof(src)))
         src[0] = 0;
     if (!attribute_text(tag, n, "alt", alt, sizeof(alt)))
         alt[0] = 0;
@@ -2229,8 +2231,8 @@ static void image_tag(const char *tag, int n, struct style *st, int side)
     int aw = number_attr(tag, n, "width"), ah = number_attr(tag, n, "height");
     int idx = -1;
 
-    /* Tracking pixels and SVG pictures aren't worth showing. */
-    int skip = !src[0] || (aw && aw <= 2) || (ah && ah <= 2) || contains(src, ".svg");
+    /* Tracking pixels aren't worth showing. */
+    int skip = !src[0] || (aw && aw <= 2) || (ah && ah <= 2);
 
     if (!skip && image_count_on_page < MAX_IMAGES)
     {
@@ -2239,21 +2241,43 @@ static void image_tag(const char *tag, int n, struct style *st, int side)
 
         if (fields_fresh)
         {
-            im->data_at = im->data_len = 0;
+            im->data_at = im->data_len = im->data_kind = 0;
+            im->color = 0xFF000000u;
             if (starts_with(src, "data:"))
             {
-                /* The picture is in the page itself, after "base64,". */
+                /* The picture is in the page itself, after "base64," (or after the comma: text). */
                 str_copy(im->url, "data:", IMG_URL);
-                for (int k = 0; k + 7 < n; k++)
+                int at = -1;
+                for (int k = 0; k + 5 < n && at < 0; k++)
+                    if (starts_with(tag + k, "data:"))
+                        at = k;
+                for (int k = at; at >= 0 && k < n && tag[k] != '"' && tag[k] != '\''; k++)
+                {
                     if (starts_with(tag + k, "base64,"))
                     {
-                        int e = k + 7;
+                        k += 7;
+                        int e = k;
                         while (e < n && tag[e] != '"' && tag[e] != '\'' && tag[e] != ' ' && tag[e] != '>')
                             e++;
-                        im->data_at = (int)(tag + k + 7 - page);
-                        im->data_len = e - (k + 7);
+                        im->data_at = (int)(tag + k - page);
+                        im->data_len = e - k;
                         break;
                     }
+                    if (tag[k] == ',')
+                    {
+                        k++;
+                        char q = '"';
+                        for (int b = at; b > 0; b--)
+                            if (tag[b - 1] == '"' || tag[b - 1] == '\'') { q = tag[b - 1]; break; }
+                        int e = k;
+                        while (e < n && tag[e] != q)
+                            e++;
+                        im->data_at = (int)(tag + k - page);
+                        im->data_len = e - k;
+                        im->data_kind = 1;
+                        break;
+                    }
+                }
             }
             else
                 resolve_link(src, path, im->url, IMG_URL);
@@ -3632,6 +3656,110 @@ static void flex_close(int ti)
     }
 }
 
+/* An <svg> picture in the page: shown like an <img>, drawn from the page's own text. */
+static const char *inline_svg(const char *name, int nl, const char *tag, int n, const char *after, struct style *st)
+{
+    const char *q = after;
+    int depth = 1;
+    if (tag[n - 1] == '/')
+        return after;
+    while (*q)
+    {
+        if (q[0] == '<' && q[1] == '/' && starts_with(q + 2, "svg"))
+        {
+            if (--depth == 0)
+                break;
+        }
+        else if (q[0] == '<' && starts_with(q + 1, "svg") && (q[4] == ' ' || q[4] == '>' || q[4] == '\n'))
+            depth++;
+        q++;
+    }
+    const char *end = q;
+    while (*end && *end != '>')
+        end++;
+    if (*end)
+        end++;
+    if (st->hidden || image_count_on_page >= MAX_IMAGES)
+        return end;
+
+    struct css_props cp = { 0 };
+    element_props(name, nl, tag, n, &cp);
+    if (cp.display == 1)
+        return end;
+
+    /* How big: width= / height=, CSS, or a small icon in the shape of its viewBox. */
+    char buf[64];
+    int w = 0, h = 0, pct;
+    if (attribute(tag, n, "width", buf, sizeof(buf)))
+    {
+        int l = css_length(buf, str_len(buf), &pct);
+        if (l > 0 && !pct) w = l;
+    }
+    if (attribute(tag, n, "height", buf, sizeof(buf)))
+    {
+        int l = css_length(buf, str_len(buf), &pct);
+        if (l > 0 && !pct) h = l;
+    }
+    if (cp.has_width && !cp.width_pct && cp.width > 0) w = cp.width;
+    if (cp.has_height && cp.height > 0) h = cp.height;
+    int vbw = 0, vbh = 0;
+    if (attribute(tag, n, "viewBox", buf, sizeof(buf)) || attribute(tag, n, "viewbox", buf, sizeof(buf)))
+    {
+        int vals[4], k = 0, len, cnt = 0;
+        while (cnt < 4 && css_word(buf, str_len(buf), &k, &len))
+        {
+            vals[cnt++] = css_length(buf + k, len, &pct);
+            k += len;
+        }
+        if (cnt == 4) { vbw = vals[2]; vbh = vals[3]; }
+    }
+    if (!w && !h)
+    {
+        if (vbw <= 0 || vbh <= 0)
+            return end;
+        h = 20;
+        w = h * vbw / vbh;
+    }
+    else if (!w)
+        w = vbw > 0 && vbh > 0 ? h * vbw / vbh : h;
+    else if (!h)
+        h = vbw > 0 && vbh > 0 ? w * vbh / vbw : w;
+    int room = right_edge - left_edge();
+    if (w > room && room > 40)
+    {
+        h = h * room / w;
+        w = room;
+    }
+    if (w <= 2 || h <= 2 || h > 3000)
+        return end;
+
+    int idx = image_count_on_page++;
+    struct webimg *im = &images[idx];
+    if (fields_fresh)
+    {
+        str_copy(im->url, "inline:svg", IMG_URL);
+        im->data_at = (int)(tag - 1 - page);
+        im->data_len = (int)(end - (tag - 1));
+        im->data_kind = 2;
+        im->color = 0xFF000000u | (color_for(st) & 0xFFFFFF);
+        im->attr_w = (short)w;
+        im->attr_h = (short)h;
+        im->nat_w = im->nat_h = 0;
+        im->state = IMG_WAITING;
+        im->pic.pixels = 0;
+    }
+    place_inline(w, h);
+    struct box *b = add_box(BOX_IMAGE, cursor_x, cursor_y + (font_height(FONT_UI) - h) / 2, w, h, 0);
+    if (b)
+    {
+        b->text = idx;
+        b->link = (short)st->link;
+    }
+    cursor_x += w;
+    pending_space = 1;
+    return end;
+}
+
 static int top_flex(void)
 {
     return frame_count > 0 ? frames[frame_count - 1].flex : -1;
@@ -3923,6 +4051,8 @@ static void layout(void)
         }
         else if (IS("form") || IS("input") || IS("button") || IS("textarea") || IS("select"))
             p = form_tag(name, tag, n, closing, p);
+        else if (IS("svg") && !closing)
+            p = inline_svg(name, nl, tag, n, p, &s);
         else if (IS("svg") || IS("noscript") || IS("template") || IS("iframe"))
         {
             /* Things we can't show: skip what's inside. */
@@ -4819,12 +4949,16 @@ static int store_picture(struct webimg *im, u32 mark, unsigned char *data, int l
 
     if (!pic_info(data, (u32)length, &nw, &nh) || nw <= 0 || nh <= 0)
         return 0;
+    svg_current_color = im->color ? im->color : 0xFF000000u;
 
     im->nat_w = nw;
     im->nat_h = nh;
     image_size_shown(im, &w, &h);
-    if (w > nw) w = nw;             /* never bigger than it really is */
-    if (h > nh) h = nh;
+    if (pic_kind(data, (u32)length) != PIC_SVG)
+    {
+        if (w > nw) w = nw;         /* never bigger than it really is (SVG: drawn at any size) */
+        if (h > nh) h = nh;
+    }
 
     /* Not enough memory left for it: leave the description instead. */
     if (mem_free() < (u32)w * (u32)h * 4 + 1024 * 1024)
@@ -5211,7 +5345,37 @@ pictures:
         u32 mark = mem_mark();
         int ok = 0;
 
-        if (starts_with(im->url, "data:"))
+        if (im->data_kind == 2 && im->data_len > 0 && im->data_at + im->data_len <= MAX_PAGE)
+            ok = store_picture(im, mark, (unsigned char *)page + im->data_at, im->data_len, 0);
+        else if (im->data_kind == 1 && starts_with(im->url, "data:"))
+        {
+            /* Text with %-escapes. */
+            unsigned char *buf = im->data_len > 0 ? mem_alloc((u32)im->data_len + 1) : 0;
+            if (buf)
+            {
+                int k = 0;
+                for (int i = 0; i < im->data_len; i++)
+                {
+                    char c = page[im->data_at + i];
+                    int h1, h2;
+                    if (c == '%' && i + 2 < im->data_len && (h1 = hexval(page[im->data_at + i + 1])) >= 0 &&
+                        (h2 = hexval(page[im->data_at + i + 2])) >= 0)
+                    {
+                        buf[k++] = (unsigned char)(h1 * 16 + h2);
+                        i += 2;
+                    }
+                    else if (c == '&' && starts_with(page + im->data_at + i, "&quot;"))
+                    {
+                        buf[k++] = '"';
+                        i += 5;
+                    }
+                    else
+                        buf[k++] = (unsigned char)c;
+                }
+                ok = store_picture(im, mark, buf, k, 0);
+            }
+        }
+        else if (starts_with(im->url, "data:"))
         {
             unsigned char *buf = im->data_len > 0 ? mem_alloc((u32)im->data_len) : 0;
             char saved = 0;

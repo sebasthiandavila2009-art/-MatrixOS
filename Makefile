@@ -61,7 +61,7 @@ $(BUILD)/apps/%.o: apps/%.c apps/matrix.h include/matrix_abi.h
 	$(CC) $(CFLAGS) -c $< -o $@
 
 # The app library: every app links it, and only takes the parts it uses.
-LIB_SOURCES = matrix textedit image mp3 mem malloc video
+LIB_SOURCES = matrix textedit image svg mp3 mem malloc video
 LIB_OBJECTS = $(patsubst %,$(BUILD)/lib/%.o,$(LIB_SOURCES))
 
 # The MP3 decoder (minimp3) uses floating point: built with the x87 maths
@@ -76,6 +76,13 @@ $(BUILD)/lib/mp3.o: apps/lib/mp3.c apps/lib/mp3.h apps/lib/minimp3/minimp3.h
 $(BUILD)/lib/video.o: apps/lib/video.c apps/lib/video.h apps/lib/pl_mpeg/pl_mpeg.h
 	@mkdir -p $(dir $@)
 	$(CC) $(APP_FPU_CFLAGS) -Iapps/lib/minimp3 -c $< -o $@
+
+# SVG pictures: floating point too.
+$(BUILD)/lib/svg.o: apps/lib/svg.c apps/matrix.h include/matrix_abi.h
+	@mkdir -p $(dir $@)
+	$(CC) $(filter-out -mno-80387,$(CFLAGS)) -c $< -o $@
+
+$(BUILD)/lib/image.o: apps/lib/webp.c apps/lib/vp8tables.h
 
 $(BUILD)/lib/%.o: apps/lib/%.c apps/matrix.h include/matrix_abi.h
 	@mkdir -p $(dir $@)

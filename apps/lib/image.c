@@ -1780,6 +1780,12 @@ static int bmp_decode(const u8 *data, u32 length, struct sink *s, int max_w, int
 }
 
 
+#include "webp.c"
+
+int svg_is(const u8 *d, u32 n);
+int svg_size(const u8 *d, u32 n, int *w, int *h);
+int svg_render(const u8 *d, u32 n, u32 *out, int w, int h);
+
 /* ---------- the public part ---------- */
 
 int pic_kind(const u8 *d, u32 n)
@@ -1792,6 +1798,10 @@ int pic_kind(const u8 *d, u32 n)
         return PIC_GIF;
     if (n >= 2 && d[0] == 'B' && d[1] == 'M')
         return PIC_BMP;
+    if (n >= 16 && d[0] == 'R' && d[1] == 'I' && d[2] == 'F' && d[3] == 'F' && d[8] == 'W' && d[9] == 'E' && d[10] == 'B' && d[11] == 'P')
+        return PIC_WEBP;
+    if (svg_is(d, n))
+        return PIC_SVG;
     return PIC_UNKNOWN;
 }
 
@@ -1806,12 +1816,46 @@ int pic_decode(const void *file, u32 length, struct pic *out, int max_w, int max
     out->pixels = 0;
     s.out = 0;
 
+    if (pic_kind(d, length) == PIC_SVG)
+    {
+        /* Drawn straight at the size wanted (it may grow: it's not made of pixels). */
+        int nw, nh;
+        if (!svg_size(d, length, &nw, &nh))
+            return 0;
+        int dw = nw, dh = nh;
+        if (max_w > 0 && max_h > 0)
+        {
+            dw = max_w;
+            dh = (int)((u32)nh * (u32)max_w / (u32)nw);
+            if (dh > max_h)
+            {
+                dh = max_h;
+                dw = (int)((u32)nw * (u32)max_h / (u32)nh);
+            }
+        }
+        else if (max_w > 0 && dw > max_w) { dh = (int)((u32)dh * (u32)max_w / (u32)dw); dw = max_w; }
+        if (dw < 1) dw = 1;
+        if (dh < 1) dh = 1;
+        u32 *px = mem_alloc((u32)dw * (u32)dh * 4);
+        if (!px || !svg_render(d, length, px, dw, dh))
+        {
+            mem_release(mark);
+            return 0;
+        }
+        out->w = dw;
+        out->h = dh;
+        out->pixels = px;
+        mem_release((u32)px + (u32)dw * (u32)dh * 4);
+        return 1;
+    }
+
     switch (pic_kind(d, length))
     {
     case PIC_PNG: ok = png_decode(d, length, &s, max_w, max_h); break;
     case PIC_JPEG: ok = jpeg_decode(d, length, &s, max_w, max_h); break;
     case PIC_GIF: ok = gif_decode(d, length, &s, max_w, max_h); break;
     case PIC_BMP: ok = bmp_decode(d, length, &s, max_w, max_h); break;
+    case PIC_WEBP: ok = webp_decode(d, length, &s, max_w, max_h); break;
     }
 
     if (!ok || !s.out)
@@ -1857,6 +1901,10 @@ int pic_info(const void *file, u32 length, int *w, int *h)
         *h = d[22] | d[23] << 8;
         if (*h > 32767) *h = 65536 - *h;
         return 1;
+    case PIC_WEBP:
+        return webp_size(d, length, w, h);
+    case PIC_SVG:
+        return svg_size(d, length, w, h);
     case PIC_JPEG:
         for (u32 p = 2; p + 9 < length;)
         {
@@ -1924,7 +1972,7 @@ int pic_name(const char *name)
     while (name[n])
         n++;
 
-    static const char *const ext[] = { ".png", ".jpg", ".jpeg", ".gif", ".bmp" };
+    static const char *const ext[] = { ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".svg" };
     for (unsigned int e = 0; e < sizeof(ext) / sizeof(ext[0]); e++)
     {
         int k = 0;
