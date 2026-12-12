@@ -118,7 +118,7 @@ static inline int file_list(const char *folder, int n, char name[64]) { return s
    gets EVENT_APP_NET (key = id) when it's finished. */
 static inline int net_fetch(const char *url) { return syscall5(SYS_NET_FETCH, (u32)url, 0, 0, 0, 0); }
 /* Pictures from files (apps/lib/image.c): PNG, JPEG, GIF and BMP. */
-enum { PIC_UNKNOWN, PIC_PNG, PIC_JPEG, PIC_GIF, PIC_BMP };
+enum { PIC_UNKNOWN, PIC_PNG, PIC_JPEG, PIC_GIF, PIC_BMP, PIC_WEBP, PIC_SVG };
 struct pic { int w, h; u32 *pixels; };     /* 0xAARRGGBB */
 int pic_kind(const unsigned char *data, u32 length);
 /* Decode a picture file; bigger than max_w x max_h (0 = any) is shrunk to fit. 1 = ok. */
@@ -146,6 +146,8 @@ static inline int cookie_set(const char *url, const char *line)
 { return syscall5(SYS_COOKIE_SET, (u32)url, (u32)line, 0, 0, 0); }
 static inline int net_security(int id, char *reason, int size)
 { return syscall5(SYS_NET_SECURITY, id, (u32)reason, size, 0, 0); }
+static inline int net_allow(const char *host)
+{ return syscall5(SYS_NET_ALLOW, (u32)host, 0, 0, 0, 0); }
 
 /* A system sound: "notification", "error", "button_click", "app_open" ... */
 static inline int system_sound(const char *name) { return syscall5(SYS_SYSTEM_SOUND, (u32)name, 0, 0, 0, 0); }

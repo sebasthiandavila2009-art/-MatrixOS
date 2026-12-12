@@ -21,6 +21,11 @@
  */
 #include "matrix.h"
 #include "webdom.h"
+#include "lib/ttf.h"
+
+void *malloc(unsigned long n);
+void *realloc(void *p, unsigned long n);
+void free(void *p);
 
 /* For webdom.c (document.cookie), which doesn't see the system calls. */
 int web_cookie_get(const char *url, char *out, int size) { return cookie_get(url, out, size); }
@@ -59,6 +64,7 @@ struct box
     unsigned char type, font, underline, pad;
     signed char layer;          /* drawing order: 0 the page, above it positioned things (z-index) */
     unsigned char group;        /* pinned in place: an entry in pins[], 0 = scrolls with the page */
+    unsigned char face, fpx;    /* text in a font from a file (faces[]) at fpx pixels; face 0 = built-in */
     short x, y, w, h;
     u32 color;
     short link;                 /* -1 = not a link */
@@ -131,6 +137,8 @@ struct webimg
 {
     char url[IMG_URL];
     int data_at, data_len;      /* data: pictures: where the base64 text is in the page */
+    int data_kind;              /* 0 base64, 1 %-escaped text (data:image/svg+xml,...), 2 an <svg> in the page */
+    u32 color;                  /* SVG: what currentColor is */
     short attr_w, attr_h;       /* width= / height= (0 = not given) */
     int nat_w, nat_h;           /* its real size, once known */
     int state;
@@ -173,7 +181,9 @@ static u32 page_memory;             /* app memory from here on belongs to this p
 
 /* https: was the site confirmed? 1 yes, 0 no (you chose to go on), -1 not https */
 static int page_secure = -1;
-static char page_security[96];
+static char page_security[260];   /* see net_security: "1|authority|site|issuer|expires|TLS|cipher" */
+static int page_mixed;             /* an https page that loaded parts over plain http */
+static int lock_open;              /* the lock's details are showing */
 static char exceptions[16][96];         /* sites you opened anyway, this session */
 static int exception_count;
 static char warned_url[URL_MAX];
@@ -256,6 +266,7 @@ static void load_post(const char *where, int keep, const char *post);
 static void file_page(const char *url, int keep);
 struct webimg;
 static int store_picture(struct webimg *im, u32 mark, unsigned char *data, int length, int keep_data);
+extern u32 svg_current_color;
 static void relayout(void);
 
 /* ---------- small helpers ---------- */
@@ -324,6 +335,11 @@ struct style
     int hidden;                 /* display: none on something that may be left open (<p>, <li>) */
     int lh;                     /* line-height: 0 normal, > 0 pixels, < 0 a multiple (-150 = 1.5) */
     int mono;                   /* font-family: a monospace one */
+    int face;                   /* a font from a file (faces[]), 0 = the built-in ones */
+    int weight;                 /* font-weight 100..900, 0 = from bold / headings */
+    int px;                     /* font-size in pixels (only for faces), 0 = the usual size */
+    const char *family;         /* font-family as written (for faces) */
+    int family_len;
 };
 
 static int cursor_x, cursor_y, line_h, line_start;
@@ -481,6 +497,7 @@ static struct box *add_box(int type, int x, int y, int w, int h, u32 color)
     b->pad = 0;                 /* backgrounds: corner radius + 1 (0 = the usual 6) */
     b->node = current_node();
     b->layer = (signed char)cur_layer;
+    b->face = b->fpx = 0;
     b->group = (unsigned char)(cur_group | (apart ? 0x80 : 0));
     return b;
 }
@@ -507,10 +524,340 @@ static u32 color_for(struct style *s)
     return readable(c, s->bg);
 }
 
+/* ---------- fonts from files (TrueType): Sora is built in, pages add theirs with @font-face ---------- */
+
+#define MAX_FACES 24
+struct face
+{
+    char family[40];
+    int weight, builtin;
+    char url[IMG_URL];
+    int state;                  /* 0 not loaded, 1 loading, 2 ready, 3 failed */
+    int wanted;                 /* text on the page asked for it */
+    unsigned char *data;
+    struct ttf_font *font;
+};
+static struct face faces[MAX_FACES];   /* [0] unused: face 0 = the built-in fonts */
+static int face_count = 1, face_fetch_id = -1, face_fetching, face_generation;
+
+static int same_name(const char *a, int an, const char *b)
+{
+    int i = 0;
+    for (; i < an && b[i]; i++)
+        if (lower(a[i]) != lower(b[i]))
+            return 0;
+    return i == an && !b[i];
+}
+
+static void face_add(const char *family, int flen, int weight, const char *url, int builtin)
+{
+    while (flen && (*family == ' ' || *family == '"' || *family == '\'')) { family++; flen--; }
+    while (flen && (family[flen - 1] == ' ' || family[flen - 1] == '"' || family[flen - 1] == '\'')) flen--;
+    if (!flen || flen >= 40 || face_count >= MAX_FACES)
+        return;
+    for (int i = 1; i < face_count; i++)
+        if (str_eq(faces[i].url, url) && faces[i].weight == weight)
+            return;
+    struct face *f = &faces[face_count++];
+    for (int i = 0; i < flen; i++) f->family[i] = family[i];
+    f->family[flen] = 0;
+    f->weight = weight ? weight : 400;
+    f->builtin = builtin;
+    str_copy(f->url, url, IMG_URL);
+    f->state = 0;
+    f->wanted = 0;
+    f->data = 0;
+    f->font = 0;
+}
+
+static void face_ready(struct face *f, unsigned char *data, int length)
+{
+    f->font = length > 0 ? ttf_open(data, (unsigned int)length) : 0;
+    if (f->font)
+    {
+        f->data = data;
+        f->state = 2;
+        face_generation++;
+    }
+    else
+    {
+        if (data) free(data);
+        f->state = 3;
+    }
+}
+
+static void face_load_file(struct face *f)
+{
+    unsigned char *buf = malloc(1 << 19);
+    int n = buf ? file_read(f->url, buf, 1 << 19) : 0;
+    if (n > 0)
+    {
+        unsigned char *b2 = realloc(buf, (unsigned long)n);
+        if (b2) buf = b2;
+    }
+    face_ready(f, buf, n);
+}
+
+/* The face for a style: its font-family list, the nearest weight we have. 0 = built-in fonts. */
+static int face_lookup(const char *fam, int len, int weight)
+{
+    static const char *last_fam;
+    static int last_len, last_weight, last_gen = -1, last_result;
+    if (fam == last_fam && len == last_len && weight == last_weight && last_gen == face_generation)
+        return last_result;
+
+    int result = 0;
+    for (int k = 0; k < len && !result;)
+    {
+        while (k < len && (fam[k] == ' ' || fam[k] == ',')) k++;
+        int st = k;
+        char q = 0;
+        while (k < len && (q || fam[k] != ','))
+        {
+            if (fam[k] == '"' || fam[k] == '\'') q = q ? 0 : fam[k];
+            k++;
+        }
+        int a = st, b = k;
+        while (a < b && (fam[a] == ' ' || fam[a] == '"' || fam[a] == '\'')) a++;
+        while (b > a && (fam[b - 1] == ' ' || fam[b - 1] == '"' || fam[b - 1] == '\'' || fam[b - 1] == '!')) b--;
+        if (b <= a) continue;
+
+        int best = 0, best_d = 99999, waiting = 0;
+        for (int i = 1; i < face_count; i++)
+        {
+            struct face *f = &faces[i];
+            if (f->state == 3 || !same_name(fam + a, b - a, f->family))
+                continue;
+            int d = f->weight - weight;
+            if (d < 0) d = -d * 2 + 1;          /* a bit bolder beats a bit lighter */
+            if (d < best_d) { best_d = d; best = i; }
+        }
+        if (!best)
+            continue;
+        struct face *f = &faces[best];
+        f->wanted = 1;
+        if (f->state == 0 && !is_web(f->url))
+            face_load_file(f);
+        if (f->state == 2)
+            result = best;
+        else
+        {
+            /* not here yet: another weight of the same family, if one is */
+            for (int i = 1; i < face_count; i++)
+                if (faces[i].state == 2 && same_name(fam + a, b - a, faces[i].family))
+                    result = i;
+            waiting = 1;
+        }
+        if (!result && waiting)
+            break;                              /* comes later: built-in until then */
+    }
+    last_fam = fam;
+    last_len = len;
+    last_weight = weight;
+    last_gen = face_generation;
+    last_result = result;
+    return result;
+}
+
+/* Fonts from the last page go (the built-in ones stay). */
+static void faces_forget_page(void);
+
+static void faces_init(void)
+{
+    static const struct { int w; const char *file; } sora[4] = {
+        { 300, "/System/Fonts/Sora-Light.ttf" }, { 400, "/System/Fonts/Sora-Regular.ttf" },
+        { 600, "/System/Fonts/Sora-SemiBold.ttf" }, { 700, "/System/Fonts/Sora-Bold.ttf" },
+    };
+    for (int i = 0; i < 4; i++)
+        face_add("Sora", 4, sora[i].w, sora[i].file, 1);
+}
+
+/* Letters drawn once per face and size. */
+#define GC_COUNT 12
+#define GC_SLOTS 236
+struct gslot { short w, h, left, top; int adv; unsigned char *a; char done; };
+struct gcache { int face, px; unsigned int used; int asc, desc; struct gslot g[GC_SLOTS]; };
+static struct gcache *gcaches[GC_COUNT];
+static unsigned int gc_clock;
+static const unsigned short gc_extra[12] = { 0x2013, 0x2014, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2026,
+                                             0x20AC, 0x2122, 0xFFFD, 0 };
+
+static void gcache_free(struct gcache *c)
+{
+    for (int i = 0; i < GC_SLOTS; i++)
+        if (c->g[i].a) free(c->g[i].a);
+    free(c);
+}
+
+static struct gcache *gcache_get(int face, int px)
+{
+    int oldest = 0;
+    for (int i = 0; i < GC_COUNT; i++)
+    {
+        if (gcaches[i] && gcaches[i]->face == face && gcaches[i]->px == px)
+        {
+            gcaches[i]->used = ++gc_clock;
+            return gcaches[i];
+        }
+        if (!gcaches[i] || (gcaches[oldest] && gcaches[i]->used < gcaches[oldest]->used))
+            oldest = i;
+    }
+    if (gcaches[oldest])
+        gcache_free(gcaches[oldest]);
+    struct gcache *c = malloc(sizeof(struct gcache));
+    gcaches[oldest] = c;
+    if (!c)
+        return 0;
+    for (u32 i = 0; i < sizeof(*c); i++) ((char *)c)[i] = 0;
+    c->face = face;
+    c->px = px;
+    c->used = ++gc_clock;
+    int gap;
+    ttf_metrics(faces[face].font, px, &c->asc, &c->desc, &gap);
+    return c;
+}
+
+static void faces_forget_page(void)
+{
+    for (int i = 0; i < GC_COUNT; i++)
+        if (gcaches[i] && !faces[gcaches[i]->face].builtin)
+        {
+            gcache_free(gcaches[i]);
+            gcaches[i] = 0;
+        }
+    int k = 1;
+    for (int i = 1; i < face_count; i++)
+        if (faces[i].builtin)
+            faces[k++] = faces[i];
+        else
+        {
+            if (faces[i].font) ttf_close(faces[i].font);
+            if (faces[i].data) free(faces[i].data);
+        }
+    face_count = k;
+    face_fetch_id = -1;
+    face_generation++;
+}
+
+/* Next character (UTF-8 or a single byte). */
+static int next_char(const char **p)
+{
+    const unsigned char *s = (const unsigned char *)*p;
+    int c = *s++;
+    if (c >= 0xC0 && (s[0] & 0xC0) == 0x80)
+    {
+        if (c < 0xE0) { c = ((c & 31) << 6) | (s[0] & 63); s++; }
+        else if (c < 0xF0 && (s[1] & 0xC0) == 0x80) { c = ((c & 15) << 12) | ((s[0] & 63) << 6) | (s[1] & 63); s += 2; }
+        else if ((s[1] & 0xC0) == 0x80 && (s[2] & 0xC0) == 0x80) { c = 0xFFFD; s += 3; }
+    }
+    *p = (const char *)s;
+    return c;
+}
+
+static struct gslot *glyph_of(struct gcache *c, int cp)
+{
+    int slot = -1;
+    if (cp >= 32 && cp < 256) slot = cp - 32;
+    else
+        for (int i = 0; gc_extra[i]; i++)
+            if (gc_extra[i] == cp) { slot = 224 + i; break; }
+    if (slot < 0) { slot = '?' - 32; cp = '?'; }
+    struct gslot *g = &c->g[slot];
+    if (!g->done)
+    {
+        struct ttf_glyph tg;
+        g->done = 1;
+        if (!ttf_glyph(faces[c->face].font, cp, c->px, &tg) && cp != '?')
+            return glyph_of(c, '?');
+        g->w = (short)tg.w; g->h = (short)tg.h; g->left = (short)tg.left; g->top = (short)tg.top;
+        g->adv = tg.advance;
+        g->a = tg.alpha;
+    }
+    return g;
+}
+
+static int face_width(const char *str, int face, int px)
+{
+    struct gcache *c = gcache_get(face, px);
+    if (!c) return text_width(str, FONT_UI);
+    int w = 0;
+    while (*str)
+        w += glyph_of(c, next_char(&str))->adv;
+    return (w + 32) >> 6;
+}
+
+static int face_height(int face, int px)
+{
+    struct gcache *c = gcache_get(face, px);
+    return c ? c->asc + c->desc : font_height(FONT_UI);
+}
+
+static void face_draw(int x, int y, const char *str, u32 color, int face, int px, int w, int h)
+{
+    struct gcache *c = gcache_get(face, px);
+    if (!c || w <= 0 || h <= 0)
+        return;
+    int pad = 4, bw = w + pad * 2;
+    u32 mark = mem_mark();
+    u32 *buf = mem_alloc((u32)(bw * h) * 4);
+    unsigned char *cov = mem_alloc((u32)(bw * h));
+    if (!buf || !cov)
+    {
+        mem_release(mark);
+        return;
+    }
+    for (int i = 0; i < bw * h; i++) cov[i] = 0;
+    int pen = pad << 6;
+    while (*str)
+    {
+        struct gslot *g = glyph_of(c, next_char(&str));
+        int ox = (pen >> 6) + g->left, oy = c->asc + g->top;
+        for (int yy = 0; yy < g->h; yy++)
+        {
+            int Y = oy + yy;
+            if (Y < 0 || Y >= h) continue;
+            for (int xx = 0; xx < g->w; xx++)
+            {
+                int X = ox + xx;
+                if (X < 0 || X >= bw) continue;
+                int v = cov[Y * bw + X] + g->a[yy * g->w + xx];
+                cov[Y * bw + X] = (unsigned char)(v > 255 ? 255 : v);
+            }
+        }
+        pen += g->adv;
+    }
+    u32 rgb = color & 0xFFFFFF;
+    for (int i = 0; i < bw * h; i++)
+        buf[i] = ((u32)cov[i] << 24) | rgb;
+    picture(buf, bw, h, x - pad, y, bw, h);
+    mem_release(mark);
+}
+
+/* Which face (0 = built-in) and size a piece of text uses. */
+static int style_face(struct style *s, int *px)
+{
+    if (!s->family || s->pre || s->code || s->mono || !face_count)
+        return 0;
+    int weight = s->weight ? s->weight : s->heading == 1 ? 700 : s->heading ? 600 : s->bold ? 700 : 400;
+    int face = face_lookup(s->family, s->family_len, weight);
+    if (!face)
+        return 0;
+    *px = s->px ? s->px : s->heading == 1 || s->big == 2 ? 28 : s->heading == 2 ? 22 : s->heading == 3 ? 18 :
+          s->heading || s->big == 1 ? 17 : 15;
+    if (*px > 160) *px = 160;
+    return face;
+}
+
+static int word_width(const char *word, int font, int face, int px)
+{
+    return face ? face_width(word, face, px) : text_width(word, font);
+}
+
 static void add_word(const char *w, int n, struct style *s)
 {
     int font = font_for(s);
     char word[128];
+    int fpx = 0, face = style_face(s, &fpx);
 
     /* Very long: a piece at a time. */
     if (n > 127 && !s->pre)
@@ -525,12 +872,12 @@ static void add_word(const char *w, int n, struct style *s)
         word[i] = w[i];
     word[n] = 0;
 
-    int width = text_width(word, font);
+    int width = word_width(word, font, face, fpx);
 
     /* Longer than a whole line (a long link, say): split it where it fills the line. */
     if (width > right_edge - left_edge() && n > 1 && !s->pre)
     {
-        int room = right_edge - (cursor_x > line_start ? cursor_x + text_width(" ", font) : cursor_x);
+        int room = right_edge - (cursor_x > line_start ? cursor_x + word_width(" ", font, face, fpx) : cursor_x);
         if (room < 40)
         {
             new_line();
@@ -543,7 +890,7 @@ static void add_word(const char *w, int n, struct style *s)
             int mid = (lo + hi + 1) / 2;
             char c = word[mid];
             word[mid] = 0;
-            int fits = text_width(word, font) <= room;
+            int fits = word_width(word, font, face, fpx) <= room;
             word[mid] = c;
             if (fits)
                 lo = mid;
@@ -556,14 +903,14 @@ static void add_word(const char *w, int n, struct style *s)
         return;
     }
 
-    int space = pending_space ? text_width(" ", font) : 0;
-    int h = font_height(font) + (s->heading == 1 ? 8 : s->heading ? 6 : 4);
+    int space = pending_space ? word_width(" ", font, face, fpx) : 0;
+    int h = (face ? face_height(face, fpx) : font_height(font)) + (s->heading == 1 ? 8 : s->heading ? 6 : 4);
     int lift = 0;
 
     /* line-height: more (or less) room around the line. */
     if (s->lh)
     {
-        int fh = font_height(font);
+        int fh = (face ? face_height(face, fpx) : font_height(font));
         int want = s->lh > 0 ? s->lh : fh * -s->lh / 100 + 2;
         if (want < fh + 1) want = fh + 1;
         if (want > fh * 4) want = fh * 4;
@@ -584,14 +931,16 @@ static void add_word(const char *w, int n, struct style *s)
         line_h = h;
 
     if (s->code && !s->pre)
-        add_box(BOX_BACK, cursor_x - 3, cursor_y, width + 6, font_height(font) + 1,
+        add_box(BOX_BACK, cursor_x - 3, cursor_y, width + 6, (face ? face_height(face, fpx) : font_height(font)) + 1,
                 theme.light ? 0xE9EDF3 : 0x232A36);
 
-    struct box *b = add_box(BOX_TEXT, cursor_x, cursor_y + lift, width, font_height(font), color_for(s));
+    struct box *b = add_box(BOX_TEXT, cursor_x, cursor_y + lift, width, (face ? face_height(face, fpx) : font_height(font)), color_for(s));
 
     if (b)
     {
         b->font = (unsigned char)font;
+        b->face = (unsigned char)face;
+        b->fpx = (unsigned char)fpx;
         b->text = pool_add(word, n);
         b->link = (short)s->link;
         b->underline = (unsigned char)(s->underline || s->link >= 0);
@@ -867,6 +1216,10 @@ struct css_props
     short z, height, min_height;
     short lh;                   /* line-height: > 0 pixels, < 0 a multiple (-150 = 1.5) */
     unsigned char list_none;    /* list-style: none (1), or a marker again (2) */
+    short weight;               /* font-weight 100..900 */
+    short font_px;              /* font-size in pixels */
+    const char *family_name;    /* font-family as written */
+    short family_len;
 };
 
 struct css_rule
@@ -1416,9 +1769,16 @@ static void parse_decls(const char *d, int n, struct css_props *p)
             for (int q = 0; q < k && q < vl; q++)
                 if (v[q] == ',') comma = 1;
             p->family = mono && !comma ? 2 : 1;
+            p->family_name = v;
+            p->family_len = (short)vl;
         }
         else if (PROP("font-weight"))
+        {
             p->bold = (starts_with(v, "bold") || (v[0] >= '6' && v[0] <= '9' && vl == 3)) ? 1 : 2;
+            p->weight = (short)(starts_with(v, "bold") ? 700 : starts_with(v, "normal") ? 400 :
+                                starts_with(v, "lighter") ? 300 : starts_with(v, "bolder") ? 700 :
+                                vl == 3 && v[0] >= '1' && v[0] <= '9' ? (v[0] - '0') * 100 : 0);
+        }
         else if (PROP("font-style"))
             p->italic = starts_with(v, "italic") || starts_with(v, "oblique") ? 1 : 2;
         else if (PROP("text-decoration") || PROP("text-decoration-line"))
@@ -1429,6 +1789,9 @@ static void parse_decls(const char *d, int n, struct css_props *p)
         {
             int big = font_size_class(v, vl);
             p->big = big ? (signed char)big : 3;          /* 3: explicitly normal */
+            int l = css_length(v, vl, &pct);
+            if (l > -9998 && !pct && l >= 6 && l <= 160)
+                p->font_px = (short)l;
         }
         else if (PROP("font"))
         {
@@ -1479,6 +1842,9 @@ static void merge_props(struct css_props *to, const struct css_props *from)
     if (from->has_gap) { to->has_gap = 1; to->gap = from->gap; }
     if (from->position) to->position = from->position;
     if (from->list_none) to->list_none = from->list_none;
+    if (from->weight) to->weight = from->weight;
+    if (from->font_px) to->font_px = from->font_px;
+    if (from->family_name) { to->family_name = from->family_name; to->family_len = from->family_len; }
     if (from->float_side) to->float_side = from->float_side;
     if (from->clear) to->clear = from->clear;
     if (from->overflow) to->overflow = from->overflow;
@@ -1620,6 +1986,77 @@ static int media_matches(const char *c, int n)
     return 1;
 }
 
+/* @font-face { font-family: X; src: url(a.woff2) format("woff2"), url(a.ttf); font-weight: 600 } */
+static void font_face_rule(const char *d, int n)
+{
+    const char *fam = 0, *src = 0;
+    int fl = 0, sl = 0, weight = 400;
+    for (int i = 0; i < n;)
+    {
+        while (i < n && (is_space(d[i]) || d[i] == ';')) i++;
+        int ps = i;
+        while (i < n && d[i] != ':' && d[i] != ';') i++;
+        int pe = i;
+        if (i >= n || d[i] != ':') continue;
+        i++;
+        while (i < n && is_space(d[i])) i++;
+        int vs = i;
+        char q = 0;
+        while (i < n && (q || d[i] != ';'))
+        {
+            if (d[i] == '"' || d[i] == '\'') q = q == d[i] ? 0 : q ? q : d[i];
+            i++;
+        }
+        int ve = i;
+        while (ve > vs && is_space(d[ve - 1])) ve--;
+        if (pe - ps == 11 && starts_with(d + ps, "font-family")) { fam = d + vs; fl = ve - vs; }
+        else if (pe - ps == 3 && starts_with(d + ps, "src")) { src = d + vs; sl = ve - vs; }
+        else if (pe - ps == 11 && starts_with(d + ps, "font-weight"))
+        {
+            int w = 0;
+            for (int k = vs; k < ve && d[k] >= '0' && d[k] <= '9'; k++) w = w * 10 + d[k] - '0';
+            weight = starts_with(d + vs, "bold") ? 700 : w >= 100 && w <= 900 ? w : 400;
+        }
+    }
+    if (!fam || !src)
+        return;
+
+    /* The first url() we can read: TrueType, OpenType with TrueType inside, or WOFF (not WOFF2). */
+    for (int k = 0; k + 4 < sl; k++)
+    {
+        if (!starts_with(src + k, "url("))
+            continue;
+        int a = k + 4, b = a;
+        while (b < sl && src[b] != ')') b++;
+        int e = b;
+        while (a < e && (src[a] == '"' || src[a] == '\'' || src[a] == ' ')) a++;
+        while (e > a && (src[e - 1] == '"' || src[e - 1] == '\'' || src[e - 1] == ' ')) e--;
+        char href[IMG_URL];
+        int len = e - a < IMG_URL - 1 ? e - a : IMG_URL - 1;
+        for (int c = 0; c < len; c++) href[c] = src[a + c];
+        href[len] = 0;
+        /* format(...) after it */
+        int f = b + 1;
+        while (f < sl && src[f] != ',' && !starts_with(src + f, "format(")) f++;
+        int woff2 = contains_n(href, len, ".woff2") || (f < sl && starts_with(src + f, "format(") &&
+                                                        contains_n(src + f, sl - f < 24 ? sl - f : 24, "woff2"));
+        int known = contains_n(href, len, ".ttf") || contains_n(href, len, ".otf") ||
+                    (contains_n(href, len, ".woff") && !contains_n(href, len, ".woff2")) ||
+                    (f < sl && starts_with(src + f, "format(") &&
+                     (contains_n(src + f, 24, "truetype") || contains_n(src + f, 24, "opentype") ||
+                      (contains_n(src + f, 24, "woff") && !contains_n(src + f, 24, "woff2"))));
+        if (woff2 || !known || starts_with(href, "data:"))
+        {
+            k = b;
+            continue;
+        }
+        char url[IMG_URL];
+        resolve_link(href, path, url, IMG_URL);
+        face_add(fam, fl, weight, url, 0);
+        return;
+    }
+}
+
 static void parse_css(const char *t, int n)
 {
     int i = 0;
@@ -1652,6 +2089,15 @@ static void parse_css(const char *t, int n)
             int at = i;
             while (i < n && t[i] != '{' && t[i] != ';')
                 i++;
+            if (i < n && t[i] == '{' && starts_with(t + at, "@font-face"))
+            {
+                int start = ++i;
+                while (i < n && t[i] != '}')
+                    i++;
+                font_face_rule(t + start, i - start);
+                i++;
+                continue;
+            }
             if (i < n && t[i] == '{' && starts_with(t + at, "@media") && media_matches(t + at + 6, i - at - 6))
             {
                 int nest = 0, start = i + 1;
@@ -1700,7 +2146,8 @@ static void parse_css(const char *t, int n)
             !props.has_border && !props.wrap && !props.column && !props.justify && !props.has_gap && !props.grow &&
             !props.grid_n && !props.grid_min && !props.position && !props.float_side && !props.clear &&
             !props.overflow && !props.off_set && !props.has_z && !props.has_height && !props.has_minh &&
-            !props.has_lh && !props.family && !props.clipped && !props.list_none)
+            !props.has_lh && !props.family && !props.clipped && !props.list_none && !props.weight &&
+            !props.font_px && !props.family_name)
             continue;
 
         /* "a, b, c { }": each selector on its own. */
@@ -2220,8 +2667,7 @@ static void image_tag(const char *tag, int n, struct style *st, int side)
     if (st->hidden)
         return;
 
-    if ((!attribute(tag, n, "src", src, sizeof(src)) || !src[0] || starts_with(src, "data:image/gif") ||
-         starts_with(src, "data:image/svg")) && !attribute(tag, n, "data-src", src, sizeof(src)))
+    if ((!attribute(tag, n, "src", src, sizeof(src)) || !src[0] || starts_with(src, "data:image/gif")) && !attribute(tag, n, "data-src", src, sizeof(src)))
         src[0] = 0;
     if (!attribute_text(tag, n, "alt", alt, sizeof(alt)))
         alt[0] = 0;
@@ -2229,8 +2675,8 @@ static void image_tag(const char *tag, int n, struct style *st, int side)
     int aw = number_attr(tag, n, "width"), ah = number_attr(tag, n, "height");
     int idx = -1;
 
-    /* Tracking pixels and SVG pictures aren't worth showing. */
-    int skip = !src[0] || (aw && aw <= 2) || (ah && ah <= 2) || contains(src, ".svg");
+    /* Tracking pixels aren't worth showing. */
+    int skip = !src[0] || (aw && aw <= 2) || (ah && ah <= 2);
 
     if (!skip && image_count_on_page < MAX_IMAGES)
     {
@@ -2239,21 +2685,43 @@ static void image_tag(const char *tag, int n, struct style *st, int side)
 
         if (fields_fresh)
         {
-            im->data_at = im->data_len = 0;
+            im->data_at = im->data_len = im->data_kind = 0;
+            im->color = 0xFF000000u;
             if (starts_with(src, "data:"))
             {
-                /* The picture is in the page itself, after "base64,". */
+                /* The picture is in the page itself, after "base64," (or after the comma: text). */
                 str_copy(im->url, "data:", IMG_URL);
-                for (int k = 0; k + 7 < n; k++)
+                int at = -1;
+                for (int k = 0; k + 5 < n && at < 0; k++)
+                    if (starts_with(tag + k, "data:"))
+                        at = k;
+                for (int k = at; at >= 0 && k < n && tag[k] != '"' && tag[k] != '\''; k++)
+                {
                     if (starts_with(tag + k, "base64,"))
                     {
-                        int e = k + 7;
+                        k += 7;
+                        int e = k;
                         while (e < n && tag[e] != '"' && tag[e] != '\'' && tag[e] != ' ' && tag[e] != '>')
                             e++;
-                        im->data_at = (int)(tag + k + 7 - page);
-                        im->data_len = e - (k + 7);
+                        im->data_at = (int)(tag + k - page);
+                        im->data_len = e - k;
                         break;
                     }
+                    if (tag[k] == ',')
+                    {
+                        k++;
+                        char q = '"';
+                        for (int b = at; b > 0; b--)
+                            if (tag[b - 1] == '"' || tag[b - 1] == '\'') { q = tag[b - 1]; break; }
+                        int e = k;
+                        while (e < n && tag[e] != q)
+                            e++;
+                        im->data_at = (int)(tag + k - page);
+                        im->data_len = e - k;
+                        im->data_kind = 1;
+                        break;
+                    }
+                }
             }
             else
                 resolve_link(src, path, im->url, IMG_URL);
@@ -3025,6 +3493,9 @@ static void push_frame(const char *name, int nl, const struct style *before, con
     if (cp->big) s->big = cp->big == 3 ? 0 : cp->big;
     if (cp->has_lh) s->lh = cp->lh;
     if (cp->family) s->mono = cp->family == 2;
+    if (cp->weight) s->weight = cp->weight;
+    if (cp->font_px) s->px = cp->font_px;
+    if (cp->family_name) { s->family = cp->family_name; s->family_len = cp->family_len; }
     if (cp->has_color)
     {
         s->color = cp->color;
@@ -3632,6 +4103,110 @@ static void flex_close(int ti)
     }
 }
 
+/* An <svg> picture in the page: shown like an <img>, drawn from the page's own text. */
+static const char *inline_svg(const char *name, int nl, const char *tag, int n, const char *after, struct style *st)
+{
+    const char *q = after;
+    int depth = 1;
+    if (tag[n - 1] == '/')
+        return after;
+    while (*q)
+    {
+        if (q[0] == '<' && q[1] == '/' && starts_with(q + 2, "svg"))
+        {
+            if (--depth == 0)
+                break;
+        }
+        else if (q[0] == '<' && starts_with(q + 1, "svg") && (q[4] == ' ' || q[4] == '>' || q[4] == '\n'))
+            depth++;
+        q++;
+    }
+    const char *end = q;
+    while (*end && *end != '>')
+        end++;
+    if (*end)
+        end++;
+    if (st->hidden || image_count_on_page >= MAX_IMAGES)
+        return end;
+
+    struct css_props cp = { 0 };
+    element_props(name, nl, tag, n, &cp);
+    if (cp.display == 1)
+        return end;
+
+    /* How big: width= / height=, CSS, or a small icon in the shape of its viewBox. */
+    char buf[64];
+    int w = 0, h = 0, pct;
+    if (attribute(tag, n, "width", buf, sizeof(buf)))
+    {
+        int l = css_length(buf, str_len(buf), &pct);
+        if (l > 0 && !pct) w = l;
+    }
+    if (attribute(tag, n, "height", buf, sizeof(buf)))
+    {
+        int l = css_length(buf, str_len(buf), &pct);
+        if (l > 0 && !pct) h = l;
+    }
+    if (cp.has_width && !cp.width_pct && cp.width > 0) w = cp.width;
+    if (cp.has_height && cp.height > 0) h = cp.height;
+    int vbw = 0, vbh = 0;
+    if (attribute(tag, n, "viewBox", buf, sizeof(buf)) || attribute(tag, n, "viewbox", buf, sizeof(buf)))
+    {
+        int vals[4], k = 0, len, cnt = 0;
+        while (cnt < 4 && css_word(buf, str_len(buf), &k, &len))
+        {
+            vals[cnt++] = css_length(buf + k, len, &pct);
+            k += len;
+        }
+        if (cnt == 4) { vbw = vals[2]; vbh = vals[3]; }
+    }
+    if (!w && !h)
+    {
+        if (vbw <= 0 || vbh <= 0)
+            return end;
+        h = 20;
+        w = h * vbw / vbh;
+    }
+    else if (!w)
+        w = vbw > 0 && vbh > 0 ? h * vbw / vbh : h;
+    else if (!h)
+        h = vbw > 0 && vbh > 0 ? w * vbh / vbw : w;
+    int room = right_edge - left_edge();
+    if (w > room && room > 40)
+    {
+        h = h * room / w;
+        w = room;
+    }
+    if (w <= 2 || h <= 2 || h > 3000)
+        return end;
+
+    int idx = image_count_on_page++;
+    struct webimg *im = &images[idx];
+    if (fields_fresh)
+    {
+        str_copy(im->url, "inline:svg", IMG_URL);
+        im->data_at = (int)(tag - 1 - page);
+        im->data_len = (int)(end - (tag - 1));
+        im->data_kind = 2;
+        im->color = 0xFF000000u | (color_for(st) & 0xFFFFFF);
+        im->attr_w = (short)w;
+        im->attr_h = (short)h;
+        im->nat_w = im->nat_h = 0;
+        im->state = IMG_WAITING;
+        im->pic.pixels = 0;
+    }
+    place_inline(w, h);
+    struct box *b = add_box(BOX_IMAGE, cursor_x, cursor_y + (font_height(FONT_UI) - h) / 2, w, h, 0);
+    if (b)
+    {
+        b->text = idx;
+        b->link = (short)st->link;
+    }
+    cursor_x += w;
+    pending_space = 1;
+    return end;
+}
+
 static int top_flex(void)
 {
     return frame_count > 0 ? frames[frame_count - 1].flex : -1;
@@ -3923,6 +4498,8 @@ static void layout(void)
         }
         else if (IS("form") || IS("input") || IS("button") || IS("textarea") || IS("select"))
             p = form_tag(name, tag, n, closing, p);
+        else if (IS("svg") && !closing)
+            p = inline_svg(name, nl, tag, n, p, &s);
         else if (IS("svg") || IS("noscript") || IS("template") || IS("iframe"))
         {
             /* Things we can't show: skip what's inside. */
@@ -4399,6 +4976,7 @@ static void load_post(const char *where, int keep, const char *post)
         mem_release(page_memory);
         download = 0;
         page_secure = -1;
+        page_mixed = lock_open = 0;
         if (!internal_page(target))
             error_page("Page not found", "MatrixOS doesn't have that page.", 0);
         shown(target, keep);
@@ -4436,6 +5014,8 @@ static void load_post(const char *where, int keep, const char *post)
     mem_release(page_memory);
     download = 0;
     page_secure = -1;
+    page_mixed = lock_open = 0;
+    faces_forget_page();
 
     if (pic_name(target))
     {
@@ -4555,31 +5135,25 @@ static void finish_load(void)
 
     page_secure = net_security(loading_id, page_security, sizeof(page_security));
 
-    if (page_secure == 0 && fetch_info.state == FETCH_DONE)
+    /* The system stopped before sending anything: the certificate didn't check out. */
+    if (fetch_info.state == FETCH_FAILED && starts_with(fetch_info.error, "CERT:"))
     {
         char host[96];
         site_of(fetch_info.url[0] ? fetch_info.url : loading_url, host, sizeof(host));
-        int allowed = 0;
-        for (int i = 0; i < exception_count; i++)
-            if (str_eq(exceptions[i], host))
-                allowed = 1;
-
-        if (!allowed)
-        {
-            /* Warn before showing it. */
-            str_copy(warned_url, fetch_info.url[0] ? fetch_info.url : loading_url, sizeof(warned_url));
-            str_copy(page, "<title>Not secure</title><h1>This might not be the real site</h1><p>MatrixOS couldn't confirm that this is really <b>", MAX_PAGE);
-            add_escaped(page, host + (starts_with(host, "https://") ? 8 : 0), MAX_PAGE);
-            str_append(page, "</b>: ", MAX_PAGE);
-            add_escaped(page, page_security, MAX_PAGE);
-            str_append(page, ".</p><p>Someone could be pretending to be this site, or it could just be set up wrong. "
-                             "If you open it, don't type passwords or card numbers into it.</p>"
-                             "<p><a href=\"file:/System/Web/home.html\">Go back to the start page</a></p>"
-                             "<p><a href=\"matrix:continue\">Open it anyway</a></p>", MAX_PAGE);
-            shown(warned_url, loading_remember);
-            page_secure = -2;               /* the warning itself */
-            return;
-        }
+        str_copy(warned_url, fetch_info.url[0] ? fetch_info.url : loading_url, sizeof(warned_url));
+        str_copy(page, "<title>Not secure</title><h1>This might not be the real site</h1><p>MatrixOS couldn't confirm that this is really <b>", MAX_PAGE);
+        add_escaped(page, host + (starts_with(host, "https://") ? 8 : 0), MAX_PAGE);
+        str_append(page, "</b>: ", MAX_PAGE);
+        add_escaped(page, fetch_info.error + 5, MAX_PAGE);
+        str_append(page, ".</p><p>Someone could be pretending to be this site, or it could just be set up wrong. "
+                         "Nothing was sent to it (no passwords, no cookies). "
+                         "If you open it anyway, don't type passwords or card numbers into it.</p>"
+                         "<p><a href=\"file:/System/Web/home.html\">Go back to the start page</a></p>"
+                         "<p><a href=\"matrix:continue\">Open it anyway</a></p>", MAX_PAGE);
+        shown(warned_url, loading_remember);
+        page_secure = -2;               /* the warning itself */
+        next_picture();
+        return;
     }
 
     if (fetch_info.state == FETCH_FAILED)
@@ -4819,12 +5393,16 @@ static int store_picture(struct webimg *im, u32 mark, unsigned char *data, int l
 
     if (!pic_info(data, (u32)length, &nw, &nh) || nw <= 0 || nh <= 0)
         return 0;
+    svg_current_color = im->color ? im->color : 0xFF000000u;
 
     im->nat_w = nw;
     im->nat_h = nh;
     image_size_shown(im, &w, &h);
-    if (w > nw) w = nw;             /* never bigger than it really is */
-    if (h > nh) h = nh;
+    if (pic_kind(data, (u32)length) != PIC_SVG)
+    {
+        if (w > nw) w = nw;         /* never bigger than it really is (SVG: drawn at any size) */
+        if (h > nh) h = nh;
+    }
 
     /* Not enough memory left for it: leave the description instead. */
     if (mem_free() < (u32)w * (u32)h * 4 + 1024 * 1024)
@@ -5130,6 +5708,8 @@ static int scripts_step(void)
         if (is_web(where))
         {
             script_fetch_id = net_fetch(where);
+            if (starts_with(path, "https://") && starts_with(where, "http://"))
+                page_mixed = 1;
             if (script_fetch_id >= 0)
                 return 1;
             dom_script_arrived(0, -1);
@@ -5175,6 +5755,8 @@ static void next_picture(void)
         if (is_web(url))
         {
             sheet_fetch_id = net_fetch(url);
+            if (starts_with(path, "https://") && starts_with(url, "http://"))
+                page_mixed = 1;
             return;
         }
         int n = file_read(url, css_text + css_len, CSS_MAX - css_len);
@@ -5186,6 +5768,17 @@ static void next_picture(void)
         }
         sheet_next++;
     }
+
+    /* Fonts the page asked for (@font-face) that it uses: before pictures, then the text is drawn again. */
+    if (face_fetch_id < 0)
+        for (int i = 1; i < face_count; i++)
+            if (faces[i].state == 0 && !faces[i].builtin && is_web(faces[i].url) && faces[i].wanted)
+            {
+                faces[i].state = 1;
+                face_fetching = i;
+                face_fetch_id = net_fetch(faces[i].url);
+                return;
+            }
 
 pictures:
     for (int i = 0; i < image_count_on_page; i++)
@@ -5201,6 +5794,8 @@ pictures:
             if (line < 0)
                 return;             /* all lines busy: the next one starts when one arrives */
             img_fetch_ids[line] = net_fetch(im->url);
+            if (starts_with(path, "https://") && starts_with(im->url, "http://"))
+                page_mixed = 1;
             img_indexes[line] = i;
             img_loading = i;
             im->state = IMG_LOADING;
@@ -5211,7 +5806,37 @@ pictures:
         u32 mark = mem_mark();
         int ok = 0;
 
-        if (starts_with(im->url, "data:"))
+        if (im->data_kind == 2 && im->data_len > 0 && im->data_at + im->data_len <= MAX_PAGE)
+            ok = store_picture(im, mark, (unsigned char *)page + im->data_at, im->data_len, 0);
+        else if (im->data_kind == 1 && starts_with(im->url, "data:"))
+        {
+            /* Text with %-escapes. */
+            unsigned char *buf = im->data_len > 0 ? mem_alloc((u32)im->data_len + 1) : 0;
+            if (buf)
+            {
+                int k = 0;
+                for (int i = 0; i < im->data_len; i++)
+                {
+                    char c = page[im->data_at + i];
+                    int h1, h2;
+                    if (c == '%' && i + 2 < im->data_len && (h1 = hexval(page[im->data_at + i + 1])) >= 0 &&
+                        (h2 = hexval(page[im->data_at + i + 2])) >= 0)
+                    {
+                        buf[k++] = (unsigned char)(h1 * 16 + h2);
+                        i += 2;
+                    }
+                    else if (c == '&' && starts_with(page + im->data_at + i, "&quot;"))
+                    {
+                        buf[k++] = '"';
+                        i += 5;
+                    }
+                    else
+                        buf[k++] = (unsigned char)c;
+                }
+                ok = store_picture(im, mark, buf, k, 0);
+            }
+        }
+        else if (starts_with(im->url, "data:"))
         {
             unsigned char *buf = im->data_len > 0 ? mem_alloc((u32)im->data_len) : 0;
             char saved = 0;
@@ -5247,6 +5872,29 @@ pictures:
     if (relayout_needed)
         relayout();
     start_js_request();
+}
+
+/* A font arrived from the internet. */
+static void face_arrived(void)
+{
+    struct app_fetch_info info;
+    net_result(face_fetch_id, &info, 0, 0);
+    if (info.state == FETCH_LOADING)
+        return;
+    struct face *f = face_fetching > 0 && face_fetching < face_count ? &faces[face_fetching] : 0;
+    if (f && info.state == FETCH_DONE && info.status < 400)
+    {
+        int size = info.length > 0 && info.length < (4 << 20) ? (int)info.length : 1 << 20;
+        unsigned char *buf = malloc((unsigned long)size);
+        int n = buf ? net_result(face_fetch_id, &info, (char *)buf, size) : 0;
+        face_ready(f, buf, n);
+        if (f->state == 2)
+            relayout();
+    }
+    else if (f)
+        f->state = 3;
+    face_fetch_id = -1;
+    next_picture();
 }
 
 /* A style sheet arrived from the internet. */
@@ -5626,6 +6274,7 @@ static void show_tab(int i)
         mem_release(page_memory);
         download = 0;
         page_secure = -1;
+        page_mixed = lock_open = 0;
         str_copy(page, t->html, MAX_PAGE + 1);
         shown(t->path, 0);
         scroll = t->scroll;
@@ -6092,11 +6741,13 @@ static void draw(void)
             if (b->link >= 0 && b->link == hovered_link)
                 c = mix(c, theme.text, 90);
 
-            if (b->text >= 0)
+            if (b->text >= 0 && b->face && b->face < face_count && faces[b->face].state == 2)
+                face_draw(b->x, y, pool + b->text, c, b->face, b->fpx, b->w, b->h);
+            else if (b->text >= 0)
                 text(b->x, y, pool + b->text, c, b->font);
 
             if (b->underline && (b->link < 0 || b->link == hovered_link))
-                fill(b->x, y + font_height(b->font) - 2, b->w, 1, c, 255);
+                fill(b->x, y + (b->face ? b->h : font_height(b->font)) - 2, b->w, 1, c, 255);
             break;
         }
         }
@@ -6418,6 +7069,124 @@ static void draw_sidebar(void)
     }
 }
 
+/* 0 no lock (start page, files), 1 secure, 2 https but not confirmed, 3 plain http, 4 secure but parts weren't */
+static int lock_state(void)
+{
+    if (starts_with(path, "https://"))
+    {
+        if (cur_bridge || page_secure == -1)
+            return 1;
+        if (page_secure == 0 || page_secure == -2)
+            return 2;
+        return page_mixed ? 4 : 1;
+    }
+    if (starts_with(path, "http://"))
+        return 3;
+    return 0;
+}
+
+/* Field i of page_security ("1|authority|site|issuer|expires|TLS|cipher"). */
+static void security_field(int i, char *out, int max)
+{
+    const char *p = page_security;
+    while (i > 0 && *p)
+        if (*p++ == '|')
+            i--;
+    int k = 0;
+    while (p[k] && p[k] != '|' && k < max - 1)
+    {
+        out[k] = p[k];
+        k++;
+    }
+    out[k] = 0;
+}
+
+static void draw_lock_panel(void)
+{
+    int kind = lock_state();
+    if (!lock_open || !kind || editing)
+        return;
+
+    char lines[8][140];
+    int n = 0;
+    const char *title;
+    u32 tc;
+    char f[7][100];
+    for (int i = 0; i < 7; i++)
+        security_field(i, f[i], sizeof(f[i]));
+
+    if (kind == 3)
+    {
+        title = "This page isn't secure";
+        tc = 0xF5A524;
+        str_copy(lines[n++], "It came over plain http: nothing is encrypted.", 140);
+        str_copy(lines[n++], "Others on the network could see or change it.", 140);
+        str_copy(lines[n++], "Don't type passwords or card numbers here.", 140);
+    }
+    else if (cur_bridge)
+    {
+        title = "Shown by Chrome";
+        tc = theme.text;
+        str_copy(lines[n++], "Chrome checked this site's certificate.", 140);
+    }
+    else if (kind == 2)
+    {
+        title = "Not secure";
+        tc = 0xE5484D;
+        str_copy(lines[n], "Problem: ", 140);
+        str_append(lines[n++], page_secure == -2 ? "see the page" : f[1], 140);
+        str_copy(lines[n++], "You chose to open it anyway (until MatrixOS restarts).", 140);
+        if (f[2][0]) { str_copy(lines[n], "Certificate for: ", 140); str_append(lines[n++], f[2], 140); }
+        if (f[3][0]) { str_copy(lines[n], "Issued by: ", 140); str_append(lines[n++], f[3], 140); }
+    }
+    else
+    {
+        title = kind == 4 ? "Mostly secure" : "Connection is secure";
+        tc = kind == 4 ? 0xF5A524 : 0x2FB463;
+        if (f[2][0]) { str_copy(lines[n], "Certificate for: ", 140); str_append(lines[n++], f[2], 140); }
+        if (f[3][0]) { str_copy(lines[n], "Issued by: ", 140); str_append(lines[n++], f[3], 140); }
+        if (f[1][0]) { str_copy(lines[n], "Trusted through: ", 140); str_append(lines[n++], f[1], 140); }
+        if (str_len(f[4]) == 8)
+        {
+            static const char *const mon[12] = { "January", "February", "March", "April", "May", "June", "July",
+                                                 "August", "September", "October", "November", "December" };
+            int m = (f[4][4] - '0') * 10 + (f[4][5] - '0');
+            char d[3] = { f[4][6] == '0' ? f[4][7] : f[4][6], f[4][6] == '0' ? 0 : f[4][7], 0 };
+            char y[5] = { f[4][0], f[4][1], f[4][2], f[4][3], 0 };
+            str_copy(lines[n], "Valid until: ", 140);
+            if (m >= 1 && m <= 12) str_append(lines[n], mon[m - 1], 140);
+            str_append(lines[n], " ", 140);
+            str_append(lines[n], d, 140);
+            str_append(lines[n], ", ", 140);
+            str_append(lines[n++], y, 140);
+        }
+        if (f[5][0])
+        {
+            str_copy(lines[n], "Encryption: ", 140);
+            str_append(lines[n], f[5], 140);
+            str_append(lines[n], ", ", 140);
+            str_append(lines[n++], f[6], 140);
+        }
+        if (kind == 4)
+            str_copy(lines[n++], "Some pictures or files on it came over plain http.", 140);
+    }
+
+    int pw = 420, lh = font_height(FONT_UI) + 8;
+    int px = 146, py = BAR_H + 4, ph = 56 + n * lh + 10;
+    if (px + pw > WIDTH - 10) pw = WIDTH - 10 - px;
+    round_rect(px + 2, py + 4, pw, ph, 14, 0x000000, 70);
+    round_rect(px, py, pw, ph, 14, theme.divider, 255);
+    round_rect(px + 1, py + 1, pw - 2, ph - 2, 13, theme.light ? 0xFFFFFF : 0x111A30, 255);
+    circle(px + 26, py + 28, 10, tc, 255);
+    text(px + 46, py + 28 - font_height(FONT_UI_BOLD) / 2, title, theme.text, FONT_UI_BOLD);
+    for (int i = 0; i < n; i++)
+    {
+        char shown[140];
+        fit(shown, lines[i], pw - 36, FONT_UI);
+        text(px + 18, py + 56 + i * lh, shown, theme.text_dim, FONT_UI);
+    }
+}
+
 static void draw_chrome(void)
 {
     u32 bar = chrome_bg(), strip = strip_bg();
@@ -6489,15 +7258,45 @@ static void draw_chrome(void)
     int ty = ay + (ah - font_height(FONT_UI)) / 2;
     int tx = ax + 18;
 
-    /* Lock (https). */
-    if (!editing && starts_with(path, "https://"))
+    /* The lock: https (red: its certificate didn't check out), or "not secure" for plain http.
+       Click it for the details. */
+    int lock_kind = lock_state();
+    if (!editing && lock_kind)
     {
         int lx = ax + 22, ly = TOOL_CY;
-        u32 lc = cur_bridge || page_secure != 0 ? theme.text_dim : 0xE5484D;
-        circle(lx, ly - 3, 5, lc, 255);
-        circle(lx, ly - 3, 3, theme.light ? 0xFFFFFF : 0x0E1A38, 255);
-        round_rect(lx - 7, ly - 2, 14, 10, 2, lc, 255);
-        tx = ax + 38;
+        u32 bg = theme.light ? 0xFFFFFF : 0x0E1A38;
+        if (lock_open || hover(lx - 14, ly - 14, 28, 28))
+            circle(lx, ly, 14, theme.hover, lock_open ? 140 : 70);
+        if (lock_kind == 3)
+        {
+            /* plain http: an open lock, and the words */
+            u32 lc = theme.text_dim;
+            circle(lx + 3, ly - 5, 5, lc, 255);
+            circle(lx + 3, ly - 5, 3, bg, 255);
+            fill(lx - 2, ly - 5, 5, 4, bg, 255);
+            round_rect(lx - 7, ly - 2, 14, 10, 2, lc, 255);
+            tx = ax + 38;
+            if (aw > 420)
+            {
+                text(tx, ty, "Not secure", theme.text_dim, FONT_UI);
+                tx += text_width("Not secure", FONT_UI) + 8;
+                fill(tx, ty + 2, 1, font_height(FONT_UI) - 4, theme.divider, 255);
+                tx += 9;
+            }
+        }
+        else
+        {
+            u32 lc = lock_kind == 2 ? 0xE5484D : theme.text_dim;
+            circle(lx, ly - 3, 5, lc, 255);
+            circle(lx, ly - 3, 3, bg, 255);
+            round_rect(lx - 7, ly - 2, 14, 10, 2, lc, 255);
+            if (lock_kind == 2)
+                for (int k = -9; k <= 9; k++)
+                    fill(lx + k, ly + k / 2 - 1, 2, 2, 0xE5484D, 255);
+            if (lock_kind == 4)
+                circle(lx + 7, ly + 6, 3, 0xF5A524, 255);   /* some parts weren't secure */
+            tx = ax + 38;
+        }
     }
 
     /* Star, and which engine shows the page. */
@@ -6562,6 +7361,8 @@ static void draw_chrome(void)
         int t = (int)(ticks() / 2 % 100);
         fill(t * WIDTH / 100 - 120, BAR_H - 3, 240, 3, theme.accent, 255);
     }
+
+    draw_lock_panel();
 }
 
 /* ---------- events ---------- */
@@ -6597,6 +7398,19 @@ static void scroll_by(int dy)
 static void click(int x, int y)
 {
     int cy = TOOL_CY, sw = side_w();
+
+    /* The lock: its details open and close; any other click closes them. */
+    if (!editing && lock_state() && inside(x, y, 146 + 22 - 14, cy - 14, 28, 28))
+    {
+        lock_open = !lock_open;
+        return;
+    }
+    if (lock_open)
+    {
+        lock_open = 0;
+        if (y >= BAR_H && x >= 146 && x < 146 + 420 && y < BAR_H + 260)
+            return;
+    }
 
     if (y < TAB_H)
     {
@@ -6797,8 +7611,14 @@ static void click(int x, int y)
 
             if (str_eq(pool + links[b->link], "matrix:continue") && warned_url[0])
             {
-                char host[96];
+                /* The system lets this site through (until restart). */
+                char host[96], bare[96];
                 site_of(warned_url, host, sizeof(host));
+                const char *h = host + (starts_with(host, "https://") ? 8 : 0);
+                int k = 0;
+                while (h[k] && h[k] != ':' && h[k] != '/' && k < 95) { bare[k] = h[k]; k++; }
+                bare[k] = 0;
+                net_allow(bare);
                 if (exception_count < 16)
                     str_copy(exceptions[exception_count++], host, sizeof(exceptions[0]));
                 load(warned_url, 0);
@@ -7060,6 +7880,7 @@ int main(void)
         heap = mem_free() > (8u << 20) ? mem_free() - (6u << 20) : mem_free() / 2;
     heap_init(mem_alloc(heap), heap);
     page_memory = mem_mark();
+    faces_init();
 
     /* Opened with a page (double-clicked in Files)? Show that. */
     static char start[URL_MAX];
@@ -7149,6 +7970,8 @@ int main(void)
                 finish_load();
             else if (sheet_fetch_id >= 0 && e.key == sheet_fetch_id)
                 sheet_arrived();
+            else if (face_fetch_id >= 0 && e.key == face_fetch_id)
+                face_arrived();
             else
                 for (int k = 0; k < IMG_PARALLEL; k++)
                     if (img_fetch_ids[k] >= 0 && e.key == img_fetch_ids[k])

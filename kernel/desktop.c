@@ -1626,7 +1626,18 @@ static struct
     unsigned int next_try;      /* ticks */
     int tries;                  /* odd tries use https */
     int failed;
-} weather = { "Puerto Rico", "18.2208", "-66.5901", 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    int celsius;
+} weather = { "Puerto Rico", "18.2208", "-66.5901", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+
+/* Finding a place (Settings > Weather): open-meteo's place search, or a guess from the internet address. */
+static struct
+{
+    int fetch_id;
+    int locate;                 /* 1: the "use my location" lookup */
+    int status;                 /* 0 nothing, 1 searching, 2 results, 3 nothing found, 4 couldn't reach it */
+    int count;
+    char name[5][32], detail[5][64], lat[5][12], lon[5][12];
+} wsearch = { 0, 0, 0, 0, { { 0 } }, { { 0 } }, { { 0 } }, { { 0 } } };
 
 static const char *weather_text(int code)
 {
@@ -1706,24 +1717,212 @@ static void weather_load_place(void)
     if (!t || !t[0])
         return;
 
-    char parts[3][32];
+    char parts[4][32];
     int k = 0, n = 0;
-    for (int i = 0; t[i] && t[i] != '\n' && k < 3; i++)
+    for (int i = 0; t[i] && t[i] != '\n' && k < 4; i++)
     {
-        if (t[i] == '|') { parts[k][n] = 0; k++; n = 0; continue; }
+        if (t[i] == '|') { parts[k][n] = 0; k++; n = 0; if (k == 4) break; continue; }
         if (n < 31) parts[k][n++] = t[i];
     }
-    if (k == 2)
+    if (k == 4) k = 3;
+    else if (k >= 2) parts[k][n] = 0;
+    if (k >= 2)
     {
-        parts[2][n] = 0;
         str_copy(weather.place, parts[0], sizeof(weather.place));
         str_copy(weather.lat, parts[1], sizeof(weather.lat));
         str_copy(weather.lon, parts[2], sizeof(weather.lon));
+        weather.celsius = k >= 3 && parts[3][0] == 'C';
     }
+}
+
+/* ---- Settings > Weather ---- */
+
+const char *weather_place(void) { return weather.place; }
+int weather_celsius(void) { return weather.celsius; }
+int weather_search_status(void) { return wsearch.status; }
+int weather_result_count(void) { return wsearch.status == 2 ? wsearch.count : 0; }
+const char *weather_result_name(int i) { return wsearch.name[i]; }
+const char *weather_result_detail(int i) { return wsearch.detail[i]; }
+
+static void weather_save(void)
+{
+    char t[96];
+    str_copy(t, weather.place, sizeof(t));
+    str_append(t, "|", sizeof(t));
+    str_append(t, weather.lat, sizeof(t));
+    str_append(t, "|", sizeof(t));
+    str_append(t, weather.lon, sizeof(t));
+    str_append(t, weather.celsius ? "|C\n" : "|F\n", sizeof(t));
+
+    int sys = matrixfs_resolve(FS_ROOT, "/System");
+    if (sys >= 0)
+    {
+        int f = matrixfs_find(sys, "Weather.txt");
+        if (f < 0)
+            matrixfs_create_file(sys, "Weather.txt", t);
+        else
+            matrixfs_write(f, t);
+    }
+
+    /* A new forecast now. */
+    weather.have = 0;
+    weather.failed = 0;
+    weather.tries = 0;
+    weather.next_try = 0;
+    if (widget_x[WIDGET_WEATHER] >= 0)
+        redraw_background(widget_x[WIDGET_WEATHER] - 12, widget_y[WIDGET_WEATHER] - 12,
+                          widgets_w + 24, widget_heights[WIDGET_WEATHER] + 24);
+}
+
+void weather_set_celsius(int on)
+{
+    weather.celsius = on ? 1 : 0;
+    weather_save();
+}
+
+void weather_choose(int i)
+{
+    if (i < 0 || i >= wsearch.count)
+        return;
+    str_copy(weather.place, wsearch.name[i], sizeof(weather.place));
+    str_copy(weather.lat, wsearch.lat[i], sizeof(weather.lat));
+    str_copy(weather.lon, wsearch.lon[i], sizeof(weather.lon));
+    wsearch.status = 0;
+    wsearch.count = 0;
+    weather_save();
+}
+
+void weather_search(const char *place)
+{
+    static const char hex[] = "0123456789ABCDEF";
+    char url[256];
+    str_copy(url, "https://geocoding-api.open-meteo.com/v1/search?count=5&language=en&format=json&name=", sizeof(url));
+    int n = str_len(url);
+    for (int i = 0; place[i] && n < (int)sizeof(url) - 4; i++)
+    {
+        unsigned char c = (unsigned char)place[i];
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '.')
+            url[n++] = (char)c;
+        else
+        {
+            url[n++] = '%';
+            url[n++] = hex[c >> 4];
+            url[n++] = hex[c & 15];
+        }
+    }
+    url[n] = 0;
+    wsearch.locate = 0;
+    wsearch.count = 0;
+    wsearch.status = 1;
+    wsearch.fetch_id = net_fetch(url, 0, 0);
+}
+
+void weather_locate(void)
+{
+    wsearch.locate = 1;
+    wsearch.count = 0;
+    wsearch.status = 1;
+    wsearch.fetch_id = net_fetch("http://ip-api.com/json/?fields=status,city,regionName,country,lat,lon", 0, 0);
+}
+
+/* "key":"text" -> text (within [p, end)) */
+static int json_text(const char *p, const char *end, const char *key, char *out, int max)
+{
+    int kl = str_len(key);
+    out[0] = 0;
+    for (; p + kl + 3 < end; p++)
+        if (*p == '"' && str_starts(p + 1, key) && p[1 + kl] == '"' && p[2 + kl] == ':')
+        {
+            p += 3 + kl;
+            while (p < end && *p == ' ') p++;
+            int k = 0;
+            if (p < end && *p == '"')
+            {
+                for (p++; p < end && *p != '"' && k < max - 1; p++)
+                    if ((unsigned char)*p >= 32 && (unsigned char)*p < 127)
+                        out[k++] = *p;      /* (accents dropped: the system font is plain ASCII) */
+            }
+            else
+                for (; p < end && (*p == '-' || *p == '.' || (*p >= '0' && *p <= '9')) && k < max - 1; p++)
+                    out[k++] = *p;
+            out[k] = 0;
+            return k > 0;
+        }
+    return 0;
+}
+
+static void wsearch_poll(void)
+{
+    struct app_fetch_info info;
+    static char body[8192];
+    int n = net_fetch_result(wsearch.fetch_id, &info, body, sizeof(body) - 1);
+
+    if (n >= 0 && info.state != FETCH_DONE && info.state != FETCH_FAILED)
+        return;
+    wsearch.fetch_id = 0;
+    if (n < 0 || info.state == FETCH_FAILED || info.status != 200)
+    {
+        wsearch.status = 4;
+        damage_window(APP_SETTINGS);
+        return;
+    }
+    body[n] = 0;
+    const char *end = body + n;
+
+    if (wsearch.locate)
+    {
+        char city[32], region[32], country[32];
+        if (json_text(body, end, "city", city, sizeof(city)) && json_text(body, end, "lat", wsearch.lat[0], 12) &&
+            json_text(body, end, "lon", wsearch.lon[0], 12))
+        {
+            json_text(body, end, "regionName", region, sizeof(region));
+            json_text(body, end, "country", country, sizeof(country));
+            str_copy(wsearch.name[0], city, sizeof(wsearch.name[0]));
+            wsearch.count = 1;
+            weather_choose(0);
+        }
+        else
+            wsearch.status = 3;
+        damage_window(APP_SETTINGS);
+        return;
+    }
+
+    /* {"results":[{"id":..,"name":"La Paz","latitude":-16.5,"longitude":-68.15,...,"country":"Bolivia","admin1":"La Paz"},...]} */
+    const char *p = body;
+    wsearch.count = 0;
+    while (wsearch.count < 5)
+    {
+        while (p < end && !str_starts(p, "{\"id\":"))
+            p++;
+        if (p >= end)
+            break;
+        const char *q = p + 6;
+        while (q < end && !str_starts(q, "{\"id\":"))
+            q++;
+        int i = wsearch.count;
+        char region[48], country[48];
+        if (json_text(p, q, "name", wsearch.name[i], sizeof(wsearch.name[i])) &&
+            json_text(p, q, "latitude", wsearch.lat[i], 12) && json_text(p, q, "longitude", wsearch.lon[i], 12))
+        {
+            json_text(p, q, "admin1", region, sizeof(region));
+            json_text(p, q, "country", country, sizeof(country));
+            str_copy(wsearch.detail[i], region, sizeof(wsearch.detail[i]));
+            if (region[0] && country[0])
+                str_append(wsearch.detail[i], ", ", sizeof(wsearch.detail[i]));
+            str_append(wsearch.detail[i], country, sizeof(wsearch.detail[i]));
+            wsearch.count++;
+        }
+        p = q;
+    }
+    wsearch.status = wsearch.count ? 2 : 3;
+    damage_window(APP_SETTINGS);
 }
 
 static void weather_poll(void)
 {
+    if (wsearch.fetch_id)
+        wsearch_poll();
+
     if (weather.fetch_id)
     {
         struct app_fetch_info info;
@@ -1785,7 +1984,9 @@ static void weather_poll(void)
     str_append(url, "&longitude=", sizeof(url));
     str_append(url, weather.lon, sizeof(url));
     str_append(url, "&current=temperature_2m,weather_code&daily=temperature_2m_max,temperature_2m_min"
-                    "&temperature_unit=fahrenheit&timezone=auto&forecast_days=1", sizeof(url));
+                    "&timezone=auto&forecast_days=1", sizeof(url));
+    if (!weather.celsius)
+        str_append(url, "&temperature_unit=fahrenheit", sizeof(url));
     weather.fetch_id = net_fetch(url, 0, 0);
     weather.next_try = timer_ticks() + TIMER_HZ * 60;
 }
