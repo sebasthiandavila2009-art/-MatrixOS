@@ -1119,6 +1119,7 @@ struct slot
     int notified;                       /* the app has been told it's finished */
     int cert_state;                     /* https: TLS_CERT_*, for the last connection */
     char cert_reason[96];
+    char cert_info[260];                /* for the lock: see net_fetch_security */
     int taken;                          /* the app has read the result */
 
     /* its connection */
@@ -1205,6 +1206,7 @@ static int parse_url(struct slot *f, const char *url)
     const char *p = url;
 
     f->secure = 0;
+    f->cert_info[0] = 0;
 
     if (starts_nocase(p, "https://"))
     {
@@ -1270,7 +1272,7 @@ static void fetch_connect(struct slot *f)
 
     const char *parts[] = {
         post ? "POST " : "GET ", f->path, " HTTP/1.1\r\nHost: ", f->host,
-        "\r\nUser-Agent: Lynx/2.9.0 MatrixOS/1.9\r\nAccept: text/html, text/f->plain, */*\r\n"
+        "\r\nUser-Agent: Lynx/2.9.0 MatrixOS/1.9\r\nAccept: text/html, text/plain, */*\r\n"
         "Accept-Language: en\r\nAccept-Encoding: gzip, deflate\r\nConnection: close\r\n",
         cookie_line[0] ? "Cookie: " : "", cookie_line, cookie_line[0] ? "\r\n" : "",
         post ? "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: " : "",
@@ -1409,6 +1411,8 @@ static int unchunk(unsigned char *b, int length)
     return out;
 }
 
+static void make_cert_info(struct slot *f);
+
 static void fetch_finish(struct slot *f)
 {
     struct tcp *c = &f->conn;
@@ -1528,6 +1532,65 @@ static void fetch_finish(struct slot *f)
     f->state = F_DONE;
     f->cert_state = f->secure ? f->tls.cert_state : TLS_CERT_UNKNOWN;
     scopy(f->cert_reason, f->secure ? f->tls.cert_reason : "", sizeof(f->cert_reason));
+    if (f->secure)
+        make_cert_info(f);
+}
+
+/* Sites the user chose to open even though their certificate didn't check out (until restart). */
+static char allowed_sites[16][128];
+static int allowed_count;
+
+static int site_allowed(const char *host)
+{
+    for (int i = 0; i < allowed_count; i++)
+    {
+        const char *a = allowed_sites[i], *b = host;
+        while (*a && (*a | 32) == (*b | 32)) { a++; b++; }
+        if (!*a && !*b)
+            return 1;
+    }
+    return 0;
+}
+
+void net_allow_site(const char *host)
+{
+    if (site_allowed(host))
+        return;
+    int i = allowed_count < 16 ? allowed_count++ : 15;
+    scopy(allowed_sites[i], host, sizeof(allowed_sites[i]));
+}
+
+static void info_add(char *out, int max, const char *s)
+{
+    int n = slen(out);
+    for (; *s && n < max - 1; s++)
+        out[n++] = *s == '|' ? '/' : *s;
+    out[n] = 0;
+}
+
+/* "1 or 0|authority (or why not)|site's name|issued by|expires YYYYMMDD|TLS 1.3|cipher" */
+static void make_cert_info(struct slot *f)
+{
+    struct tls *t = &f->tls;
+    char *o = f->cert_info, e[9];
+    int max = sizeof(f->cert_info), k = 0;
+    int su = t->suite;
+    for (; k < 8 && t->cert_expires[k]; k++)
+        e[k] = t->cert_expires[k];
+    e[k] = 0;
+    const char *parts[7] = { t->cert_state == TLS_CERT_TRUSTED ? "1" : "0", t->cert_reason, t->cert_subject,
+                             t->cert_issuer, e, t->v12 ? "TLS 1.2" : "TLS 1.3",
+                             su == 0x1303 || su == 0xCCA8 || su == 0xCCA9 ? "ChaCha20-Poly1305" : "AES-128-GCM" };
+    o[0] = 0;
+    for (int i = 0; i < 7; i++)
+    {
+        if (i)
+        {
+            int n = slen(o);
+            if (n < max - 1) { o[n] = '|'; o[n + 1] = 0; }
+        }
+        info_add(o, max, parts[i]);
+    }
 }
 
 static void fetch_step(struct slot *f)
@@ -1599,6 +1662,25 @@ static void fetch_step(struct slot *f)
             {
                 tls_receive(&f->tls, f->conn.in + f->tls_consumed, f->conn.in_length - f->tls_consumed);
                 f->tls_consumed = f->conn.in_length;
+            }
+
+            if (f->tls.state == TLS_CONNECTED && !f->request_sent && f->tls.cert_state != TLS_CERT_TRUSTED &&
+                !site_allowed(f->host))
+            {
+                /* Not the site it says (or can't tell): stop before sending anything (cookies, forms). */
+                char e[96] = "CERT:";
+                int n = 5;
+                for (int i = 0; f->tls.cert_reason[i] && n < 95; i++)
+                    e[n++] = f->tls.cert_reason[i];
+                e[n] = 0;
+                if (n == 5)
+                    scopy(e, "CERT:the site's certificate couldn't be checked", sizeof(e));
+                make_cert_info(f);
+                f->cert_state = TLS_CERT_UNTRUSTED;
+                tcp_hangup(&f->conn);
+                fetch_fail(f, e);
+                f->conn.state = TCP_CLOSED;
+                break;
             }
 
             if (f->tls.state == TLS_CONNECTED && !f->request_sent)
@@ -1767,9 +1849,9 @@ int net_fetch_security(int id, char *reason, int max)
 {
     struct slot *f = slot_for(id);
 
-    if (!f || f->state != F_DONE || !f->secure)
+    if (!f || (f->state != F_DONE && !(f->state == F_ERROR && f->cert_info[0])) || !f->secure)
         return -1;
-    scopy(reason, f->cert_reason, max);
+    scopy(reason, f->cert_info[0] ? f->cert_info : f->cert_reason, max);
     return f->cert_state == TLS_CERT_TRUSTED ? 1 : 0;
 }
 

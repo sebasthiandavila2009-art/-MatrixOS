@@ -1229,9 +1229,19 @@ void syscall_dispatch(struct interrupt_frame *f)
         break;
     }
 
+    case SYS_NET_ALLOW:
+    {
+        char host[128];
+        if (!user_string(a, host, sizeof(host)))
+            break;
+        net_allow_site(host);
+        result = 0;
+        break;
+    }
+
     case SYS_NET_SECURITY:
     {
-        char why[96];
+        char why[260];
         result = net_fetch_security((int)a, why, sizeof(why));
         if (result >= 0 && c > 0 && user_range(b, c))
         {

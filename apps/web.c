@@ -175,7 +175,9 @@ static u32 page_memory;             /* app memory from here on belongs to this p
 
 /* https: was the site confirmed? 1 yes, 0 no (you chose to go on), -1 not https */
 static int page_secure = -1;
-static char page_security[96];
+static char page_security[260];   /* see net_security: "1|authority|site|issuer|expires|TLS|cipher" */
+static int page_mixed;             /* an https page that loaded parts over plain http */
+static int lock_open;              /* the lock's details are showing */
 static char exceptions[16][96];         /* sites you opened anyway, this session */
 static int exception_count;
 static char warned_url[URL_MAX];
@@ -4529,6 +4531,7 @@ static void load_post(const char *where, int keep, const char *post)
         mem_release(page_memory);
         download = 0;
         page_secure = -1;
+        page_mixed = lock_open = 0;
         if (!internal_page(target))
             error_page("Page not found", "MatrixOS doesn't have that page.", 0);
         shown(target, keep);
@@ -4566,6 +4569,7 @@ static void load_post(const char *where, int keep, const char *post)
     mem_release(page_memory);
     download = 0;
     page_secure = -1;
+    page_mixed = lock_open = 0;
 
     if (pic_name(target))
     {
@@ -4685,31 +4689,25 @@ static void finish_load(void)
 
     page_secure = net_security(loading_id, page_security, sizeof(page_security));
 
-    if (page_secure == 0 && fetch_info.state == FETCH_DONE)
+    /* The system stopped before sending anything: the certificate didn't check out. */
+    if (fetch_info.state == FETCH_FAILED && starts_with(fetch_info.error, "CERT:"))
     {
         char host[96];
         site_of(fetch_info.url[0] ? fetch_info.url : loading_url, host, sizeof(host));
-        int allowed = 0;
-        for (int i = 0; i < exception_count; i++)
-            if (str_eq(exceptions[i], host))
-                allowed = 1;
-
-        if (!allowed)
-        {
-            /* Warn before showing it. */
-            str_copy(warned_url, fetch_info.url[0] ? fetch_info.url : loading_url, sizeof(warned_url));
-            str_copy(page, "<title>Not secure</title><h1>This might not be the real site</h1><p>MatrixOS couldn't confirm that this is really <b>", MAX_PAGE);
-            add_escaped(page, host + (starts_with(host, "https://") ? 8 : 0), MAX_PAGE);
-            str_append(page, "</b>: ", MAX_PAGE);
-            add_escaped(page, page_security, MAX_PAGE);
-            str_append(page, ".</p><p>Someone could be pretending to be this site, or it could just be set up wrong. "
-                             "If you open it, don't type passwords or card numbers into it.</p>"
-                             "<p><a href=\"file:/System/Web/home.html\">Go back to the start page</a></p>"
-                             "<p><a href=\"matrix:continue\">Open it anyway</a></p>", MAX_PAGE);
-            shown(warned_url, loading_remember);
-            page_secure = -2;               /* the warning itself */
-            return;
-        }
+        str_copy(warned_url, fetch_info.url[0] ? fetch_info.url : loading_url, sizeof(warned_url));
+        str_copy(page, "<title>Not secure</title><h1>This might not be the real site</h1><p>MatrixOS couldn't confirm that this is really <b>", MAX_PAGE);
+        add_escaped(page, host + (starts_with(host, "https://") ? 8 : 0), MAX_PAGE);
+        str_append(page, "</b>: ", MAX_PAGE);
+        add_escaped(page, fetch_info.error + 5, MAX_PAGE);
+        str_append(page, ".</p><p>Someone could be pretending to be this site, or it could just be set up wrong. "
+                         "Nothing was sent to it (no passwords, no cookies). "
+                         "If you open it anyway, don't type passwords or card numbers into it.</p>"
+                         "<p><a href=\"file:/System/Web/home.html\">Go back to the start page</a></p>"
+                         "<p><a href=\"matrix:continue\">Open it anyway</a></p>", MAX_PAGE);
+        shown(warned_url, loading_remember);
+        page_secure = -2;               /* the warning itself */
+        next_picture();
+        return;
     }
 
     if (fetch_info.state == FETCH_FAILED)
@@ -5264,6 +5262,8 @@ static int scripts_step(void)
         if (is_web(where))
         {
             script_fetch_id = net_fetch(where);
+            if (starts_with(path, "https://") && starts_with(where, "http://"))
+                page_mixed = 1;
             if (script_fetch_id >= 0)
                 return 1;
             dom_script_arrived(0, -1);
@@ -5309,6 +5309,8 @@ static void next_picture(void)
         if (is_web(url))
         {
             sheet_fetch_id = net_fetch(url);
+            if (starts_with(path, "https://") && starts_with(url, "http://"))
+                page_mixed = 1;
             return;
         }
         int n = file_read(url, css_text + css_len, CSS_MAX - css_len);
@@ -5335,6 +5337,8 @@ pictures:
             if (line < 0)
                 return;             /* all lines busy: the next one starts when one arrives */
             img_fetch_ids[line] = net_fetch(im->url);
+            if (starts_with(path, "https://") && starts_with(im->url, "http://"))
+                page_mixed = 1;
             img_indexes[line] = i;
             img_loading = i;
             im->state = IMG_LOADING;
@@ -5790,6 +5794,7 @@ static void show_tab(int i)
         mem_release(page_memory);
         download = 0;
         page_secure = -1;
+        page_mixed = lock_open = 0;
         str_copy(page, t->html, MAX_PAGE + 1);
         shown(t->path, 0);
         scroll = t->scroll;
@@ -6582,6 +6587,124 @@ static void draw_sidebar(void)
     }
 }
 
+/* 0 no lock (start page, files), 1 secure, 2 https but not confirmed, 3 plain http, 4 secure but parts weren't */
+static int lock_state(void)
+{
+    if (starts_with(path, "https://"))
+    {
+        if (cur_bridge || page_secure == -1)
+            return 1;
+        if (page_secure == 0 || page_secure == -2)
+            return 2;
+        return page_mixed ? 4 : 1;
+    }
+    if (starts_with(path, "http://"))
+        return 3;
+    return 0;
+}
+
+/* Field i of page_security ("1|authority|site|issuer|expires|TLS|cipher"). */
+static void security_field(int i, char *out, int max)
+{
+    const char *p = page_security;
+    while (i > 0 && *p)
+        if (*p++ == '|')
+            i--;
+    int k = 0;
+    while (p[k] && p[k] != '|' && k < max - 1)
+    {
+        out[k] = p[k];
+        k++;
+    }
+    out[k] = 0;
+}
+
+static void draw_lock_panel(void)
+{
+    int kind = lock_state();
+    if (!lock_open || !kind || editing)
+        return;
+
+    char lines[8][140];
+    int n = 0;
+    const char *title;
+    u32 tc;
+    char f[7][100];
+    for (int i = 0; i < 7; i++)
+        security_field(i, f[i], sizeof(f[i]));
+
+    if (kind == 3)
+    {
+        title = "This page isn't secure";
+        tc = 0xF5A524;
+        str_copy(lines[n++], "It came over plain http: nothing is encrypted.", 140);
+        str_copy(lines[n++], "Others on the network could see or change it.", 140);
+        str_copy(lines[n++], "Don't type passwords or card numbers here.", 140);
+    }
+    else if (cur_bridge)
+    {
+        title = "Shown by Chrome";
+        tc = theme.text;
+        str_copy(lines[n++], "Chrome checked this site's certificate.", 140);
+    }
+    else if (kind == 2)
+    {
+        title = "Not secure";
+        tc = 0xE5484D;
+        str_copy(lines[n], "Problem: ", 140);
+        str_append(lines[n++], page_secure == -2 ? "see the page" : f[1], 140);
+        str_copy(lines[n++], "You chose to open it anyway (until MatrixOS restarts).", 140);
+        if (f[2][0]) { str_copy(lines[n], "Certificate for: ", 140); str_append(lines[n++], f[2], 140); }
+        if (f[3][0]) { str_copy(lines[n], "Issued by: ", 140); str_append(lines[n++], f[3], 140); }
+    }
+    else
+    {
+        title = kind == 4 ? "Mostly secure" : "Connection is secure";
+        tc = kind == 4 ? 0xF5A524 : 0x2FB463;
+        if (f[2][0]) { str_copy(lines[n], "Certificate for: ", 140); str_append(lines[n++], f[2], 140); }
+        if (f[3][0]) { str_copy(lines[n], "Issued by: ", 140); str_append(lines[n++], f[3], 140); }
+        if (f[1][0]) { str_copy(lines[n], "Trusted through: ", 140); str_append(lines[n++], f[1], 140); }
+        if (str_len(f[4]) == 8)
+        {
+            static const char *const mon[12] = { "January", "February", "March", "April", "May", "June", "July",
+                                                 "August", "September", "October", "November", "December" };
+            int m = (f[4][4] - '0') * 10 + (f[4][5] - '0');
+            char d[3] = { f[4][6] == '0' ? f[4][7] : f[4][6], f[4][6] == '0' ? 0 : f[4][7], 0 };
+            char y[5] = { f[4][0], f[4][1], f[4][2], f[4][3], 0 };
+            str_copy(lines[n], "Valid until: ", 140);
+            if (m >= 1 && m <= 12) str_append(lines[n], mon[m - 1], 140);
+            str_append(lines[n], " ", 140);
+            str_append(lines[n], d, 140);
+            str_append(lines[n], ", ", 140);
+            str_append(lines[n++], y, 140);
+        }
+        if (f[5][0])
+        {
+            str_copy(lines[n], "Encryption: ", 140);
+            str_append(lines[n], f[5], 140);
+            str_append(lines[n], ", ", 140);
+            str_append(lines[n++], f[6], 140);
+        }
+        if (kind == 4)
+            str_copy(lines[n++], "Some pictures or files on it came over plain http.", 140);
+    }
+
+    int pw = 420, lh = font_height(FONT_UI) + 8;
+    int px = 146, py = BAR_H + 4, ph = 56 + n * lh + 10;
+    if (px + pw > WIDTH - 10) pw = WIDTH - 10 - px;
+    round_rect(px + 2, py + 4, pw, ph, 14, 0x000000, 70);
+    round_rect(px, py, pw, ph, 14, theme.divider, 255);
+    round_rect(px + 1, py + 1, pw - 2, ph - 2, 13, theme.light ? 0xFFFFFF : 0x111A30, 255);
+    circle(px + 26, py + 28, 10, tc, 255);
+    text(px + 46, py + 28 - font_height(FONT_UI_BOLD) / 2, title, theme.text, FONT_UI_BOLD);
+    for (int i = 0; i < n; i++)
+    {
+        char shown[140];
+        fit(shown, lines[i], pw - 36, FONT_UI);
+        text(px + 18, py + 56 + i * lh, shown, theme.text_dim, FONT_UI);
+    }
+}
+
 static void draw_chrome(void)
 {
     u32 bar = chrome_bg(), strip = strip_bg();
@@ -6653,15 +6776,45 @@ static void draw_chrome(void)
     int ty = ay + (ah - font_height(FONT_UI)) / 2;
     int tx = ax + 18;
 
-    /* Lock (https). */
-    if (!editing && starts_with(path, "https://"))
+    /* The lock: https (red: its certificate didn't check out), or "not secure" for plain http.
+       Click it for the details. */
+    int lock_kind = lock_state();
+    if (!editing && lock_kind)
     {
         int lx = ax + 22, ly = TOOL_CY;
-        u32 lc = cur_bridge || page_secure != 0 ? theme.text_dim : 0xE5484D;
-        circle(lx, ly - 3, 5, lc, 255);
-        circle(lx, ly - 3, 3, theme.light ? 0xFFFFFF : 0x0E1A38, 255);
-        round_rect(lx - 7, ly - 2, 14, 10, 2, lc, 255);
-        tx = ax + 38;
+        u32 bg = theme.light ? 0xFFFFFF : 0x0E1A38;
+        if (lock_open || hover(lx - 14, ly - 14, 28, 28))
+            circle(lx, ly, 14, theme.hover, lock_open ? 140 : 70);
+        if (lock_kind == 3)
+        {
+            /* plain http: an open lock, and the words */
+            u32 lc = theme.text_dim;
+            circle(lx + 3, ly - 5, 5, lc, 255);
+            circle(lx + 3, ly - 5, 3, bg, 255);
+            fill(lx - 2, ly - 5, 5, 4, bg, 255);
+            round_rect(lx - 7, ly - 2, 14, 10, 2, lc, 255);
+            tx = ax + 38;
+            if (aw > 420)
+            {
+                text(tx, ty, "Not secure", theme.text_dim, FONT_UI);
+                tx += text_width("Not secure", FONT_UI) + 8;
+                fill(tx, ty + 2, 1, font_height(FONT_UI) - 4, theme.divider, 255);
+                tx += 9;
+            }
+        }
+        else
+        {
+            u32 lc = lock_kind == 2 ? 0xE5484D : theme.text_dim;
+            circle(lx, ly - 3, 5, lc, 255);
+            circle(lx, ly - 3, 3, bg, 255);
+            round_rect(lx - 7, ly - 2, 14, 10, 2, lc, 255);
+            if (lock_kind == 2)
+                for (int k = -9; k <= 9; k++)
+                    fill(lx + k, ly + k / 2 - 1, 2, 2, 0xE5484D, 255);
+            if (lock_kind == 4)
+                circle(lx + 7, ly + 6, 3, 0xF5A524, 255);   /* some parts weren't secure */
+            tx = ax + 38;
+        }
     }
 
     /* Star, and which engine shows the page. */
@@ -6726,6 +6879,8 @@ static void draw_chrome(void)
         int t = (int)(ticks() / 2 % 100);
         fill(t * WIDTH / 100 - 120, BAR_H - 3, 240, 3, theme.accent, 255);
     }
+
+    draw_lock_panel();
 }
 
 /* ---------- events ---------- */
@@ -6761,6 +6916,19 @@ static void scroll_by(int dy)
 static void click(int x, int y)
 {
     int cy = TOOL_CY, sw = side_w();
+
+    /* The lock: its details open and close; any other click closes them. */
+    if (!editing && lock_state() && inside(x, y, 146 + 22 - 14, cy - 14, 28, 28))
+    {
+        lock_open = !lock_open;
+        return;
+    }
+    if (lock_open)
+    {
+        lock_open = 0;
+        if (y >= BAR_H && x >= 146 && x < 146 + 420 && y < BAR_H + 260)
+            return;
+    }
 
     if (y < TAB_H)
     {
@@ -6961,8 +7129,14 @@ static void click(int x, int y)
 
             if (str_eq(pool + links[b->link], "matrix:continue") && warned_url[0])
             {
-                char host[96];
+                /* The system lets this site through (until restart). */
+                char host[96], bare[96];
                 site_of(warned_url, host, sizeof(host));
+                const char *h = host + (starts_with(host, "https://") ? 8 : 0);
+                int k = 0;
+                while (h[k] && h[k] != ':' && h[k] != '/' && k < 95) { bare[k] = h[k]; k++; }
+                bare[k] = 0;
+                net_allow(bare);
                 if (exception_count < 16)
                     str_copy(exceptions[exception_count++], host, sizeof(exceptions[0]));
                 load(warned_url, 0);

@@ -30,6 +30,7 @@ int aes128_gcm_open(const unsigned char key[16], const unsigned char iv[12],
 void pki_set_roots(const unsigned char *data, int length);
 int pki_check(const unsigned char *const *der, const int *lengths, int count, const char *host,
               const char *now, char *reason, int reason_max);
+void pki_leaf_info(char *subject, char *issuer, char *expires);
 int pki_check_handshake(int scheme, const unsigned char *msg, int len, const unsigned char *sig, int sig_len);
 int pki_check_signature12(int scheme, const unsigned char *msg, int len, const unsigned char *sig, int sig_len);
 int p256_ecdh(const unsigned char secret[32], const unsigned char *their_point, int their_len,
@@ -61,6 +62,7 @@ struct tls
     int cert_state;                     /* TLS_CERT_* */
     int verified_handshake;             /* CertificateVerify checked out */
     char cert_reason[96];               /* why not trusted, or the root that vouched for it */
+    char cert_subject[64], cert_issuer[96], cert_expires[16];  /* the site's certificate */
     unsigned char handshake_secret[32], c_hs[32], s_hs[32], c_ap[32], s_ap[32];
 
     /* traffic keys */

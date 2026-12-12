@@ -1332,12 +1332,41 @@ static int date_ok(const struct cert *x, const char *now)
  * The certificates the site sent (its own first), its name, and today's date
  * (YYYYMMDD...). 1 = trusted. reason says why not, or which root vouched for it.
  */
+/* About the site's own certificate (from the last pki_check): for the lock's details. */
+static char leaf_subject[64], leaf_issuer[96], leaf_expires[16];
+
+/* One attribute (2.5.4.x: 3 common name, 10 organisation) of a DER Name. */
+static void name_attr(const u8 *name, int len, int which, char *out, int max)
+{
+    out[0] = 0;
+    for (int i = 0; i + 6 < len; i++)
+        if (name[i] == 0x06 && name[i + 1] == 0x03 && name[i + 2] == 0x55 && name[i + 3] == 0x04 && name[i + 4] == which)
+        {
+            int tag = name[i + 5], l = name[i + 6];
+            if ((tag != 0x0C && tag != 0x13 && tag != 0x16 && tag != 0x14) || l >= 128 || i + 7 + l > len)
+                return;
+            int k = 0;
+            for (; k < l && k < max - 1; k++)
+                out[k] = (char)(name[i + 7 + k] >= 32 && name[i + 7 + k] < 127 ? name[i + 7 + k] : '?');
+            out[k] = 0;
+            return;
+        }
+}
+
+void pki_leaf_info(char *subject, char *issuer, char *expires)
+{
+    for (int i = 0; i < 64; i++) subject[i] = leaf_subject[i];
+    for (int i = 0; i < 96; i++) issuer[i] = leaf_issuer[i];
+    for (int i = 0; i < 16; i++) expires[i] = leaf_expires[i];
+}
+
 int pki_check(const unsigned char *const *der, const int *lengths, int count, const char *host,
               const char *now, char *reason, int reason_max)
 {
     static struct cert chain[8];
 
     leaf_key.type = KEY_NONE;
+    leaf_subject[0] = leaf_issuer[0] = leaf_expires[0] = 0;
     if (count < 1)
     {
         reason_set(reason, reason_max, "the site didn't send a certificate");
@@ -1352,6 +1381,24 @@ int pki_check(const unsigned char *const *der, const int *lengths, int count, co
             reason_set(reason, reason_max, "its certificate couldn't be read");
             return 0;
         }
+
+    /* Who it's for, who issued it, until when. */
+    {
+        char o[48], cn[48];
+        name_attr(chain[0].subject, chain[0].subject_len, 3, leaf_subject, sizeof(leaf_subject));
+        name_attr(chain[0].issuer, chain[0].issuer_len, 10, o, sizeof(o));
+        name_attr(chain[0].issuer, chain[0].issuer_len, 3, cn, sizeof(cn));
+        int k = 0;
+        for (int i = 0; o[i] && k < 90; i++) leaf_issuer[k++] = o[i];
+        if (cn[0])
+        {
+            if (k) { leaf_issuer[k++] = ' '; leaf_issuer[k++] = '('; }
+            for (int i = 0; cn[i] && k < 92; i++) leaf_issuer[k++] = cn[i];
+            if (o[0]) leaf_issuer[k++] = ')';
+        }
+        leaf_issuer[k] = 0;
+        for (int i = 0; i < 16; i++) leaf_expires[i] = chain[0].not_after[i];
+    }
 
     /* Keep the site's key for the handshake's signature. */
     if (chain[0].spki_len <= (int)sizeof(leaf_spki))

@@ -162,6 +162,7 @@ int net_ping(unsigned int ip);                  /* ticks, or -1 (waits up to 2s)
 int net_resolve(const char *name, unsigned int *ip);
 int net_fetch(const char *url, const char *post, int owner); /* post = form data or 0; owner = pid + 1 */
 int net_fetch_security(int id, char *reason, int max);
+void net_allow_site(const char *host);
 int net_fetch_result(int id, struct app_fetch_info *info, char *buf, int max);
 void net_fetch_cancel(int owner);
 int net_fetch_busy(void);                       /* an app is fetching */

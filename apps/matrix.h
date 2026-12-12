@@ -146,6 +146,8 @@ static inline int cookie_set(const char *url, const char *line)
 { return syscall5(SYS_COOKIE_SET, (u32)url, (u32)line, 0, 0, 0); }
 static inline int net_security(int id, char *reason, int size)
 { return syscall5(SYS_NET_SECURITY, id, (u32)reason, size, 0, 0); }
+static inline int net_allow(const char *host)
+{ return syscall5(SYS_NET_ALLOW, (u32)host, 0, 0, 0, 0); }
 
 /* A system sound: "notification", "error", "button_click", "app_open" ... */
 static inline int system_sound(const char *name) { return syscall5(SYS_SYSTEM_SOUND, (u32)name, 0, 0, 0, 0); }

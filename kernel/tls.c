@@ -188,6 +188,7 @@ void tls_start(struct tls *t, const char *host, u8 *rec_buf, u8 *hs_buf)
     t->cert_state = TLS_CERT_UNKNOWN;
     t->verified_handshake = 0;
     t->cert_reason[0] = 0;
+    t->cert_subject[0] = t->cert_issuer[0] = t->cert_expires[0] = 0;
     t->c_seq = t->s_seq = 0;
     t->suite = 0;
     t->v12 = t->ems = t->enc_send = t->enc_recv = 0;
@@ -465,6 +466,7 @@ static void certificate(struct tls *t, const u8 *m, int n)
     tls_now(now);
     t->cert_state = pki_check(certs, lengths, count, t->host, now, t->cert_reason, sizeof(t->cert_reason))
                   ? TLS_CERT_TRUSTED : TLS_CERT_UNTRUSTED;
+    pki_leaf_info(t->cert_subject, t->cert_issuer, t->cert_expires);
 }
 
 /* The site signs the handshake so far with its certificate's key. */
@@ -605,6 +607,7 @@ static void certificate12(struct tls *t, const u8 *m, int n)
     tls_now(now);
     t->cert_state = pki_check(certs, lengths, count, t->host, now, t->cert_reason, sizeof(t->cert_reason))
                   ? TLS_CERT_TRUSTED : TLS_CERT_UNTRUSTED;
+    pki_leaf_info(t->cert_subject, t->cert_issuer, t->cert_expires);
 }
 
 /* ServerKeyExchange: the site's ECDHE key, signed with its certificate. */

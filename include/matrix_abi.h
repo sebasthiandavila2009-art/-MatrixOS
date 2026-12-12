@@ -103,6 +103,7 @@ enum
     SYS_RUN_APP,        /* (name) open an app (or Files, Terminal, Settings) -> 0, -1 */
     SYS_COOKIE_GET,     /* (page url, buffer, size) -> length: document.cookie for that page */
     SYS_COOKIE_SET,     /* (page url, "name=value; attributes") a page script sets a cookie */
+    SYS_NET_ALLOW,      /* (host) open this https site even though its certificate doesn't check out */
 };
 
 /* Fetching a web page (http:// only for now). */
