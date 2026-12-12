@@ -61,7 +61,7 @@ $(BUILD)/apps/%.o: apps/%.c apps/matrix.h include/matrix_abi.h
 	$(CC) $(CFLAGS) -c $< -o $@
 
 # The app library: every app links it, and only takes the parts it uses.
-LIB_SOURCES = matrix textedit image svg mp3 mem malloc video
+LIB_SOURCES = matrix textedit image svg ttf mp3 mem malloc video
 LIB_OBJECTS = $(patsubst %,$(BUILD)/lib/%.o,$(LIB_SOURCES))
 
 # The MP3 decoder (minimp3) uses floating point: built with the x87 maths
@@ -79,6 +79,11 @@ $(BUILD)/lib/video.o: apps/lib/video.c apps/lib/video.h apps/lib/pl_mpeg/pl_mpeg
 
 # SVG pictures: floating point too.
 $(BUILD)/lib/svg.o: apps/lib/svg.c apps/matrix.h include/matrix_abi.h
+	@mkdir -p $(dir $@)
+	$(CC) $(filter-out -mno-80387,$(CFLAGS)) -c $< -o $@
+
+# TrueType letters: floating point too.
+$(BUILD)/lib/ttf.o: apps/lib/ttf.c apps/lib/ttf.h apps/matrix.h include/matrix_abi.h
 	@mkdir -p $(dir $@)
 	$(CC) $(filter-out -mno-80387,$(CFLAGS)) -c $< -o $@
 
@@ -230,6 +235,8 @@ $(IMAGE): $(BUILD)/boot.bin $(BUILD)/stage2.bin $(BUILD)/kernel.bin assets/wallp
 		fi; \
 		slot=$$((slot + 1)); \
 	done
+	@python3 tools/mfs.py mkdir $(IMAGE) /System/Fonts >/dev/null 2>&1; \
+	for f in assets/fonts/*.ttf; do python3 tools/mfs.py put $(IMAGE) $$f /System/Fonts/$$(basename $$f) >/dev/null; done
 	@python3 tools/mfs.py put $(IMAGE) $(BUILD)/Wallpapers.pack /System/Wallpapers.pack >/dev/null 2>&1 || echo "(start MatrixOS once, then make again to add /System/Wallpapers.pack)"
 	@python3 tools/mfs.py put $(IMAGE) $(BUILD)/Icons.pack /System/Icons.pack >/dev/null 2>&1 || echo "(start MatrixOS once, then make again to add /System/Icons.pack)"
 	@echo "Built $(IMAGE)"

@@ -21,6 +21,11 @@
  */
 #include "matrix.h"
 #include "webdom.h"
+#include "lib/ttf.h"
+
+void *malloc(unsigned long n);
+void *realloc(void *p, unsigned long n);
+void free(void *p);
 
 /* For webdom.c (document.cookie), which doesn't see the system calls. */
 int web_cookie_get(const char *url, char *out, int size) { return cookie_get(url, out, size); }
@@ -59,6 +64,7 @@ struct box
     unsigned char type, font, underline, pad;
     signed char layer;          /* drawing order: 0 the page, above it positioned things (z-index) */
     unsigned char group;        /* pinned in place: an entry in pins[], 0 = scrolls with the page */
+    unsigned char face, fpx;    /* text in a font from a file (faces[]) at fpx pixels; face 0 = built-in */
     short x, y, w, h;
     u32 color;
     short link;                 /* -1 = not a link */
@@ -329,6 +335,11 @@ struct style
     int hidden;                 /* display: none on something that may be left open (<p>, <li>) */
     int lh;                     /* line-height: 0 normal, > 0 pixels, < 0 a multiple (-150 = 1.5) */
     int mono;                   /* font-family: a monospace one */
+    int face;                   /* a font from a file (faces[]), 0 = the built-in ones */
+    int weight;                 /* font-weight 100..900, 0 = from bold / headings */
+    int px;                     /* font-size in pixels (only for faces), 0 = the usual size */
+    const char *family;         /* font-family as written (for faces) */
+    int family_len;
 };
 
 static int cursor_x, cursor_y, line_h, line_start;
@@ -486,6 +497,7 @@ static struct box *add_box(int type, int x, int y, int w, int h, u32 color)
     b->pad = 0;                 /* backgrounds: corner radius + 1 (0 = the usual 6) */
     b->node = current_node();
     b->layer = (signed char)cur_layer;
+    b->face = b->fpx = 0;
     b->group = (unsigned char)(cur_group | (apart ? 0x80 : 0));
     return b;
 }
@@ -512,10 +524,340 @@ static u32 color_for(struct style *s)
     return readable(c, s->bg);
 }
 
+/* ---------- fonts from files (TrueType): Sora is built in, pages add theirs with @font-face ---------- */
+
+#define MAX_FACES 24
+struct face
+{
+    char family[40];
+    int weight, builtin;
+    char url[IMG_URL];
+    int state;                  /* 0 not loaded, 1 loading, 2 ready, 3 failed */
+    int wanted;                 /* text on the page asked for it */
+    unsigned char *data;
+    struct ttf_font *font;
+};
+static struct face faces[MAX_FACES];   /* [0] unused: face 0 = the built-in fonts */
+static int face_count = 1, face_fetch_id = -1, face_fetching, face_generation;
+
+static int same_name(const char *a, int an, const char *b)
+{
+    int i = 0;
+    for (; i < an && b[i]; i++)
+        if (lower(a[i]) != lower(b[i]))
+            return 0;
+    return i == an && !b[i];
+}
+
+static void face_add(const char *family, int flen, int weight, const char *url, int builtin)
+{
+    while (flen && (*family == ' ' || *family == '"' || *family == '\'')) { family++; flen--; }
+    while (flen && (family[flen - 1] == ' ' || family[flen - 1] == '"' || family[flen - 1] == '\'')) flen--;
+    if (!flen || flen >= 40 || face_count >= MAX_FACES)
+        return;
+    for (int i = 1; i < face_count; i++)
+        if (str_eq(faces[i].url, url) && faces[i].weight == weight)
+            return;
+    struct face *f = &faces[face_count++];
+    for (int i = 0; i < flen; i++) f->family[i] = family[i];
+    f->family[flen] = 0;
+    f->weight = weight ? weight : 400;
+    f->builtin = builtin;
+    str_copy(f->url, url, IMG_URL);
+    f->state = 0;
+    f->wanted = 0;
+    f->data = 0;
+    f->font = 0;
+}
+
+static void face_ready(struct face *f, unsigned char *data, int length)
+{
+    f->font = length > 0 ? ttf_open(data, (unsigned int)length) : 0;
+    if (f->font)
+    {
+        f->data = data;
+        f->state = 2;
+        face_generation++;
+    }
+    else
+    {
+        if (data) free(data);
+        f->state = 3;
+    }
+}
+
+static void face_load_file(struct face *f)
+{
+    unsigned char *buf = malloc(1 << 19);
+    int n = buf ? file_read(f->url, buf, 1 << 19) : 0;
+    if (n > 0)
+    {
+        unsigned char *b2 = realloc(buf, (unsigned long)n);
+        if (b2) buf = b2;
+    }
+    face_ready(f, buf, n);
+}
+
+/* The face for a style: its font-family list, the nearest weight we have. 0 = built-in fonts. */
+static int face_lookup(const char *fam, int len, int weight)
+{
+    static const char *last_fam;
+    static int last_len, last_weight, last_gen = -1, last_result;
+    if (fam == last_fam && len == last_len && weight == last_weight && last_gen == face_generation)
+        return last_result;
+
+    int result = 0;
+    for (int k = 0; k < len && !result;)
+    {
+        while (k < len && (fam[k] == ' ' || fam[k] == ',')) k++;
+        int st = k;
+        char q = 0;
+        while (k < len && (q || fam[k] != ','))
+        {
+            if (fam[k] == '"' || fam[k] == '\'') q = q ? 0 : fam[k];
+            k++;
+        }
+        int a = st, b = k;
+        while (a < b && (fam[a] == ' ' || fam[a] == '"' || fam[a] == '\'')) a++;
+        while (b > a && (fam[b - 1] == ' ' || fam[b - 1] == '"' || fam[b - 1] == '\'' || fam[b - 1] == '!')) b--;
+        if (b <= a) continue;
+
+        int best = 0, best_d = 99999, waiting = 0;
+        for (int i = 1; i < face_count; i++)
+        {
+            struct face *f = &faces[i];
+            if (f->state == 3 || !same_name(fam + a, b - a, f->family))
+                continue;
+            int d = f->weight - weight;
+            if (d < 0) d = -d * 2 + 1;          /* a bit bolder beats a bit lighter */
+            if (d < best_d) { best_d = d; best = i; }
+        }
+        if (!best)
+            continue;
+        struct face *f = &faces[best];
+        f->wanted = 1;
+        if (f->state == 0 && !is_web(f->url))
+            face_load_file(f);
+        if (f->state == 2)
+            result = best;
+        else
+        {
+            /* not here yet: another weight of the same family, if one is */
+            for (int i = 1; i < face_count; i++)
+                if (faces[i].state == 2 && same_name(fam + a, b - a, faces[i].family))
+                    result = i;
+            waiting = 1;
+        }
+        if (!result && waiting)
+            break;                              /* comes later: built-in until then */
+    }
+    last_fam = fam;
+    last_len = len;
+    last_weight = weight;
+    last_gen = face_generation;
+    last_result = result;
+    return result;
+}
+
+/* Fonts from the last page go (the built-in ones stay). */
+static void faces_forget_page(void);
+
+static void faces_init(void)
+{
+    static const struct { int w; const char *file; } sora[4] = {
+        { 300, "/System/Fonts/Sora-Light.ttf" }, { 400, "/System/Fonts/Sora-Regular.ttf" },
+        { 600, "/System/Fonts/Sora-SemiBold.ttf" }, { 700, "/System/Fonts/Sora-Bold.ttf" },
+    };
+    for (int i = 0; i < 4; i++)
+        face_add("Sora", 4, sora[i].w, sora[i].file, 1);
+}
+
+/* Letters drawn once per face and size. */
+#define GC_COUNT 12
+#define GC_SLOTS 236
+struct gslot { short w, h, left, top; int adv; unsigned char *a; char done; };
+struct gcache { int face, px; unsigned int used; int asc, desc; struct gslot g[GC_SLOTS]; };
+static struct gcache *gcaches[GC_COUNT];
+static unsigned int gc_clock;
+static const unsigned short gc_extra[12] = { 0x2013, 0x2014, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2026,
+                                             0x20AC, 0x2122, 0xFFFD, 0 };
+
+static void gcache_free(struct gcache *c)
+{
+    for (int i = 0; i < GC_SLOTS; i++)
+        if (c->g[i].a) free(c->g[i].a);
+    free(c);
+}
+
+static struct gcache *gcache_get(int face, int px)
+{
+    int oldest = 0;
+    for (int i = 0; i < GC_COUNT; i++)
+    {
+        if (gcaches[i] && gcaches[i]->face == face && gcaches[i]->px == px)
+        {
+            gcaches[i]->used = ++gc_clock;
+            return gcaches[i];
+        }
+        if (!gcaches[i] || (gcaches[oldest] && gcaches[i]->used < gcaches[oldest]->used))
+            oldest = i;
+    }
+    if (gcaches[oldest])
+        gcache_free(gcaches[oldest]);
+    struct gcache *c = malloc(sizeof(struct gcache));
+    gcaches[oldest] = c;
+    if (!c)
+        return 0;
+    for (u32 i = 0; i < sizeof(*c); i++) ((char *)c)[i] = 0;
+    c->face = face;
+    c->px = px;
+    c->used = ++gc_clock;
+    int gap;
+    ttf_metrics(faces[face].font, px, &c->asc, &c->desc, &gap);
+    return c;
+}
+
+static void faces_forget_page(void)
+{
+    for (int i = 0; i < GC_COUNT; i++)
+        if (gcaches[i] && !faces[gcaches[i]->face].builtin)
+        {
+            gcache_free(gcaches[i]);
+            gcaches[i] = 0;
+        }
+    int k = 1;
+    for (int i = 1; i < face_count; i++)
+        if (faces[i].builtin)
+            faces[k++] = faces[i];
+        else
+        {
+            if (faces[i].font) ttf_close(faces[i].font);
+            if (faces[i].data) free(faces[i].data);
+        }
+    face_count = k;
+    face_fetch_id = -1;
+    face_generation++;
+}
+
+/* Next character (UTF-8 or a single byte). */
+static int next_char(const char **p)
+{
+    const unsigned char *s = (const unsigned char *)*p;
+    int c = *s++;
+    if (c >= 0xC0 && (s[0] & 0xC0) == 0x80)
+    {
+        if (c < 0xE0) { c = ((c & 31) << 6) | (s[0] & 63); s++; }
+        else if (c < 0xF0 && (s[1] & 0xC0) == 0x80) { c = ((c & 15) << 12) | ((s[0] & 63) << 6) | (s[1] & 63); s += 2; }
+        else if ((s[1] & 0xC0) == 0x80 && (s[2] & 0xC0) == 0x80) { c = 0xFFFD; s += 3; }
+    }
+    *p = (const char *)s;
+    return c;
+}
+
+static struct gslot *glyph_of(struct gcache *c, int cp)
+{
+    int slot = -1;
+    if (cp >= 32 && cp < 256) slot = cp - 32;
+    else
+        for (int i = 0; gc_extra[i]; i++)
+            if (gc_extra[i] == cp) { slot = 224 + i; break; }
+    if (slot < 0) { slot = '?' - 32; cp = '?'; }
+    struct gslot *g = &c->g[slot];
+    if (!g->done)
+    {
+        struct ttf_glyph tg;
+        g->done = 1;
+        if (!ttf_glyph(faces[c->face].font, cp, c->px, &tg) && cp != '?')
+            return glyph_of(c, '?');
+        g->w = (short)tg.w; g->h = (short)tg.h; g->left = (short)tg.left; g->top = (short)tg.top;
+        g->adv = tg.advance;
+        g->a = tg.alpha;
+    }
+    return g;
+}
+
+static int face_width(const char *str, int face, int px)
+{
+    struct gcache *c = gcache_get(face, px);
+    if (!c) return text_width(str, FONT_UI);
+    int w = 0;
+    while (*str)
+        w += glyph_of(c, next_char(&str))->adv;
+    return (w + 32) >> 6;
+}
+
+static int face_height(int face, int px)
+{
+    struct gcache *c = gcache_get(face, px);
+    return c ? c->asc + c->desc : font_height(FONT_UI);
+}
+
+static void face_draw(int x, int y, const char *str, u32 color, int face, int px, int w, int h)
+{
+    struct gcache *c = gcache_get(face, px);
+    if (!c || w <= 0 || h <= 0)
+        return;
+    int pad = 4, bw = w + pad * 2;
+    u32 mark = mem_mark();
+    u32 *buf = mem_alloc((u32)(bw * h) * 4);
+    unsigned char *cov = mem_alloc((u32)(bw * h));
+    if (!buf || !cov)
+    {
+        mem_release(mark);
+        return;
+    }
+    for (int i = 0; i < bw * h; i++) cov[i] = 0;
+    int pen = pad << 6;
+    while (*str)
+    {
+        struct gslot *g = glyph_of(c, next_char(&str));
+        int ox = (pen >> 6) + g->left, oy = c->asc + g->top;
+        for (int yy = 0; yy < g->h; yy++)
+        {
+            int Y = oy + yy;
+            if (Y < 0 || Y >= h) continue;
+            for (int xx = 0; xx < g->w; xx++)
+            {
+                int X = ox + xx;
+                if (X < 0 || X >= bw) continue;
+                int v = cov[Y * bw + X] + g->a[yy * g->w + xx];
+                cov[Y * bw + X] = (unsigned char)(v > 255 ? 255 : v);
+            }
+        }
+        pen += g->adv;
+    }
+    u32 rgb = color & 0xFFFFFF;
+    for (int i = 0; i < bw * h; i++)
+        buf[i] = ((u32)cov[i] << 24) | rgb;
+    picture(buf, bw, h, x - pad, y, bw, h);
+    mem_release(mark);
+}
+
+/* Which face (0 = built-in) and size a piece of text uses. */
+static int style_face(struct style *s, int *px)
+{
+    if (!s->family || s->pre || s->code || s->mono || !face_count)
+        return 0;
+    int weight = s->weight ? s->weight : s->heading == 1 ? 700 : s->heading ? 600 : s->bold ? 700 : 400;
+    int face = face_lookup(s->family, s->family_len, weight);
+    if (!face)
+        return 0;
+    *px = s->px ? s->px : s->heading == 1 || s->big == 2 ? 28 : s->heading == 2 ? 22 : s->heading == 3 ? 18 :
+          s->heading || s->big == 1 ? 17 : 15;
+    if (*px > 160) *px = 160;
+    return face;
+}
+
+static int word_width(const char *word, int font, int face, int px)
+{
+    return face ? face_width(word, face, px) : text_width(word, font);
+}
+
 static void add_word(const char *w, int n, struct style *s)
 {
     int font = font_for(s);
     char word[128];
+    int fpx = 0, face = style_face(s, &fpx);
 
     /* Very long: a piece at a time. */
     if (n > 127 && !s->pre)
@@ -530,12 +872,12 @@ static void add_word(const char *w, int n, struct style *s)
         word[i] = w[i];
     word[n] = 0;
 
-    int width = text_width(word, font);
+    int width = word_width(word, font, face, fpx);
 
     /* Longer than a whole line (a long link, say): split it where it fills the line. */
     if (width > right_edge - left_edge() && n > 1 && !s->pre)
     {
-        int room = right_edge - (cursor_x > line_start ? cursor_x + text_width(" ", font) : cursor_x);
+        int room = right_edge - (cursor_x > line_start ? cursor_x + word_width(" ", font, face, fpx) : cursor_x);
         if (room < 40)
         {
             new_line();
@@ -548,7 +890,7 @@ static void add_word(const char *w, int n, struct style *s)
             int mid = (lo + hi + 1) / 2;
             char c = word[mid];
             word[mid] = 0;
-            int fits = text_width(word, font) <= room;
+            int fits = word_width(word, font, face, fpx) <= room;
             word[mid] = c;
             if (fits)
                 lo = mid;
@@ -561,14 +903,14 @@ static void add_word(const char *w, int n, struct style *s)
         return;
     }
 
-    int space = pending_space ? text_width(" ", font) : 0;
-    int h = font_height(font) + (s->heading == 1 ? 8 : s->heading ? 6 : 4);
+    int space = pending_space ? word_width(" ", font, face, fpx) : 0;
+    int h = (face ? face_height(face, fpx) : font_height(font)) + (s->heading == 1 ? 8 : s->heading ? 6 : 4);
     int lift = 0;
 
     /* line-height: more (or less) room around the line. */
     if (s->lh)
     {
-        int fh = font_height(font);
+        int fh = (face ? face_height(face, fpx) : font_height(font));
         int want = s->lh > 0 ? s->lh : fh * -s->lh / 100 + 2;
         if (want < fh + 1) want = fh + 1;
         if (want > fh * 4) want = fh * 4;
@@ -589,14 +931,16 @@ static void add_word(const char *w, int n, struct style *s)
         line_h = h;
 
     if (s->code && !s->pre)
-        add_box(BOX_BACK, cursor_x - 3, cursor_y, width + 6, font_height(font) + 1,
+        add_box(BOX_BACK, cursor_x - 3, cursor_y, width + 6, (face ? face_height(face, fpx) : font_height(font)) + 1,
                 theme.light ? 0xE9EDF3 : 0x232A36);
 
-    struct box *b = add_box(BOX_TEXT, cursor_x, cursor_y + lift, width, font_height(font), color_for(s));
+    struct box *b = add_box(BOX_TEXT, cursor_x, cursor_y + lift, width, (face ? face_height(face, fpx) : font_height(font)), color_for(s));
 
     if (b)
     {
         b->font = (unsigned char)font;
+        b->face = (unsigned char)face;
+        b->fpx = (unsigned char)fpx;
         b->text = pool_add(word, n);
         b->link = (short)s->link;
         b->underline = (unsigned char)(s->underline || s->link >= 0);
@@ -872,6 +1216,10 @@ struct css_props
     short z, height, min_height;
     short lh;                   /* line-height: > 0 pixels, < 0 a multiple (-150 = 1.5) */
     unsigned char list_none;    /* list-style: none (1), or a marker again (2) */
+    short weight;               /* font-weight 100..900 */
+    short font_px;              /* font-size in pixels */
+    const char *family_name;    /* font-family as written */
+    short family_len;
 };
 
 struct css_rule
@@ -1421,9 +1769,16 @@ static void parse_decls(const char *d, int n, struct css_props *p)
             for (int q = 0; q < k && q < vl; q++)
                 if (v[q] == ',') comma = 1;
             p->family = mono && !comma ? 2 : 1;
+            p->family_name = v;
+            p->family_len = (short)vl;
         }
         else if (PROP("font-weight"))
+        {
             p->bold = (starts_with(v, "bold") || (v[0] >= '6' && v[0] <= '9' && vl == 3)) ? 1 : 2;
+            p->weight = (short)(starts_with(v, "bold") ? 700 : starts_with(v, "normal") ? 400 :
+                                starts_with(v, "lighter") ? 300 : starts_with(v, "bolder") ? 700 :
+                                vl == 3 && v[0] >= '1' && v[0] <= '9' ? (v[0] - '0') * 100 : 0);
+        }
         else if (PROP("font-style"))
             p->italic = starts_with(v, "italic") || starts_with(v, "oblique") ? 1 : 2;
         else if (PROP("text-decoration") || PROP("text-decoration-line"))
@@ -1434,6 +1789,9 @@ static void parse_decls(const char *d, int n, struct css_props *p)
         {
             int big = font_size_class(v, vl);
             p->big = big ? (signed char)big : 3;          /* 3: explicitly normal */
+            int l = css_length(v, vl, &pct);
+            if (l > -9998 && !pct && l >= 6 && l <= 160)
+                p->font_px = (short)l;
         }
         else if (PROP("font"))
         {
@@ -1484,6 +1842,9 @@ static void merge_props(struct css_props *to, const struct css_props *from)
     if (from->has_gap) { to->has_gap = 1; to->gap = from->gap; }
     if (from->position) to->position = from->position;
     if (from->list_none) to->list_none = from->list_none;
+    if (from->weight) to->weight = from->weight;
+    if (from->font_px) to->font_px = from->font_px;
+    if (from->family_name) { to->family_name = from->family_name; to->family_len = from->family_len; }
     if (from->float_side) to->float_side = from->float_side;
     if (from->clear) to->clear = from->clear;
     if (from->overflow) to->overflow = from->overflow;
@@ -1625,6 +1986,77 @@ static int media_matches(const char *c, int n)
     return 1;
 }
 
+/* @font-face { font-family: X; src: url(a.woff2) format("woff2"), url(a.ttf); font-weight: 600 } */
+static void font_face_rule(const char *d, int n)
+{
+    const char *fam = 0, *src = 0;
+    int fl = 0, sl = 0, weight = 400;
+    for (int i = 0; i < n;)
+    {
+        while (i < n && (is_space(d[i]) || d[i] == ';')) i++;
+        int ps = i;
+        while (i < n && d[i] != ':' && d[i] != ';') i++;
+        int pe = i;
+        if (i >= n || d[i] != ':') continue;
+        i++;
+        while (i < n && is_space(d[i])) i++;
+        int vs = i;
+        char q = 0;
+        while (i < n && (q || d[i] != ';'))
+        {
+            if (d[i] == '"' || d[i] == '\'') q = q == d[i] ? 0 : q ? q : d[i];
+            i++;
+        }
+        int ve = i;
+        while (ve > vs && is_space(d[ve - 1])) ve--;
+        if (pe - ps == 11 && starts_with(d + ps, "font-family")) { fam = d + vs; fl = ve - vs; }
+        else if (pe - ps == 3 && starts_with(d + ps, "src")) { src = d + vs; sl = ve - vs; }
+        else if (pe - ps == 11 && starts_with(d + ps, "font-weight"))
+        {
+            int w = 0;
+            for (int k = vs; k < ve && d[k] >= '0' && d[k] <= '9'; k++) w = w * 10 + d[k] - '0';
+            weight = starts_with(d + vs, "bold") ? 700 : w >= 100 && w <= 900 ? w : 400;
+        }
+    }
+    if (!fam || !src)
+        return;
+
+    /* The first url() we can read: TrueType, OpenType with TrueType inside, or WOFF (not WOFF2). */
+    for (int k = 0; k + 4 < sl; k++)
+    {
+        if (!starts_with(src + k, "url("))
+            continue;
+        int a = k + 4, b = a;
+        while (b < sl && src[b] != ')') b++;
+        int e = b;
+        while (a < e && (src[a] == '"' || src[a] == '\'' || src[a] == ' ')) a++;
+        while (e > a && (src[e - 1] == '"' || src[e - 1] == '\'' || src[e - 1] == ' ')) e--;
+        char href[IMG_URL];
+        int len = e - a < IMG_URL - 1 ? e - a : IMG_URL - 1;
+        for (int c = 0; c < len; c++) href[c] = src[a + c];
+        href[len] = 0;
+        /* format(...) after it */
+        int f = b + 1;
+        while (f < sl && src[f] != ',' && !starts_with(src + f, "format(")) f++;
+        int woff2 = contains_n(href, len, ".woff2") || (f < sl && starts_with(src + f, "format(") &&
+                                                        contains_n(src + f, sl - f < 24 ? sl - f : 24, "woff2"));
+        int known = contains_n(href, len, ".ttf") || contains_n(href, len, ".otf") ||
+                    (contains_n(href, len, ".woff") && !contains_n(href, len, ".woff2")) ||
+                    (f < sl && starts_with(src + f, "format(") &&
+                     (contains_n(src + f, 24, "truetype") || contains_n(src + f, 24, "opentype") ||
+                      (contains_n(src + f, 24, "woff") && !contains_n(src + f, 24, "woff2"))));
+        if (woff2 || !known || starts_with(href, "data:"))
+        {
+            k = b;
+            continue;
+        }
+        char url[IMG_URL];
+        resolve_link(href, path, url, IMG_URL);
+        face_add(fam, fl, weight, url, 0);
+        return;
+    }
+}
+
 static void parse_css(const char *t, int n)
 {
     int i = 0;
@@ -1657,6 +2089,15 @@ static void parse_css(const char *t, int n)
             int at = i;
             while (i < n && t[i] != '{' && t[i] != ';')
                 i++;
+            if (i < n && t[i] == '{' && starts_with(t + at, "@font-face"))
+            {
+                int start = ++i;
+                while (i < n && t[i] != '}')
+                    i++;
+                font_face_rule(t + start, i - start);
+                i++;
+                continue;
+            }
             if (i < n && t[i] == '{' && starts_with(t + at, "@media") && media_matches(t + at + 6, i - at - 6))
             {
                 int nest = 0, start = i + 1;
@@ -1705,7 +2146,8 @@ static void parse_css(const char *t, int n)
             !props.has_border && !props.wrap && !props.column && !props.justify && !props.has_gap && !props.grow &&
             !props.grid_n && !props.grid_min && !props.position && !props.float_side && !props.clear &&
             !props.overflow && !props.off_set && !props.has_z && !props.has_height && !props.has_minh &&
-            !props.has_lh && !props.family && !props.clipped && !props.list_none)
+            !props.has_lh && !props.family && !props.clipped && !props.list_none && !props.weight &&
+            !props.font_px && !props.family_name)
             continue;
 
         /* "a, b, c { }": each selector on its own. */
@@ -3051,6 +3493,9 @@ static void push_frame(const char *name, int nl, const struct style *before, con
     if (cp->big) s->big = cp->big == 3 ? 0 : cp->big;
     if (cp->has_lh) s->lh = cp->lh;
     if (cp->family) s->mono = cp->family == 2;
+    if (cp->weight) s->weight = cp->weight;
+    if (cp->font_px) s->px = cp->font_px;
+    if (cp->family_name) { s->family = cp->family_name; s->family_len = cp->family_len; }
     if (cp->has_color)
     {
         s->color = cp->color;
@@ -4570,6 +5015,7 @@ static void load_post(const char *where, int keep, const char *post)
     download = 0;
     page_secure = -1;
     page_mixed = lock_open = 0;
+    faces_forget_page();
 
     if (pic_name(target))
     {
@@ -5323,6 +5769,17 @@ static void next_picture(void)
         sheet_next++;
     }
 
+    /* Fonts the page asked for (@font-face) that it uses: before pictures, then the text is drawn again. */
+    if (face_fetch_id < 0)
+        for (int i = 1; i < face_count; i++)
+            if (faces[i].state == 0 && !faces[i].builtin && is_web(faces[i].url) && faces[i].wanted)
+            {
+                faces[i].state = 1;
+                face_fetching = i;
+                face_fetch_id = net_fetch(faces[i].url);
+                return;
+            }
+
 pictures:
     for (int i = 0; i < image_count_on_page; i++)
     {
@@ -5415,6 +5872,29 @@ pictures:
     if (relayout_needed)
         relayout();
     start_js_request();
+}
+
+/* A font arrived from the internet. */
+static void face_arrived(void)
+{
+    struct app_fetch_info info;
+    net_result(face_fetch_id, &info, 0, 0);
+    if (info.state == FETCH_LOADING)
+        return;
+    struct face *f = face_fetching > 0 && face_fetching < face_count ? &faces[face_fetching] : 0;
+    if (f && info.state == FETCH_DONE && info.status < 400)
+    {
+        int size = info.length > 0 && info.length < (4 << 20) ? (int)info.length : 1 << 20;
+        unsigned char *buf = malloc((unsigned long)size);
+        int n = buf ? net_result(face_fetch_id, &info, (char *)buf, size) : 0;
+        face_ready(f, buf, n);
+        if (f->state == 2)
+            relayout();
+    }
+    else if (f)
+        f->state = 3;
+    face_fetch_id = -1;
+    next_picture();
 }
 
 /* A style sheet arrived from the internet. */
@@ -6261,11 +6741,13 @@ static void draw(void)
             if (b->link >= 0 && b->link == hovered_link)
                 c = mix(c, theme.text, 90);
 
-            if (b->text >= 0)
+            if (b->text >= 0 && b->face && b->face < face_count && faces[b->face].state == 2)
+                face_draw(b->x, y, pool + b->text, c, b->face, b->fpx, b->w, b->h);
+            else if (b->text >= 0)
                 text(b->x, y, pool + b->text, c, b->font);
 
             if (b->underline && (b->link < 0 || b->link == hovered_link))
-                fill(b->x, y + font_height(b->font) - 2, b->w, 1, c, 255);
+                fill(b->x, y + (b->face ? b->h : font_height(b->font)) - 2, b->w, 1, c, 255);
             break;
         }
         }
@@ -7398,6 +7880,7 @@ int main(void)
         heap = mem_free() > (8u << 20) ? mem_free() - (6u << 20) : mem_free() / 2;
     heap_init(mem_alloc(heap), heap);
     page_memory = mem_mark();
+    faces_init();
 
     /* Opened with a page (double-clicked in Files)? Show that. */
     static char start[URL_MAX];
@@ -7487,6 +7970,8 @@ int main(void)
                 finish_load();
             else if (sheet_fetch_id >= 0 && e.key == sheet_fetch_id)
                 sheet_arrived();
+            else if (face_fetch_id >= 0 && e.key == face_fetch_id)
+                face_arrived();
             else
                 for (int k = 0; k < IMG_PARALLEL; k++)
                     if (img_fetch_ids[k] >= 0 && e.key == img_fetch_ids[k])

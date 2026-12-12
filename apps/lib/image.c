@@ -1782,6 +1782,17 @@ static int bmp_decode(const u8 *data, u32 length, struct sink *s, int max_w, int
 
 #include "webp.c"
 
+/* zlib data (2-byte header, deflate) -> bytes made, or -1. For other parts of the library. */
+int pic_inflate(const u8 *data, u32 length, u8 *out, u32 max)
+{
+    if (length < 2)
+        return -1;
+    u32 mark = mem_mark();
+    int n = inflate(data + 2, length - 2, out, max);
+    mem_release(mark);
+    return n;
+}
+
 int svg_is(const u8 *d, u32 n);
 int svg_size(const u8 *d, u32 n, int *w, int *h);
 int svg_render(const u8 *d, u32 n, u32 *out, int w, int h);
