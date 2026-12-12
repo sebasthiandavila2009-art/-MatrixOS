@@ -948,6 +948,88 @@ static int ecdsa_verify_der(const struct pubkey *k, int hash, const u8 *msg, int
 }
 
 
+
+/* ---------- P-256 key exchange (ECDHE), for TLS ---------- */
+
+/* Jacobian point -> affine x, y (big-endian, 32 bytes each). 0 if infinity. */
+static int p256_affine(const struct curve *c, const struct point *a, u8 x_out[32], u8 y_out[32])
+{
+    u32 two[12] = { 2 }, pm2l[12], zi[12], z2[12], z3[12], x[12], y[12];
+    u8 pm2[32];
+
+    if (a->inf)
+        return 0;
+    bn_sub(pm2l, c->p.m, two, c->limbs);
+    bn_to(pm2, 32, pm2l, c->limbs);
+    mont_pow(&c->p, zi, a->z, pm2, 32);                 /* 1/Z */
+    f_mul(c, z2, zi, zi);
+    f_mul(c, z3, z2, zi);
+    f_mul(c, x, a->x, z2);
+    f_mul(c, y, a->y, z3);
+    from_mont(&c->p, x, x);
+    from_mont(&c->p, y, y);
+    bn_to(x_out, 32, x, c->limbs);
+    if (y_out)
+        bn_to(y_out, 32, y, c->limbs);
+    return 1;
+}
+
+/*
+ * Our public point (04 || X || Y) for secret, and the shared X with
+ * their point. their_point may be 0 (just the public one). 1 = fine.
+ */
+int p256_ecdh(const u8 secret[32], const u8 *their_point, int their_len, u8 our_public[65], u8 shared_x[32])
+{
+    struct curve *c = get_curve(KEY_P256);
+    struct point g, q, r;
+    u32 t[12], lhs[12], rhs[12];
+    int n = c->limbs;
+
+    pcopy(g.x, c->gx, sizeof(g.x));
+    pcopy(g.y, c->gy, sizeof(g.y));
+    pzero(g.z, sizeof(g.z));
+    g.z[0] = 1;
+    to_mont(&c->p, g.z, g.z);
+    g.inf = 0;
+
+    if (our_public)
+    {
+        p_mul(c, &r, &g, secret, 32);
+        our_public[0] = 4;
+        if (!p256_affine(c, &r, our_public + 1, our_public + 33))
+            return 0;
+    }
+
+    if (!their_point)
+        return 1;
+    if (their_len != 65 || their_point[0] != 4)
+        return 0;
+
+    /* Their point must be on the curve. */
+    bn_from(t, n, their_point + 1, 32);
+    if (bn_cmp(t, c->p.m, n) >= 0)
+        return 0;
+    to_mont(&c->p, q.x, t);
+    bn_from(t, n, their_point + 33, 32);
+    if (bn_cmp(t, c->p.m, n) >= 0)
+        return 0;
+    to_mont(&c->p, q.y, t);
+    pcopy(q.z, g.z, sizeof(q.z));
+    q.inf = 0;
+
+    f_mul(c, lhs, q.y, q.y);
+    f_mul(c, rhs, q.x, q.x);
+    f_mul(c, rhs, rhs, q.x);
+    f_mul(c, t, q.x, c->three);
+    f_sub(c, rhs, rhs, t);
+    f_add(c, rhs, rhs, c->b);
+    if (bn_cmp(lhs, rhs, n))
+        return 0;
+
+    p_mul(c, &r, &q, secret, 32);
+    return p256_affine(c, &r, shared_x, 0);
+}
+
 /* ==================== certificates ==================== */
 
 struct cert
@@ -1340,6 +1422,22 @@ int pki_check(const unsigned char *const *der, const int *lengths, int count, co
  * The handshake's CertificateVerify: the site proves it has the key.
  * scheme is the TLS SignatureScheme (0x0403 ecdsa_secp256r1_sha256, 0x0804 rsa_pss_rsae_sha256 ...).
  */
+/* TLS 1.2 ServerKeyExchange: also PKCS#1 v1.5, and ECDSA with any curve and hash. */
+int pki_check_signature12(int scheme, const unsigned char *msg, int len, const unsigned char *sig, int sig_len)
+{
+    int hash = (scheme >> 8) - 3;                       /* 4 -> SHA-256 (1), 5 -> 384 (2), 6 -> 512 (3) */
+    int ec = leaf_key.type == KEY_P256 || leaf_key.type == KEY_P384;
+
+    switch (scheme)
+    {
+    case 0x0401: case 0x0501: case 0x0601:
+        return leaf_key.type == KEY_RSA && rsa_pkcs1_verify(&leaf_key, hash, msg, len, sig, sig_len);
+    case 0x0403: case 0x0503: case 0x0603:
+        return ec && ecdsa_verify_der(&leaf_key, hash, msg, len, sig, sig_len);
+    }
+    return pki_check_handshake(scheme, msg, len, sig, sig_len);
+}
+
 int pki_check_handshake(int scheme, const unsigned char *msg, int len, const unsigned char *sig, int sig_len)
 {
     switch (scheme)
