@@ -1,13 +1,43 @@
 # MatrixOS Build System
 # Version 1.0
 
-ASM = nasm
-CC = clang
-# Use ld.lld from PATH (Linux/WSL, or macOS with lld on PATH); fall back to Homebrew.
+# ---------- tools ----------
+# Each tool is used from PATH. On Windows, run make from Git Bash (the recipes
+# need sh, dd and wc); LLVM and NASM are also found in the folders their
+# installers use, because those installers don't add them to PATH.
+ifeq ($(OS),Windows_NT)
+# Without sh on PATH (PowerShell, cmd), make falls back to cmd.exe, which can't
+# run these recipes: stop with a clear message instead of failing halfway.
+ifneq ($(shell echo sh-ok 2>/dev/null),sh-ok)
+$(error On Windows, run make from Git Bash (Start menu > Git Bash))
+endif
+LLVM_BIN := C:/Program Files/LLVM/bin
+NASM_BIN := $(subst \,/,$(LOCALAPPDATA))/bin/NASM
+endif
+
+# $(call find_tool,name,folder): "name" when it is on PATH, otherwise its path in
+# folder, quoted because Windows folders often contain spaces.
+find_tool = $(shell command -v $(1) >/dev/null 2>&1 && echo $(1) || \
+              { [ -n "$(2)" ] && [ -x "$(2)/$(1).exe" ] && echo '"$(2)/$(1)"'; } || echo $(1))
+
+ASM := $(call find_tool,nasm,$(NASM_BIN))
+CC := $(call find_tool,clang,$(LLVM_BIN))
+AR := $(call find_tool,llvm-ar,$(LLVM_BIN))
+# Use ld.lld from PATH (Linux/WSL, or macOS with lld on PATH), then the LLVM
+# folder on Windows; fall back to Homebrew. ld.lld is used by name when it is on
+# PATH, so a path with spaces never reaches the recipes.
 # (LD is a built-in make variable, so test its origin instead of using ?=.)
 ifeq ($(origin LD),default)
-LD = $(shell command -v ld.lld || echo "$$(brew --prefix lld)/bin/ld.lld")
+LD := $(shell command -v ld.lld >/dev/null 2>&1 && echo ld.lld || \
+        { [ -n "$(LLVM_BIN)" ] && [ -x "$(LLVM_BIN)/ld.lld.exe" ] && echo '"$(LLVM_BIN)/ld.lld"'; } || \
+        echo "$$(brew --prefix lld)/bin/ld.lld")
 endif
+
+# python3, or python where python3 doesn't run: on Windows, "python3" is often
+# only the Microsoft Store placeholder.
+PYTHON := $(shell python3 -c "" >/dev/null 2>&1 && echo python3 || echo python)
+# The build scripts read and write UTF-8, whatever the system's language setting.
+export PYTHONUTF8 = 1
 
 QEMU ?= qemu-system-i386
 
@@ -98,7 +128,7 @@ $(BUILD)/lib/%.o: apps/lib/%.c apps/matrix.h include/matrix_abi.h
 JS_SOURCES = quickjs libregexp libunicode cutils dtoa
 LIBC_SOURCES = libc math
 JS_CFLAGS = $(filter-out -mno-80387 -Wall -Wextra,$(CFLAGS)) -w -nostdinc \
-            -isystem $(shell $(CC) -print-resource-dir)/include -Iapps/lib/libc/include -Iapps/lib/quickjs \
+            -isystem "$(shell $(CC) -print-resource-dir)/include" -Iapps/lib/libc/include -Iapps/lib/quickjs \
             -DCONFIG_VERSION=\"$(shell cat apps/lib/quickjs/VERSION)\"
 JS_OBJECTS = $(patsubst %,$(BUILD)/js/%.o,$(JS_SOURCES)) $(patsubst %,$(BUILD)/libc/%.o,$(LIBC_SOURCES))
 
@@ -112,7 +142,7 @@ $(BUILD)/libc/%.o: apps/lib/libc/%.c
 
 $(BUILD)/lib/libjs.a: $(JS_OBJECTS)
 	@rm -f $@
-	llvm-ar rcs $@ $^
+	$(AR) rcs $@ $^
 
 # Apps built with the C library and JavaScript.
 JS_APPS = web
@@ -120,7 +150,7 @@ JS_APPS = web
 # Web: its document code and the browser objects scripts see (made from webdom_prelude.js).
 $(BUILD)/apps/webdom_prelude.h: apps/webdom_prelude.js tools/js2c.py
 	@mkdir -p $(dir $@)
-	python3 tools/js2c.py $< $@ webdom_prelude
+	$(PYTHON) tools/js2c.py $< $@ webdom_prelude
 
 $(BUILD)/apps/webdom.o: apps/webdom.c apps/webdom.h $(BUILD)/apps/webdom_prelude.h
 	@mkdir -p $(dir $@)
@@ -134,7 +164,7 @@ $(patsubst %,$(BUILD)/apps/%.app,$(JS_APPS)): $(BUILD)/lib/libjs.a
 
 $(BUILD)/lib/libmatrix.a: $(LIB_OBJECTS)
 	@rm -f $@
-	llvm-ar rcs $@ $^
+	$(AR) rcs $@ $^
 
 $(BUILD)/apps/%.app: $(BUILD)/apps/start.o $(BUILD)/apps/%.o $(BUILD)/lib/libmatrix.a apps/app.ld
 	$(LD) -flavor gnu -m elf_i386 -T apps/app.ld -nostdlib -o $(BUILD)/apps/$*.elf \
@@ -223,15 +253,15 @@ $(IMAGE): $(BUILD)/boot.bin $(BUILD)/stage2.bin $(BUILD)/kernel.bin assets/wallp
 	dd if=assets/roots.bin of=$(IMAGE) bs=512 seek=15360 conv=notrunc status=none
 	dd if=/dev/zero of=$(IMAGE) bs=512 seek=15616 count=768 conv=notrunc status=none
 	dd if=assets/sounds.bin of=$(IMAGE) bs=512 seek=15616 conv=notrunc status=none
-	@python3 tools/mfs.py mkdir $(IMAGE) /System >/dev/null 2>&1; \
-	python3 tools/mfs.py mkdir $(IMAGE) /System/Apps >/dev/null 2>&1; \
+	@$(PYTHON) tools/mfs.py mkdir $(IMAGE) /System >/dev/null 2>&1; \
+	$(PYTHON) tools/mfs.py mkdir $(IMAGE) /System/Apps >/dev/null 2>&1; \
 	slot=0; for app in $(APP_BINS); do \
 		dd if=/dev/zero of=$(IMAGE) bs=512 seek=$$(( $(APP_SLOT_SECTOR) + slot * 256 )) count=256 conv=notrunc status=none; \
 		if [ $$(wc -c < $$app) -le 131072 ]; then \
 			dd if=$$app of=$(IMAGE) bs=512 seek=$$(( $(APP_SLOT_SECTOR) + slot * 256 )) conv=notrunc status=none; \
 		else \
 			name=$$(basename $$app .app); \
-			python3 tools/mfs.py put $(IMAGE) $$app /System/Apps/$$(echo $$name | cut -c1 | tr a-z A-Z)$$(echo $$name | cut -c2-).app >/dev/null; \
+			$(PYTHON) tools/mfs.py put $(IMAGE) $$app /System/Apps/$$(echo $$name | cut -c1 | tr a-z A-Z)$$(echo $$name | cut -c2-).app >/dev/null; \
 		fi; \
 		slot=$$((slot + 1)); \
 	done
@@ -243,10 +273,10 @@ $(IMAGE): $(BUILD)/boot.bin $(BUILD)/stage2.bin $(BUILD)/kernel.bin assets/wallp
 
 # The sharp wallpapers and the app icons live in MatrixFS (/System).
 $(BUILD)/Wallpapers.pack: tools/make_wallpapers.py $(wildcard assets/wallpapers/*.jpg)
-	python3 tools/make_wallpapers.py --hd-only
+	$(PYTHON) tools/make_wallpapers.py --hd-only
 
 $(BUILD)/Icons.pack: tools/make_icon_pack.py $(wildcard assets/icons/*.png)
-	python3 tools/make_icon_pack.py
+	$(PYTHON) tools/make_icon_pack.py
 
 # Sound: a Sound Blaster 16 card. AUDIO picks QEMU's audio backend:
 # dsound (Windows), coreaudio (macOS), pa or alsa (Linux).
