@@ -16,7 +16,7 @@
 #include "../include/ui.h"
 
 enum { SEC_WALLPAPER, SEC_APPEARANCE, SEC_DISPLAY, SEC_SOUND, SEC_ACCOUNT, SEC_TIME,
-       SEC_MOUSE, SEC_ABOUT, SEC_COUNT };
+       SEC_MOUSE, SEC_ABOUT, SEC_WEATHER, SEC_COUNT };
 
 static int section = -1;               /* a section opened from a page, or -1 */
 static int applying = -1;
@@ -698,7 +698,7 @@ enum { PAGE_SYSTEM, PAGE_WIFI, PAGE_BLUETOOTH, PAGE_NETWORK, PAGE_MCLOUD,
 
 enum { G_MONITOR, G_WIFI, G_BLUETOOTH, G_GLOBE, G_CLOUD, G_BRUSH, G_BELL, G_MOON,
        G_HOURGLASS, G_LOCK, G_REFRESH, G_INFO, G_SPEAKER, G_BATTERY, G_DRIVE, G_WINDOWS,
-       G_PICTURE, G_PALETTE, G_CLOCK, G_MOUSE, G_PERSON };
+       G_PICTURE, G_PALETTE, G_CLOCK, G_MOUSE, G_PERSON, G_SUN };
 
 static const struct { const char *name; int glyph; const char *subtitle; } pages[PAGE_COUNT] = {
     { "System",            G_MONITOR,   "Manage your MATRIX OS experience." },
@@ -736,6 +736,7 @@ static const struct row personal_rows[] = {
     { "Appearance",  "Blue, Dark or Light, and the accent colour",  G_PALETTE, SEC_APPEARANCE },
     { "Date & Time", "12 or 24 hours, seconds, the date",           G_CLOCK,   SEC_TIME },
     { "Mouse",       "Pointer and scrolling speed",                 G_MOUSE,   SEC_MOUSE },
+    { "Weather",     "Your city, and Celsius or Fahrenheit",        G_SUN,     SEC_WEATHER },
 };
 #define ROWS(r) (int)(sizeof(r) / sizeof(r[0]))
 
@@ -923,6 +924,17 @@ static void draw_glyph(int g, int x, int y, int s, color_t c, color_t bg)
         ring(cx, cy, s / 2, t, c, 255, 0);
         gfx_line(cx, cy, cx, y + s / 5, t, c, 255);
         gfx_line(cx, cy, cx + s / 5, cy + s / 8, t, c, 255);
+        break;
+
+    case G_SUN:
+        ring(cx, cy, s / 4, t, c, 255, 0);
+        {
+            static const signed char ray[8][2] = { { 0, 10 }, { 7, 7 }, { 10, 0 }, { 7, -7 },
+                                                   { 0, -10 }, { -7, -7 }, { -10, 0 }, { -7, 7 } };
+            for (int i = 0; i < 8; i++)
+                gfx_line(cx + ray[i][0] * s * 38 / 1000, cy - ray[i][1] * s * 38 / 1000,
+                         cx + ray[i][0] * s / 20, cy - ray[i][1] * s / 20, t, c, 255);
+        }
         break;
 
     case G_MOUSE:
@@ -1122,6 +1134,8 @@ static int find_results(void)
         { "Username", PAGE_SYSTEM, SEC_ACCOUNT }, { "Resolution", PAGE_SYSTEM, SEC_DISPLAY },
         { "Volume", PAGE_SYSTEM, SEC_SOUND }, { "Dark mode", PAGE_PERSONAL, SEC_APPEARANCE },
         { "Accent colour", PAGE_PERSONAL, SEC_APPEARANCE }, { "Clock", PAGE_PERSONAL, SEC_TIME },
+        { "Weather", PAGE_PERSONAL, SEC_WEATHER }, { "City", PAGE_PERSONAL, SEC_WEATHER },
+        { "Celsius", PAGE_PERSONAL, SEC_WEATHER }, { "Fahrenheit", PAGE_PERSONAL, SEC_WEATHER },
         { "Internet", PAGE_NETWORK, SEC_NONE }, { "IP address", PAGE_NETWORK, SEC_NONE },
         { "Memory", PAGE_ABOUT, SEC_NONE }, { "Version", PAGE_ABOUT, SEC_NONE },
     };
@@ -1391,6 +1405,65 @@ static void draw_page(struct area *a)
     }
 }
 
+/* ---------- Weather ---------- */
+
+static struct text_field city_field = { 0, "Search for a city...", "", 40, 0, 0, 0, 0, 0, 0, 0 };
+static int city_focused;
+
+static void weather_layout(struct area *a)
+{
+    city_field.x = a->x;
+    city_field.y = a->y + 150;
+    city_field.w = a->w - 2 * 118 - 20;
+    city_field.h = 38;
+}
+
+static void draw_weather_section(struct area *a)
+{
+    section_title(a, "Weather");
+    weather_layout(a);
+
+    /* Where it is now. */
+    card(a->x, a->y + 44, a->w, 72);
+    draw_glyph(G_SUN, a->x + 20, a->y + 64, 32, ACCENT, theme.field);
+    gfx_text(&font_small, a->x + 70, a->y + 58, "The weather widget shows", TEXT_DIM);
+    gfx_text(&font_title, a->x + 70, a->y + 78, weather_place(), TEXT);
+
+    /* Find a place. */
+    gfx_text(&font_small, a->x, a->y + 128, "Change the city", TEXT_DIM);
+    field_draw(&city_field, city_focused);
+    ui_small_button(city_field.x + city_field.w + 10, city_field.y + 3, 108, 32, "Search", city_field.text[0] != 0);
+    ui_small_button(city_field.x + city_field.w + 128, city_field.y + 3, 118, 32, "Use my location", 1);
+
+    int y = city_field.y + 52, st = weather_search_status();
+    if (st == 1)
+        gfx_text(&font_ui, a->x, y, "Searching...", TEXT_DIM);
+    else if (st == 3)
+        gfx_text(&font_ui, a->x, y, "No places found with that name.", TEXT_DIM);
+    else if (st == 4)
+        gfx_text(&font_ui, a->x, y, "Couldn't reach the weather service. Check the internet connection.", DANGER);
+    for (int i = 0; i < weather_result_count(); i++)
+    {
+        int ry = y + i * 50;
+        ui_hover(a->x, ry, a->w, 46, 12, 12);
+        gfx_text(&font_ui_bold, a->x + 14, ry + 6, weather_result_name(i), TEXT);
+        gfx_text(&font_small, a->x + 14, ry + 26, weather_result_detail(i), TEXT_DIM);
+        chevron(a->x + a->w - 20, ry + 23, TEXT_DIM);
+    }
+
+    /* Units. */
+    int uy = a->y + a->h - 60;
+    gfx_text(&font_ui_bold, a->x, uy + 4, "Temperature", TEXT);
+    gfx_text(&font_small, a->x, uy + 26, "How the widget shows it", TEXT_DIM);
+    for (int i = 0; i < 2; i++)
+    {
+        int bx = a->x + a->w - 250 + i * 126, on = weather_celsius() == (i == 0);
+        gfx_round_rect(bx, uy + 4, 120, 36, 18, on ? ACCENT : theme.field, 255);
+        gfx_text_centered(&font_ui, bx + 60, uy + 22 - font_ui.height / 2, i == 0 ? "Celsius" : "Fahrenheit",
+                          on ? WHITE : TEXT, 0);
+    }
+}
+
 /* The section opened from a row: a back button, then the section itself. */
 static void draw_section(struct area *a)
 {
@@ -1410,6 +1483,7 @@ static void draw_section(struct area *a)
     case SEC_ACCOUNT:    draw_account(&b); break;
     case SEC_TIME:       draw_time(&b); break;
     case SEC_MOUSE:      draw_mouse(&b); break;
+    case SEC_WEATHER:    draw_weather_section(&b); break;
     case SEC_DISPLAY:    draw_display(&b); break;
     case SEC_SOUND:      draw_sound(&b); break;
     case SEC_STORAGE:    draw_storage(&b); break;
@@ -1676,6 +1750,15 @@ void settings_event(struct window *w, struct event *e)
             return;
         }
 
+        if (section == SEC_WEATHER && city_focused)
+        {
+            if (e->key == 27)
+                city_focused = 0;
+            else if (field_key(&city_field, e->key) && city_field.text[0])
+                weather_search(city_field.text);
+            return;
+        }
+
         if (section != SEC_ACCOUNT || focus < 0 || !account_exists())
             return;
 
@@ -1788,6 +1871,33 @@ void settings_event(struct window *w, struct event *e)
         else if (mouse_in(a.x, a.y + a.h - 42, 120, 38))
             desktop_logout();
         break;
+
+    case SEC_WEATHER:
+    {
+        weather_layout(&a);
+        city_focused = 0;
+        int y = city_field.y + 52, uy = a.y + a.h - 60;
+        if (mouse_in(city_field.x, city_field.y, city_field.w, city_field.h))
+        {
+            city_focused = 1;
+            field_click(&city_field, mouse_x);
+        }
+        else if (mouse_in(city_field.x + city_field.w + 10, city_field.y, 108, 38) && city_field.text[0])
+            weather_search(city_field.text);
+        else if (mouse_in(city_field.x + city_field.w + 128, city_field.y, 118, 38))
+            weather_locate();
+        for (int i = 0; i < weather_result_count(); i++)
+            if (mouse_in(a.x, y + i * 50, a.w, 46))
+            {
+                weather_choose(i);
+                field_clear(&city_field);
+                break;
+            }
+        for (int i = 0; i < 2; i++)
+            if (mouse_in(a.x + a.w - 250 + i * 126, uy + 4, 120, 36))
+                weather_set_celsius(i == 0);
+        break;
+    }
 
     case SEC_TIME:
         for (int i = 0; i < 3; i++)
